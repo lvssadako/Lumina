@@ -16,10 +16,13 @@
 
 mod color;
 mod error;
+mod extract;
+mod oklch;
 mod theme;
 
 pub use color::{Color, ColorParseError};
-pub use error::ThemeError;
+pub use error::{ExtractError, ThemeError};
+pub use extract::{Scheme, extract_palette};
 pub use theme::{
     Effects, MAX_WALLPAPER_BLUR, MIN_TEXT_CONTRAST, Palette, SCHEMA_VERSION, Theme, ThemeMeta,
     Wallpaper,

@@ -26,3 +26,11 @@ pub enum ThemeError {
     #[error("wallpaper dim must be between 0 and 1, got {0}")]
     DimOutOfRange(f32),
 }
+
+/// Reason a palette could not be extracted from an image.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ExtractError {
+    /// The image has no pixels, or every pixel is (almost) transparent.
+    #[error("the image has no visible pixels to extract a palette from")]
+    NoVisiblePixels,
+}
