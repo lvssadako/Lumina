@@ -1,0 +1,36 @@
+# Deep Galaxy: a spiral galaxy against a field of stars.
+# The wallpaper is a community astrophoto released under CC0; where it came from
+# is recorded in PROVENANCE.toml. The palette is taken from the image, and the
+# one below is only the fallback.
+
+[theme]
+schema = 1
+id = "deep-galaxy"
+name = "Deep Galaxy"
+version = "0.1.0"
+authors = ["Lumina contributors"]
+description = "Near-black space with warm amber light, with its colours taken from the wallpaper."
+license = "(MIT OR Apache-2.0) AND CC0-1.0"
+
+[palette]
+background = "#0c0a12"
+surface = "#14111c"
+surface_raised = "#1e1a2a"
+text = "#f1ecf7"
+text_muted = "#b3aac2"
+accent = "#f0a65a"
+accent_text = "#14101a"
+success = "#6fe3a8"
+warning = "#ffd166"
+danger = "#ff6f7d"
+
+[wallpaper]
+path = "wallpaper.jpg"
+blur = 4.0
+dim = 0.3
+extract_palette = true
+scheme = "dark"
+
+[effects]
+glass = true
+corner_radius = 12

@@ -56,9 +56,10 @@ macro_rules! with_wallpaper {
 /// They are compiled in rather than read from disk so that they work wherever
 /// the executable is installed. A test checks that this list matches
 /// `themes/builtin/`, so a new theme cannot be added there and forgotten here.
-const SOURCES: [Source; 3] = [
+const SOURCES: [Source; 4] = [
     palette_only!("argent"),
     palette_only!("nocturne"),
+    with_wallpaper!("deep-galaxy", "wallpaper.jpg"),
     with_wallpaper!("sunset-lake", "wallpaper.jpg"),
 ];
 
