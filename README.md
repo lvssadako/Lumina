@@ -1,4 +1,4 @@
-# Parallax
+# Lumina
 
 A native, theme-first desktop client for Discord, written in Rust.
 
