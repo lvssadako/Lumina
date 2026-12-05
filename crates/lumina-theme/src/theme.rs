@@ -4,7 +4,7 @@ use lumina_core::{ExtensionId, is_safe_relative_path};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-use crate::{Color, ThemeError};
+use crate::{Color, Scheme, ThemeError};
 
 /// Theme file schema version understood by this build.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -103,11 +103,15 @@ pub struct Wallpaper {
     /// Black overlay opacity (`0.0..=1.0`) used to keep text readable.
     #[serde(default)]
     pub dim: f32,
-    /// Reserved: derive the palette from the image instead of using
-    /// `[palette]`. The algorithm exists ([`crate::extract_palette`]) but
-    /// decoding the image is not wired yet, so this has no effect today.
+    /// Derive the palette from the image instead of using `[palette]`, which
+    /// stays required and is used when the image cannot be read. See
+    /// [`crate::LoadedTheme::effective_palette`].
     #[serde(default)]
     pub extract_palette: bool,
+    /// Kind of interface to derive the palette for when `extract_palette` is
+    /// on. Ignored otherwise.
+    #[serde(default)]
+    pub scheme: Scheme,
 }
 
 /// Visual effects applied to the interface.

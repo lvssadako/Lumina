@@ -1,9 +1,14 @@
 use std::f64::consts::TAU;
 
+use serde::{Deserialize, Serialize};
+
 use crate::{Color, ExtractError, MIN_TEXT_CONTRAST, Palette, oklch::Oklch};
 
 /// Which kind of interface to generate a palette for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// In `theme.toml` it is written in lowercase: `scheme = "dark"`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Scheme {
     /// Dark surfaces with light text.
     Dark,
@@ -11,6 +16,7 @@ pub enum Scheme {
     Light,
     /// Pick from the image: [`Scheme::Light`] for a bright image (average
     /// `OKLab` lightness of at least `0.7`), [`Scheme::Dark`] otherwise.
+    #[default]
     Auto,
 }
 

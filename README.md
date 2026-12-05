@@ -36,7 +36,7 @@ Vencord, extends the client without touching its core.
 | Theme format and validation (`lumina-theme`) | Implemented |
 | Plugin manifest and permission model (`lumina-plugin`) | Implemented |
 | Safe credential type (`lumina-discord::Token`) | Implemented |
-| Theme loading from disk, palette extraction from pixels | Implemented (image decoding not wired yet) |
+| Theme loading from disk, wallpaper decoding, palette extraction | Implemented |
 | User interface | Planned, framework not chosen yet |
 | Discord connection (gateway and REST) | Planned, access model not decided yet |
 | Plugin runtime | Planned, runtime not chosen yet |

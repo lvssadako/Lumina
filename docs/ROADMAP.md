@@ -27,7 +27,8 @@ decisions are made; nothing here is a promise.
 - [x] Load themes from disk: user folders, with built-in themes embedded
       (`scan_themes`, `builtin_themes`)
 - [x] Palette extraction as a pure function from pixels (`extract_palette`)
-- [ ] Decode a wallpaper and wire it to `extract_palette = true`
+- [x] Decode a wallpaper safely and wire it to `extract_palette = true`
+      (`WallpaperImage`, `LoadedTheme::effective_palette`)
 - [ ] Live switching and hot reload while editing a theme
 - [ ] Original artwork for the default wallpaper-driven themes
 - [ ] Import-your-own-wallpaper flow

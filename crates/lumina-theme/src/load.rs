@@ -14,7 +14,7 @@ use std::{
 
 use lumina_core::{ExtensionId, is_safe_relative_path};
 
-use crate::{Theme, ThemeError};
+use crate::{Palette, Theme, ThemeError, WallpaperError, WallpaperImage, extract_palette};
 
 /// Name of the manifest inside a theme folder.
 pub const THEME_FILE_NAME: &str = "theme.toml";
@@ -156,6 +156,36 @@ impl LoadedTheme {
     }
 }
 
+impl LoadedTheme {
+    /// The palette to draw the interface with.
+    ///
+    /// That is `[palette]` from the manifest, unless the wallpaper asks for
+    /// `extract_palette = true`: then the wallpaper is read (see
+    /// [`wallpaper_file`](Self::wallpaper_file) and [`WallpaperImage`]) and a
+    /// palette is derived from it with [`extract_palette`], for the theme's
+    /// `scheme`.
+    ///
+    /// When the wallpaper cannot be used this is an error rather than a silent
+    /// fallback, so the application can tell the user why their wallpaper had
+    /// no effect; it can then fall back to `self.theme.palette` itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`WallpaperError`] if `extract_palette` is on and the
+    /// wallpaper is missing, outside the theme folder, too large, not a usable
+    /// image, or fully transparent.
+    pub fn effective_palette(&self) -> Result<Palette, WallpaperError> {
+        let Some(wallpaper) = self.theme.wallpaper.as_ref().filter(|w| w.extract_palette) else {
+            return Ok(self.theme.palette.clone());
+        };
+        let Some(file) = self.wallpaper_file()? else {
+            return Ok(self.theme.palette.clone());
+        };
+        let image = WallpaperImage::read(&file)?;
+        Ok(extract_palette(&image.pixels, wallpaper.scheme)?)
+    }
+}
+
 /// Resolves `file` through the filesystem (following symbolic links) and
 /// returns its canonical path, provided it lies inside `dir`.
 ///
@@ -274,73 +304,8 @@ pub fn scan_themes(root: &Path) -> ThemeScan {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        process,
-        sync::atomic::{AtomicU32, Ordering},
-    };
-
     use super::*;
-
-    /// A scratch directory that is removed when dropped.
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> Self {
-            static NEXT: AtomicU32 = AtomicU32::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "lumina-theme-test-{}-{}",
-                process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            // A leftover from a crashed run with a recycled process id.
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-
-        /// Writes `contents` to `relative`, creating folders as needed.
-        fn write(&self, relative: &str, contents: impl AsRef<[u8]>) -> PathBuf {
-            let path = self.0.join(relative);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(&path, contents).unwrap();
-            path
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn manifest(id: &str, extra: &str) -> String {
-        format!(
-            r##"
-[theme]
-schema = 1
-id = "{id}"
-name = "Test {id}"
-version = "0.1.0"
-
-[palette]
-background = "#000000"
-surface = "#111111"
-surface_raised = "#222222"
-text = "#ffffff"
-text_muted = "#aaaaaa"
-accent = "#8888ff"
-accent_text = "#000000"
-success = "#00ff00"
-warning = "#ffff00"
-danger = "#ff0000"
-{extra}
-"##
-        )
-    }
+    use crate::test_util::{TempDir, manifest, png};
 
     #[test]
     fn loads_a_theme_folder() {
@@ -541,6 +506,140 @@ danger = "#ff0000"
                 source: ThemeError::UnsafeWallpaperPath(_),
                 ..
             })
+        ));
+    }
+
+    fn themed(tmp: &TempDir, wallpaper: &str) -> LoadedTheme {
+        tmp.write("t/theme.toml", manifest("wall-theme", wallpaper));
+        LoadedTheme::load(&tmp.path().join("t")).unwrap()
+    }
+
+    #[test]
+    fn the_palette_comes_from_the_manifest_unless_extraction_is_requested() {
+        let tmp = TempDir::new();
+        let plain = themed(&tmp, "");
+        assert_eq!(plain.effective_palette().unwrap(), plain.theme.palette);
+
+        // A wallpaper that is not used for the palette is not even opened.
+        let off = themed(&tmp, "\n[wallpaper]\npath = \"missing.png\"\n");
+        assert_eq!(off.effective_palette().unwrap(), off.theme.palette);
+    }
+
+    #[test]
+    fn the_palette_can_be_extracted_from_the_wallpaper() {
+        let tmp = TempDir::new();
+        tmp.write("t/bg.png", png(32, 32, [20, 60, 220, 255]));
+        let loaded = themed(
+            &tmp,
+            "\n[wallpaper]\npath = \"bg.png\"\nextract_palette = true\nscheme = \"dark\"\n",
+        );
+
+        let palette = loaded.effective_palette().unwrap();
+
+        assert_ne!(
+            palette, loaded.theme.palette,
+            "should not be the manifest's"
+        );
+        assert!(palette.text_contrast() >= crate::MIN_TEXT_CONTRAST);
+        assert!(
+            palette.background.relative_luminance() < 0.05,
+            "dark scheme"
+        );
+        assert!(
+            palette.accent.b > palette.accent.r,
+            "{} is not bluish",
+            palette.accent
+        );
+    }
+
+    #[test]
+    fn the_scheme_in_the_manifest_is_honoured() {
+        let tmp = TempDir::new();
+        tmp.write("t/bg.png", png(16, 16, [20, 60, 220, 255]));
+        let light = themed(
+            &tmp,
+            "\n[wallpaper]\npath = \"bg.png\"\nextract_palette = true\nscheme = \"light\"\n",
+        );
+        assert!(
+            light
+                .effective_palette()
+                .unwrap()
+                .background
+                .relative_luminance()
+                > 0.8
+        );
+
+        // Without `scheme` it is `auto`, which makes a dark UI for a dark image.
+        let auto = themed(
+            &tmp,
+            "\n[wallpaper]\npath = \"bg.png\"\nextract_palette = true\n",
+        );
+        assert_eq!(
+            auto.theme.wallpaper.as_ref().unwrap().scheme,
+            crate::Scheme::Auto
+        );
+        assert!(
+            auto.effective_palette()
+                .unwrap()
+                .background
+                .relative_luminance()
+                < 0.05
+        );
+    }
+
+    #[test]
+    fn rejects_an_unknown_scheme() {
+        let source = manifest(
+            "bad-scheme",
+            "\n[wallpaper]\npath = \"bg.png\"\nscheme = \"sepia\"\n",
+        );
+        assert!(matches!(
+            Theme::from_toml(&source),
+            Err(ThemeError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn extraction_fails_loudly_when_the_wallpaper_is_unusable() {
+        let on = "\n[wallpaper]\npath = \"bg.png\"\nextract_palette = true\n";
+
+        let tmp = TempDir::new();
+        let missing = themed(&tmp, on);
+        assert!(matches!(
+            missing.effective_palette(),
+            Err(WallpaperError::Theme(LoadError::Io { .. }))
+        ));
+
+        tmp.write("t/bg.png", "not an image");
+        assert!(matches!(
+            missing.effective_palette(),
+            Err(WallpaperError::Image { .. })
+        ));
+
+        tmp.write("t/bg.png", png(8, 8, [255, 0, 0, 0]));
+        assert!(matches!(
+            missing.effective_palette(),
+            Err(WallpaperError::Extract(
+                crate::ExtractError::NoVisiblePixels
+            ))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extraction_never_reads_a_wallpaper_outside_the_theme_folder() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new();
+        let outside = tmp.write("outside.png", png(8, 8, [255, 0, 0, 255]));
+        let loaded = themed(
+            &tmp,
+            "\n[wallpaper]\npath = \"bg.png\"\nextract_palette = true\n",
+        );
+        symlink(&outside, tmp.path().join("t/bg.png")).unwrap();
+        assert!(matches!(
+            loaded.effective_palette(),
+            Err(WallpaperError::Theme(LoadError::OutsideThemeFolder(_)))
         ));
     }
 

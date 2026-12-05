@@ -20,7 +20,10 @@ mod error;
 mod extract;
 mod load;
 mod oklch;
+#[cfg(test)]
+mod test_util;
 mod theme;
+mod wallpaper;
 
 pub use builtin::builtin_themes;
 pub use color::{Color, ColorParseError};
@@ -32,4 +35,8 @@ pub use load::{
 pub use theme::{
     Effects, MAX_WALLPAPER_BLUR, MIN_TEXT_CONTRAST, Palette, SCHEMA_VERSION, Theme, ThemeMeta,
     Wallpaper,
+};
+pub use wallpaper::{
+    DecodeError, ImageKind, MAX_WALLPAPER_DIMENSION, MAX_WALLPAPER_FILE_BYTES,
+    WALLPAPER_SAMPLE_SIZE, WallpaperError, WallpaperImage,
 };

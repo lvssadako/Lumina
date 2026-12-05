@@ -87,11 +87,28 @@ computes it. Built-in themes are required to meet this, and a test enforces it.
 | `path` | string | none (required) | Image file, relative to the theme folder. |
 | `blur` | float | `0.0` | Gaussian blur radius in logical pixels, `0` to `64`. |
 | `dim` | float | `0.0` | Black overlay opacity, `0.0` to `1.0`, to keep text readable. |
-| `extract_palette` | bool | `false` | **Reserved, not wired yet.** Will derive the palette from the image instead of `[palette]`. The algorithm exists (see [Palette extraction](#palette-extraction)); decoding the image is not implemented yet, so the flag has no effect today. |
+| `extract_palette` | bool | `false` | Derive the palette from the image instead of using `[palette]` (see [Palette extraction](#palette-extraction)). `[palette]` is still required: it is the fallback when the image cannot be read. |
+| `scheme` | string | `"auto"` | Only used with `extract_palette`: `"dark"`, `"light"` or `"auto"` (light for bright images, dark otherwise). Use `"dark"` to get a dark interface from a bright wallpaper. |
 
 `path` must be a portable relative path: `/` as separator, no leading `/`, no
 `..` or `.` segments, no empty segments, no `\` and no `:`. Anything else is
 rejected, so a theme cannot read files outside its own folder.
+
+### Wallpaper files
+
+Wallpapers are **untrusted input** (image decoders have a history of bugs, and a
+tiny file can claim to be gigantic), so they are read with hard limits:
+
+- PNG, JPEG and WebP only. The format is decided from the file's header, never
+  from its name or extension. Animated images use their first frame.
+- At most 32 MiB on disk (`MAX_WALLPAPER_FILE_BYTES`) and 8192 pixels on a side
+  (`MAX_WALLPAPER_DIMENSION`). The dimensions and the decoder's memory are
+  checked *before* anything is allocated.
+- Anything else is an error that names the file, never a panic or a silent
+  default.
+
+The image is shrunk to a 128-pixel sample before the palette is extracted, so
+the size of the wallpaper does not affect how long that takes.
 
 ## `[effects]` (optional)
 
@@ -103,9 +120,11 @@ rejected, so a theme cannot read files outside its own folder.
 ## Palette extraction
 
 `lumina_theme::extract_palette(pixels, scheme)` derives a complete `[palette]`
-from the pixels of an image. It is what will back `extract_palette = true` and
-the "import your own wallpaper" flow. It is a pure function: it takes already
-decoded pixels (downscale large images first) and returns a `Palette`.
+from the pixels of an image. It is what backs `extract_palette = true` (through
+`LoadedTheme::effective_palette()`) and, later, the "import your own wallpaper"
+flow. It is a pure function: it takes already decoded pixels (use
+`WallpaperImage::read`, which decodes safely and downscales) and returns a
+`Palette`.
 
 - The **accent** is the dominant hue of the image. Pixels are weighted by their
   chroma squared, so a vivid subject wins over a large washed-out background.
@@ -188,8 +207,6 @@ requires Lumina to redistribute that game's art.
 
 Planned, and documented here so nobody builds on assumptions:
 
-- Reading `extract_palette = true` from a theme: decoding the wallpaper image
-  and feeding its pixels to `extract_palette`.
 - Hot reload when `theme.toml` changes.
 - Fonts and font sizes.
 - Per-server theme overrides.
