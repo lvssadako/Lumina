@@ -154,6 +154,24 @@ themes/
     theme.toml
 ```
 
+### Where the user's themes live
+
+The `lumina` binary looks for the user's themes in, in this order:
+
+1. the folder named by the `LUMINA_THEMES_DIR` environment variable, if it is
+   set to an absolute path (useful for portable installs);
+2. Windows: `%APPDATA%\Lumina\themes`;
+3. macOS: `~/Library/Application Support/Lumina/themes`;
+4. Linux and others: `$XDG_CONFIG_HOME/lumina/themes`, or
+   `~/.config/lumina/themes` when `XDG_CONFIG_HOME` is not set.
+
+A variable that is empty or holds a relative path is ignored, because a
+relative location would depend on the directory Lumina was started from. If no
+location can be worked out, only the built-in themes are available. The folder
+does not need to exist. Lumina never creates it or writes to it on startup.
+
+### Scanning a folder
+
 `lumina_theme::scan_themes(dir)` loads every theme folder directly inside
 `dir`:
 

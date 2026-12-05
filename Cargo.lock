@@ -141,6 +141,7 @@ name = "lumina-app"
 version = "0.1.0"
 dependencies = [
  "lumina-core",
+ "lumina-theme",
  "tracing",
  "tracing-subscriber",
 ]

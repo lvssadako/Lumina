@@ -38,7 +38,8 @@ crates/lumina-theme     theme.toml format, Color (WCAG contrast), validation,
                         theme folder loader, wallpaper decoding, palette extraction
 crates/lumina-plugin    plugin.toml format, Permission model
 crates/lumina-discord   Discord layer; today only the redacting `Token`
-crates/lumina-app       binary `lumina`; will own the window and wiring
+crates/lumina-app       binary `lumina`; resolves the themes folder and loads the
+                        theme catalog at startup; will own the window and wiring
 themes/builtin/         palette-only built-in themes (tests parse every file)
 docs/                   ARCHITECTURE, THEMES, PLUGINS, ROADMAP, adr/
 ```
@@ -112,11 +113,10 @@ consequences) in the same change as the code, and update the index in
 In order, see [docs/ROADMAP.md](docs/ROADMAP.md) for the full list:
 
 1. Run the UI framework spike described in ADR 0001 and record the result.
-2. Wire `lumina-theme` into `lumina-app`: load the built-in and user themes at
-   startup. (Loading, safe wallpaper decoding, `extract_palette = true`, edit
-   detection with `ThemeReloader`, `ThemeCatalog` and `import_wallpaper`
-   already exist in `lumina-theme`.)
-3. Everything else in M3 onward needs the UI framework decision first.
+2. Everything else in M2 onward (live theme switching, import UI, the window)
+   needs the UI framework decision first. `lumina-app` already loads the
+   built-in and user themes at startup (`paths`, `themes`); `ThemeReloader`
+   and `import_wallpaper` are ready to be driven by a UI.
 
 ## Definition of done
 

@@ -14,6 +14,7 @@ publish = false
 # Internal crates. Add an entry here when another crate first depends on one
 # (cargo warns about unused workspace dependencies).
 lumina-core = { path = "crates/lumina-core" }
+lumina-theme = { path = "crates/lumina-theme" }
 
 # External crates
 # Wallpapers are untrusted files, so only the three formats themes may use are

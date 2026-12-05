@@ -33,6 +33,8 @@ decisions are made; nothing here is a promise.
 - [ ] Live switching and applying reloads in the UI (needs the UI framework)
 - [ ] Original artwork for the default wallpaper-driven themes
 - [x] Import-your-own-wallpaper, core logic (`import_wallpaper`, `ThemeCatalog`)
+- [x] The application loads the built-in and user themes at startup and logs
+      what it found (`lumina-app`)
 - [ ] Import-your-own-wallpaper in the UI (needs the UI framework)
 
 ## M3: Application shell

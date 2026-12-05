@@ -24,8 +24,8 @@ graph TD
     plugin --> core
 ```
 
-This is the **target** graph. Today `lumina-app` depends only on `lumina-core`;
-the other edges are added as each piece is wired in.
+This is the **target** graph. Today `lumina-app` depends on `lumina-core` and
+`lumina-theme`; the other edges are added as each piece is wired in.
 
 `lumina-discord` has no dependency on the other library crates. It is shown
 connected to the app only, on purpose: the Discord layer must stay usable and
@@ -39,7 +39,7 @@ testable without a window, a theme or a plugin.
 | `lumina-theme` | The `theme.toml` format: `Theme`, `Palette`, `Color` (with WCAG contrast maths), wallpaper and effects. Parses and validates, loads theme folders from disk (`scan_themes`, `ThemeCatalog`, `ThemeReloader`), turns a wallpaper into a theme (`import_wallpaper`), decodes wallpaper images (untrusted input, with hard limits) and derives a palette from their pixels (`extract_palette`); does not render. | Implemented |
 | `lumina-plugin` | The `plugin.toml` format and the `Permission` model. Parses and validates; does not run plugins. | Implemented |
 | `lumina-discord` | Gateway, REST and (later) voice. Today only the redacting `Token` type. | Stub |
-| `lumina-app` | The `lumina` binary. Will own the window, wire everything together and host the plugin runtime. | Stub |
+| `lumina-app` | The `lumina` binary. Today it starts logging, works out where the user's themes live (`paths`) and loads the built-in and user themes into a `ThemeCatalog` (`themes`). Will own the window, wire everything together and host the plugin runtime. | Partial |
 
 ## Dependency rules
 
