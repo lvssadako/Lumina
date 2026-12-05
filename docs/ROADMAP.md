@@ -29,7 +29,8 @@ decisions are made; nothing here is a promise.
 - [x] Palette extraction as a pure function from pixels (`extract_palette`)
 - [x] Decode a wallpaper safely and wire it to `extract_palette = true`
       (`WallpaperImage`, `LoadedTheme::effective_palette`)
-- [ ] Live switching and hot reload while editing a theme
+- [x] Detect edits to a theme folder (`ThemeReloader`, by polling)
+- [ ] Live switching and applying reloads in the UI (needs the UI framework)
 - [ ] Original artwork for the default wallpaper-driven themes
 - [ ] Import-your-own-wallpaper flow
 

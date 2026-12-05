@@ -20,6 +20,7 @@ mod error;
 mod extract;
 mod load;
 mod oklch;
+mod reload;
 #[cfg(test)]
 mod test_util;
 mod theme;
@@ -32,6 +33,7 @@ pub use extract::{Scheme, extract_palette};
 pub use load::{
     LoadError, LoadedTheme, MAX_THEME_FILE_BYTES, THEME_FILE_NAME, ThemeScan, scan_themes,
 };
+pub use reload::{Reload, ThemeReloader};
 pub use theme::{
     Effects, MAX_WALLPAPER_BLUR, MIN_TEXT_CONTRAST, Palette, SCHEMA_VERSION, Theme, ThemeMeta,
     Wallpaper,

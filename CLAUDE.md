@@ -112,10 +112,11 @@ consequences) in the same change as the code, and update the index in
 In order, see [docs/ROADMAP.md](docs/ROADMAP.md) for the full list:
 
 1. Run the UI framework spike described in ADR 0001 and record the result.
-2. Hot reload: watch a theme folder and re-load `theme.toml` when it changes.
-   (Loading, safe wallpaper decoding and `extract_palette = true` already exist
-   in `lumina-theme`.)
-3. The "import your own wallpaper" flow: turn an image into a theme folder.
+2. The "import your own wallpaper" flow: turn an image into a theme folder.
+   (Loading, safe wallpaper decoding, `extract_palette = true` and edit
+   detection with `ThemeReloader` already exist in `lumina-theme`.)
+3. Wire `lumina-theme` into `lumina-app`: load the built-in and user themes at
+   startup.
 
 ## Definition of done
 

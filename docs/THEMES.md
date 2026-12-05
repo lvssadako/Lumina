@@ -177,6 +177,22 @@ the wallpaper to a file that exists and is a regular file *inside* the theme
 folder. It checks the path again and follows symbolic links, so a link to a file
 elsewhere on the machine is refused. Links that stay inside the folder are fine.
 
+### Reloading while editing
+
+`lumina_theme::ThemeReloader::new(dir)` watches one theme folder. The
+application calls `poll()` every so often and gets one of:
+
+- `Loaded(theme)`: the first poll, or the theme was edited (`theme.toml` or its
+  wallpaper image). Apply it.
+- `Failed(error)`: the theme changed but cannot be loaded (half-saved, a typo,
+  deleted). Keep showing the last good theme and show the error. It is reported
+  **once** per change, not on every poll, and fixing the file gives `Loaded`.
+- `Unchanged`.
+
+It compares modification time and length, so a rewrite that changes neither is
+missed. That is a limit of polling metadata, and not a problem for editing by
+hand.
+
 The themes that ship with Lumina are embedded in the binary
 (`lumina_theme::builtin_themes()`), so they work wherever it is installed. They
 are the files in [`themes/builtin/`](../themes/builtin); a test fails if a file
@@ -207,7 +223,6 @@ requires Lumina to redistribute that game's art.
 
 Planned, and documented here so nobody builds on assumptions:
 
-- Hot reload when `theme.toml` changes.
 - Fonts and font sizes.
 - Per-server theme overrides.
 - Animated or video wallpapers and parallax depth layers.
