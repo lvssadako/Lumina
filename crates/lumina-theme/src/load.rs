@@ -398,7 +398,7 @@ danger = "#ff0000"
     fn scan_of_a_missing_folder_is_empty_not_an_error() {
         let tmp = TempDir::new();
         let scan = scan_themes(&tmp.path().join("does-not-exist"));
-        assert!(scan.themes.is_empty());
+        assert_eq!(scan.themes, []);
         assert!(scan.errors.is_empty());
     }
 
@@ -459,7 +459,7 @@ danger = "#ff0000"
         let tmp = TempDir::new();
         let file = tmp.write("not-a-folder", "x");
         let scan = scan_themes(&file);
-        assert!(scan.themes.is_empty());
+        assert_eq!(scan.themes, []);
         assert!(matches!(scan.errors.as_slice(), [LoadError::Io { .. }]));
     }
 
