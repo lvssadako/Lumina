@@ -27,6 +27,9 @@ cargo test -p lumina-theme         # one crate
 These exact checks run in CI on Linux, Windows and macOS. A change is not done
 until fmt, clippy (warnings are errors), tests and docs all pass.
 
+CI uses the latest stable Rust. If CI reports a lint you cannot reproduce, run
+`rustup update stable` locally: newer clippy releases add lints.
+
 ## Layout
 
 ```text

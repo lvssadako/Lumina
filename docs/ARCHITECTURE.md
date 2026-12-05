@@ -24,6 +24,9 @@ graph TD
     plugin --> core
 ```
 
+This is the **target** graph. Today `lumina-app` depends only on `lumina-core`;
+the other edges are added as each piece is wired in.
+
 `lumina-discord` has no dependency on the other library crates. It is shown
 connected to the app only, on purpose: the Discord layer must stay usable and
 testable without a window, a theme or a plugin.

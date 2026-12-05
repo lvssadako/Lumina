@@ -11,11 +11,9 @@ authors = ["Lumina contributors"]
 publish = false
 
 [workspace.dependencies]
-# Internal crates
+# Internal crates. Add an entry here when another crate first depends on one
+# (cargo warns about unused workspace dependencies).
 lumina-core = { path = "crates/lumina-core" }
-lumina-theme = { path = "crates/lumina-theme" }
-lumina-plugin = { path = "crates/lumina-plugin" }
-lumina-discord = { path = "crates/lumina-discord" }
 
 # External crates
 semver = { version = "1", features = ["serde"] }

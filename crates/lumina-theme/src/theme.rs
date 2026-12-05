@@ -266,7 +266,7 @@ danger = "#ff0000"
         let theme = Theme::from_toml(&minimal("")).unwrap();
         assert!(theme.wallpaper.is_none());
         assert_eq!(theme.effects, Effects::default());
-        assert!(theme.meta.authors.is_empty());
+        assert_eq!(theme.meta.authors, Vec::<String>::new());
     }
 
     #[test]

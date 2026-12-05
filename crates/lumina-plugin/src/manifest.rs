@@ -135,7 +135,7 @@ entry = "main.wasm"
     #[test]
     fn minimal_manifest_has_no_permissions() {
         let parsed = PluginManifest::from_toml(&manifest("")).unwrap();
-        assert!(parsed.permissions.requested.is_empty());
+        assert_eq!(parsed.permissions.requested, BTreeSet::new());
         assert_eq!(parsed.sensitive_permissions().count(), 0);
         assert_eq!(parsed.meta.min_lumina_version, None);
     }
