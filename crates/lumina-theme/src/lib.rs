@@ -15,9 +15,11 @@
 //! ```
 
 mod builtin;
+mod catalog;
 mod color;
 mod error;
 mod extract;
+mod import;
 mod load;
 mod oklch;
 mod reload;
@@ -27,9 +29,11 @@ mod theme;
 mod wallpaper;
 
 pub use builtin::builtin_themes;
+pub use catalog::{InstalledTheme, ThemeCatalog};
 pub use color::{Color, ColorParseError};
 pub use error::{ExtractError, ThemeError};
 pub use extract::{Scheme, extract_palette};
+pub use import::{ImportError, MAX_THEME_NAME_CHARS, import_wallpaper};
 pub use load::{
     LoadError, LoadedTheme, MAX_THEME_FILE_BYTES, THEME_FILE_NAME, ThemeScan, scan_themes,
 };

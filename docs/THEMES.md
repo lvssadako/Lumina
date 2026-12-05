@@ -196,9 +196,39 @@ hand.
 The themes that ship with Lumina are embedded in the binary
 (`lumina_theme::builtin_themes()`), so they work wherever it is installed. They
 are the files in [`themes/builtin/`](../themes/builtin); a test fails if a file
-there is not registered. Merging built-in and user themes, and deciding which
-wins when their ids collide, is the application's job and is not implemented
-yet.
+there is not registered.
+
+### The catalog
+
+`ThemeCatalog::new(builtin_themes()?, scan_themes(dir))` is the list the user
+chooses from: built-in themes first, then installed ones, plus the errors found
+while loading. **A user theme cannot reuse the id of a built-in theme**: ids are
+the keys of the user's settings and must keep meaning the same theme, so the
+impostor is left out and reported (`LoadError::ShadowsBuiltIn`).
+`InstalledTheme::effective_palette()` gives the palette to draw with, for either
+kind.
+
+### Importing a wallpaper
+
+`import_wallpaper(image, themes_dir, name, scheme)` turns an image into a theme
+folder: the core of the "import your own wallpaper" flow, with no interface
+attached.
+
+- The folder is named after the theme id, made from the name by keeping ASCII
+  letters and digits and joining everything else with hyphens (`My *Night*
+  Sky!` becomes `my-night-sky`). The id never contains a separator or a dot, so
+  a name cannot place files outside `themes_dir`.
+- It holds a byte-for-byte copy of the image, named by what the file really is
+  (`wallpaper.png`, `.jpg` or `.webp`), and a `theme.toml` with
+  `extract_palette = true`, a glass effect, and the palette extracted now as the
+  fallback.
+- The image is checked with the limits above **before** anything is written. If
+  it is not usable, nothing is created, not even `themes_dir`.
+- The theme is assembled in a hidden folder that scans ignore, read back, and
+  moved into place in one step, so nobody sees a half-written theme. It is
+  removed again if anything goes wrong.
+- An existing theme is never overwritten (including an empty folder of the same
+  name), and the id of a built-in theme is reserved.
 
 ## Strictness and versioning
 

@@ -32,7 +32,8 @@ decisions are made; nothing here is a promise.
 - [x] Detect edits to a theme folder (`ThemeReloader`, by polling)
 - [ ] Live switching and applying reloads in the UI (needs the UI framework)
 - [ ] Original artwork for the default wallpaper-driven themes
-- [ ] Import-your-own-wallpaper flow
+- [x] Import-your-own-wallpaper, core logic (`import_wallpaper`, `ThemeCatalog`)
+- [ ] Import-your-own-wallpaper in the UI (needs the UI framework)
 
 ## M3: Application shell
 

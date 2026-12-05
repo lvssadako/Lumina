@@ -70,6 +70,16 @@ pub enum LoadError {
         first: PathBuf,
     },
 
+    /// A user theme has the same id as a built-in theme. Identifiers are the
+    /// keys of the user's settings, so a built-in id can never be taken over.
+    #[error("theme id `{id}` in `{}` is already used by a built-in theme", folder.display())]
+    ShadowsBuiltIn {
+        /// The identifier.
+        id: ExtensionId,
+        /// The folder that was ignored.
+        folder: PathBuf,
+    },
+
     /// A file of the theme (the manifest or the wallpaper) resolves to a place
     /// outside the theme folder, for example through a symbolic link.
     #[error("`{}` is outside the theme folder", .0.display())]
