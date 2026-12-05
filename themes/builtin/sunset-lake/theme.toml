@@ -1,0 +1,36 @@
+# Sunset Lake: a long-exposure sunset over a still lake.
+# The wallpaper is a community photograph released under CC0; where it came from
+# is recorded in PROVENANCE.toml. The palette is taken from the image, and the
+# one below is only the fallback.
+
+[theme]
+schema = 1
+id = "sunset-lake"
+name = "Sunset Lake"
+version = "0.1.0"
+authors = ["Lumina contributors"]
+description = "A calm blue-to-amber dusk, with its colours taken from the wallpaper."
+license = "(MIT OR Apache-2.0) AND CC0-1.0"
+
+[palette]
+background = "#11162a"
+surface = "#182038"
+surface_raised = "#222c4a"
+text = "#eef1fb"
+text_muted = "#a9b3d4"
+accent = "#ff9e6b"
+accent_text = "#1a1020"
+success = "#6fe3a8"
+warning = "#ffd166"
+danger = "#ff6f7d"
+
+[wallpaper]
+path = "wallpaper.jpg"
+blur = 12.0
+dim = 0.35
+extract_palette = true
+scheme = "dark"
+
+[effects]
+glass = true
+corner_radius = 12

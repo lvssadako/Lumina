@@ -34,8 +34,6 @@ macro_rules! palette_only {
 
 /// A theme folder, `themes/builtin/<id>/`, holding `theme.toml`, the image
 /// `$file` and `PROVENANCE.toml`.
-// No built-in theme has a wallpaper yet; remove this once the first is registered.
-#[allow(unused_macros)]
 macro_rules! with_wallpaper {
     ($id:literal, $file:literal) => {
         Source {
@@ -58,7 +56,11 @@ macro_rules! with_wallpaper {
 /// They are compiled in rather than read from disk so that they work wherever
 /// the executable is installed. A test checks that this list matches
 /// `themes/builtin/`, so a new theme cannot be added there and forgotten here.
-const SOURCES: [Source; 2] = [palette_only!("argent"), palette_only!("nocturne")];
+const SOURCES: [Source; 3] = [
+    palette_only!("argent"),
+    palette_only!("nocturne"),
+    with_wallpaper!("sunset-lake", "wallpaper.jpg"),
+];
 
 /// The licences a built-in wallpaper may have.
 ///
@@ -305,6 +307,7 @@ mod tests {
 
     #[test]
     fn a_theme_folder_holds_exactly_what_the_theme_uses() {
+        let mut folders = 0;
         for built_in in builtin_themes().unwrap() {
             let id = built_in.theme().meta.id.as_str();
             let folder = themes_dir().join(id);
@@ -312,6 +315,7 @@ mod tests {
                 assert!(built_in.credit().is_none(), "{id}");
                 continue;
             }
+            folders += 1;
             let wallpaper = built_in.theme().wallpaper.as_ref().expect(id);
             let found: BTreeSet<String> = fs::read_dir(&folder)
                 .unwrap()
@@ -331,6 +335,7 @@ mod tests {
                 "{id}"
             );
         }
+        assert!(folders > 0, "no built-in theme has a wallpaper");
     }
 
     #[test]

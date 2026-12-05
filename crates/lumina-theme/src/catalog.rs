@@ -120,18 +120,26 @@ mod tests {
         let tmp = TempDir::new();
         tmp.write("b/theme.toml", manifest("zeta-theme", ""));
         tmp.write("a/theme.toml", manifest("alpha-theme", ""));
+        let built_in = builtin_themes().unwrap();
+        let mut expected: Vec<String> = built_in
+            .iter()
+            .map(|t| t.theme().meta.id.as_str().to_owned())
+            .collect();
+        let built_in_count = expected.len();
+        expected.extend(["alpha-theme".to_owned(), "zeta-theme".to_owned()]);
 
-        let catalog = ThemeCatalog::new(builtin_themes().unwrap(), scan_themes(tmp.path()));
+        let catalog = ThemeCatalog::new(built_in, scan_themes(tmp.path()));
 
         let ids: Vec<_> = catalog
             .themes()
             .iter()
-            .map(|t| t.theme().meta.id.as_str())
+            .map(|t| t.theme().meta.id.as_str().to_owned())
             .collect();
-        assert_eq!(ids, ["argent", "nocturne", "alpha-theme", "zeta-theme"]);
+        assert_eq!(ids, expected);
         assert!(catalog.errors().is_empty(), "{:?}", catalog.errors());
-        assert!(catalog.themes()[0].is_built_in());
-        assert!(!catalog.themes()[2].is_built_in());
+        for (index, installed) in catalog.themes().iter().enumerate() {
+            assert_eq!(installed.is_built_in(), index < built_in_count, "{index}");
+        }
     }
 
     #[test]
@@ -161,7 +169,7 @@ mod tests {
         tmp.write("broken/theme.toml", "not toml");
         let catalog = ThemeCatalog::new(builtin_themes().unwrap(), scan_themes(tmp.path()));
         assert!(matches!(catalog.errors(), [LoadError::Invalid { .. }]));
-        assert_eq!(catalog.themes().len(), 2);
+        assert_eq!(catalog.themes().len(), builtin_themes().unwrap().len());
     }
 
     #[test]
@@ -176,12 +184,23 @@ mod tests {
         let tmp = TempDir::new();
         tmp.write("u/theme.toml", manifest("user-theme", ""));
         let catalog = ThemeCatalog::new(builtin_themes().unwrap(), scan_themes(tmp.path()));
+        let mut extracted = 0;
         for installed in catalog.themes() {
-            assert_eq!(
-                installed.effective_palette().unwrap(),
-                installed.theme().palette
-            );
+            let palette = installed.effective_palette().unwrap();
+            let from_image = installed
+                .theme()
+                .wallpaper
+                .as_ref()
+                .is_some_and(|w| w.extract_palette);
+            if from_image {
+                // Taken from the wallpaper, not copied from the manifest.
+                extracted += 1;
+                assert_ne!(palette, installed.theme().palette);
+            } else {
+                assert_eq!(palette, installed.theme().palette);
+            }
         }
+        assert!(extracted > 0, "no built-in theme extracts its palette");
     }
 
     #[test]
