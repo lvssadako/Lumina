@@ -40,7 +40,8 @@ crates/lumina-plugin    plugin.toml format, Permission model
 crates/lumina-discord   Discord layer; today only the redacting `Token`
 crates/lumina-app       binary `lumina`; resolves the themes folder and loads the
                         theme catalog at startup; will own the window and wiring
-themes/builtin/         palette-only built-in themes (tests parse every file)
+themes/builtin/         built-in themes: `<id>.toml` (palette only) or `<id>/` with
+                        theme.toml, wallpaper and PROVENANCE.toml (tests check all)
 docs/                   ARCHITECTURE, THEMES, PLUGINS, ROADMAP, adr/
 ```
 
@@ -85,10 +86,17 @@ Dependency rules (details in ARCHITECTURE.md):
    `lumina_core::is_safe_relative_path` before using it.
 3. **Plugin permissions are enforced, not advisory.** Never add a way for a
    plugin to act without having requested the matching `Permission`.
-4. **No third-party copyrighted art.** Do not add wallpapers, icons or fonts from
-   games, anime or other franchises, and do not name those franchises in
-   built-in assets. Built-in themes use original artwork only. Wallpaper-driven
-   "inspired by" looks come from the user's own images plus palette extraction.
+4. **Only artwork we may redistribute.** Built-in wallpapers are either original
+   work or freely licensed images made by the community (the maintainer's
+   decision), and nothing else. Accepted licences are CC0 and public domain
+   only (the `License` enum in `lumina-theme`): the files are resized,
+   re-encoded and shipped inside the binary, so no attribution, share-alike,
+   non-commercial or no-derivatives terms. Every wallpaper folder has a
+   `PROVENANCE.toml` (author, source page, file, licence, changes) that a test
+   checks. Do not add wallpapers, icons or fonts from games, anime or other
+   franchises, or fan art of them, even if some licence is attached, and do not
+   name those franchises in built-in assets. Wallpaper-driven "inspired by"
+   looks come from the user's own images plus palette extraction.
 5. **No account automation.** No self-bot, mass-action, scraping or auto-reply
    features.
 6. **Do not publish releases or installers**, and do not remove the README

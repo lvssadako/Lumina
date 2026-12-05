@@ -8,10 +8,13 @@ project and what a good contribution looks like.
 - **Never post a Discord token** in an issue, a pull request, a log or a
   screenshot. If you think you leaked one, reset your Discord password
   immediately: that invalidates the token.
-- **Original artwork only.** Do not add wallpapers, icons or fonts unless you
-  created them or their licence allows redistribution under this project's
-  terms. Official art from games and anime is copyrighted and will not be
-  accepted, even as a "default theme".
+- **Only artwork we may redistribute.** Wallpapers that ship with Lumina must
+  be your own work or a community-made image under CC0 or in the public
+  domain, with a `PROVENANCE.toml` recording the author, source page and
+  licence (see [docs/THEMES.md](docs/THEMES.md#artwork-policy)). Do not add
+  icons or fonts unless you created them or their licence allows
+  redistribution under this project's terms. Official art from games and anime
+  is copyrighted and will not be accepted, even as a "default theme".
 - **No automation features.** Lumina is a client for a human to use. Features
   that automate an account (auto-replies, mass actions, scraping) will not be
   accepted.
@@ -70,7 +73,7 @@ built-in theme must:
 - pass `cargo test -p lumina-theme` (the tests parse every file in
   `themes/builtin/`),
 - reach a WCAG AA contrast ratio of 4.5 between text and its backgrounds,
-- ship only artwork you have the right to distribute.
+- ship only artwork you have the right to distribute, with its `PROVENANCE.toml`.
 
 ## Licence
 

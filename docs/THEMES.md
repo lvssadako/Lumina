@@ -213,8 +213,16 @@ hand.
 
 The themes that ship with Lumina are embedded in the binary
 (`lumina_theme::builtin_themes()`), so they work wherever it is installed. They
-are the files in [`themes/builtin/`](../themes/builtin); a test fails if a file
-there is not registered.
+live in [`themes/builtin/`](../themes/builtin), either as one file,
+`<id>.toml`, for a palette-only theme, or as a folder `<id>/` holding
+`theme.toml`, the wallpaper and `PROVENANCE.toml`. A test fails if something
+there is not registered, if a folder holds a file the theme does not use, or if
+the embedded image is not the one on disk.
+
+A `BuiltInTheme` carries its image (`wallpaper_bytes()`), its credit
+(`credit()`) and its palette (`effective_palette()`, extracted from the image
+when the theme asks for that). There is no folder to resolve a path against, so
+the manifest's `path` only has to match the embedded file name.
 
 ### The catalog
 
@@ -258,9 +266,31 @@ attached.
 
 ## Artwork policy
 
-Themes that ship with Lumina contain only artwork that this project owns or has a
-licence to redistribute. Official art from games, anime or other franchises is
-copyrighted by its owners and is **not** accepted as a built-in asset.
+Themes that ship with Lumina contain only artwork that this project may
+redistribute: original work, or free images made by the community. Official art
+from games, anime or other franchises, and fan art of it, is **not** accepted as
+a built-in asset, whatever licence is attached.
+
+A community image is accepted only if it is **CC0** or in the **public
+domain**. Lumina resizes it, re-encodes it and ships it inside the executable,
+so licences that need attribution, share-alike, or that forbid commercial use or
+changes are out. This is enforced by types: `PROVENANCE.toml` is parsed into a
+`Credit` whose `license` can only be `CC0-1.0` or `Public-Domain`, and anything
+else makes the theme fail to load, so the tests fail.
+
+Each wallpaper folder contains:
+
+- `wallpaper.jpg` (or `.png`, `.webp`): at most 1920 px on its longer side, at
+  most 400 KiB, with no metadata, since it is embedded in every build;
+- `PROVENANCE.toml`: `title`, `author`, `source_url`, `file_url`, `license`
+  (`CC0-1.0` or `Public-Domain`), `license_detail` (the source's own wording),
+  `license_url`, `retrieved` (`YYYY-MM-DD`), `original_size` and `changes`;
+- `theme.toml` with `extract_palette = true`, and a `license` that mentions the
+  artwork's licence (`CC0-1.0` or `LicenseRef-Public-Domain`), for example
+  `(MIT OR Apache-2.0) AND CC0-1.0`.
+
+Pick images without recognisable people, text, logos or watermarks, and check
+the licence on the source page, not only in a search result.
 
 Users are free to point their own themes at images on their own machine. A
 planned import feature will let a user pick any image and have the palette

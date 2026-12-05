@@ -104,7 +104,7 @@ pub fn import_wallpaper(
         return Err(ImportError::InvalidName);
     }
     let id = theme_id_for(name)?;
-    if builtin_themes()?.iter().any(|t| t.meta.id == id) {
+    if builtin_themes()?.iter().any(|t| t.theme().meta.id == id) {
         return Err(ImportError::ReservedId(id));
     }
     let target = themes_dir.join(id.as_str());

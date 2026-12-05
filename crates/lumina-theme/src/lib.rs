@@ -28,7 +28,7 @@ mod test_util;
 mod theme;
 mod wallpaper;
 
-pub use builtin::builtin_themes;
+pub use builtin::{BuiltInTheme, Credit, License, builtin_themes};
 pub use catalog::{InstalledTheme, ThemeCatalog};
 pub use color::{Color, ColorParseError};
 pub use error::{ExtractError, ThemeError};

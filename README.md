@@ -87,8 +87,9 @@ Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - [Theme format](docs/THEMES.md): palette, wallpaper and effects, with an example.
 - [Plugin format](docs/PLUGINS.md): manifest and permissions.
 
-Built-in themes ship with original artwork only. Lumina does not bundle
-third-party game art or other copyrighted wallpapers. Users can point a theme at
+Built-in wallpapers are original work or community-made images released under
+CC0 or into the public domain; each one is credited in its folder. Lumina does
+not bundle game art or other copyrighted wallpapers. Users can point a theme at
 their own images.
 
 ## Contributing

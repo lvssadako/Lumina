@@ -31,7 +31,9 @@ decisions are made; nothing here is a promise.
       (`WallpaperImage`, `LoadedTheme::effective_palette`)
 - [x] Detect edits to a theme folder (`ThemeReloader`, by polling)
 - [ ] Live switching and applying reloads in the UI (needs the UI framework)
-- [ ] Original artwork for the default wallpaper-driven themes
+- [x] Freely licensed (CC0 or public domain) community wallpapers for the
+      default wallpaper-driven themes, embedded with their credits
+      (`BuiltInTheme`)
 - [x] Import-your-own-wallpaper, core logic (`import_wallpaper`, `ThemeCatalog`)
 - [x] The application loads the built-in and user themes at startup and logs
       what it found (`lumina-app`)

@@ -1,12 +1,12 @@
 use lumina_core::ExtensionId;
 
-use crate::{LoadError, LoadedTheme, Palette, Theme, ThemeScan, WallpaperError};
+use crate::{BuiltInTheme, LoadError, LoadedTheme, Palette, Theme, ThemeScan, WallpaperError};
 
 /// A theme that is available to the user.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InstalledTheme {
     /// Ships with Lumina and is embedded in the binary.
-    BuiltIn(Theme),
+    BuiltIn(BuiltInTheme),
     /// Loaded from a folder the user (or a theme author) provided.
     User(LoadedTheme),
 }
@@ -16,7 +16,7 @@ impl InstalledTheme {
     #[must_use]
     pub fn theme(&self) -> &Theme {
         match self {
-            Self::BuiltIn(theme) => theme,
+            Self::BuiltIn(built_in) => built_in.theme(),
             Self::User(loaded) => &loaded.theme,
         }
     }
@@ -28,8 +28,8 @@ impl InstalledTheme {
     }
 
     /// The palette to draw the interface with. See
-    /// [`LoadedTheme::effective_palette`]; built-in themes have no wallpaper,
-    /// so theirs is always the one in the manifest.
+    /// [`LoadedTheme::effective_palette`] and
+    /// [`BuiltInTheme::effective_palette`].
     ///
     /// # Errors
     ///
@@ -37,7 +37,7 @@ impl InstalledTheme {
     /// extracted from a wallpaper that cannot be used.
     pub fn effective_palette(&self) -> Result<Palette, WallpaperError> {
         match self {
-            Self::BuiltIn(theme) => Ok(theme.palette.clone()),
+            Self::BuiltIn(built_in) => built_in.effective_palette(),
             Self::User(loaded) => loaded.effective_palette(),
         }
     }
@@ -61,7 +61,7 @@ impl ThemeCatalog {
     /// Combines the built-in themes with the result of
     /// [`scan_themes`](crate::scan_themes).
     #[must_use]
-    pub fn new(built_in: Vec<Theme>, user: ThemeScan) -> Self {
+    pub fn new(built_in: Vec<BuiltInTheme>, user: ThemeScan) -> Self {
         let mut themes: Vec<InstalledTheme> =
             built_in.into_iter().map(InstalledTheme::BuiltIn).collect();
         let built_in_count = themes.len();
