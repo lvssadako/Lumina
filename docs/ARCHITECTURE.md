@@ -36,7 +36,7 @@ testable without a window, a theme or a plugin.
 | Crate | Responsibility | State |
 | --- | --- | --- |
 | `lumina-core` | Types shared by several crates: `ExtensionId` (validated kebab-case identifier) and `is_safe_relative_path` (path-traversal guard). Kept tiny on purpose. | Implemented |
-| `lumina-theme` | The `theme.toml` format: `Theme`, `Palette`, `Color` (with WCAG contrast maths), wallpaper and effects. Parses and validates; does not render. | Implemented |
+| `lumina-theme` | The `theme.toml` format: `Theme`, `Palette`, `Color` (with WCAG contrast maths), wallpaper and effects. Parses and validates, loads theme folders from disk (`scan_themes`) and derives a palette from pixels (`extract_palette`); does not decode images and does not render. | Implemented |
 | `lumina-plugin` | The `plugin.toml` format and the `Permission` model. Parses and validates; does not run plugins. | Implemented |
 | `lumina-discord` | Gateway, REST and (later) voice. Today only the redacting `Token` type. | Stub |
 | `lumina-app` | The `lumina` binary. Will own the window, wire everything together and host the plugin runtime. | Stub |

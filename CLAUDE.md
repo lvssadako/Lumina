@@ -34,7 +34,8 @@ CI uses the latest stable Rust. If CI reports a lint you cannot reproduce, run
 
 ```text
 crates/lumina-core      ExtensionId, is_safe_relative_path
-crates/lumina-theme     theme.toml format, Color (WCAG contrast), validation
+crates/lumina-theme     theme.toml format, Color (WCAG contrast), validation,
+                        theme folder loader, palette extraction (pixels -> Palette)
 crates/lumina-plugin    plugin.toml format, Permission model
 crates/lumina-discord   Discord layer; today only the redacting `Token`
 crates/lumina-app       binary `lumina`; will own the window and wiring
@@ -111,10 +112,10 @@ consequences) in the same change as the code, and update the index in
 In order, see [docs/ROADMAP.md](docs/ROADMAP.md) for the full list:
 
 1. Run the UI framework spike described in ADR 0001 and record the result.
-2. Implement palette extraction from an image in `lumina-theme` (a pure function
-   from pixels to `Palette`, no UI types).
-3. Load themes from disk (built-in and user folders) with a small, testable
-   loader.
+2. Decode a wallpaper image (safely: it is untrusted input, so bound its size
+   and dimensions) and wire it to `extract_palette = true`. `extract_palette`
+   and `scan_themes` already exist in `lumina-theme`.
+3. Hot reload: watch a theme folder and re-load `theme.toml` when it changes.
 
 ## Definition of done
 

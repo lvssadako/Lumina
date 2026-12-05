@@ -87,7 +87,7 @@ computes it. Built-in themes are required to meet this, and a test enforces it.
 | `path` | string | none (required) | Image file, relative to the theme folder. |
 | `blur` | float | `0.0` | Gaussian blur radius in logical pixels, `0` to `64`. |
 | `dim` | float | `0.0` | Black overlay opacity, `0.0` to `1.0`, to keep text readable. |
-| `extract_palette` | bool | `false` | **Reserved, not implemented yet.** Will derive the palette from the image. |
+| `extract_palette` | bool | `false` | **Reserved, not wired yet.** Will derive the palette from the image instead of `[palette]`. The algorithm exists (see [Palette extraction](#palette-extraction)); decoding the image is not implemented yet, so the flag has no effect today. |
 
 `path` must be a portable relative path: `/` as separator, no leading `/`, no
 `..` or `.` segments, no empty segments, no `\` and no `:`. Anything else is
@@ -99,6 +99,68 @@ rejected, so a theme cannot read files outside its own folder.
 | --- | --- | --- | --- |
 | `glass` | bool | `false` | Translucent, blurred panels over the wallpaper. |
 | `corner_radius` | integer | `8` | Corner radius in logical pixels, `0` to `255`. |
+
+## Palette extraction
+
+`lumina_theme::extract_palette(pixels, scheme)` derives a complete `[palette]`
+from the pixels of an image. It is what will back `extract_palette = true` and
+the "import your own wallpaper" flow. It is a pure function: it takes already
+decoded pixels (downscale large images first) and returns a `Palette`.
+
+- The **accent** is the dominant hue of the image. Pixels are weighted by their
+  chroma squared, so a vivid subject wins over a large washed-out background.
+- **Surfaces and text** are neutrals lightly tinted with that hue, more strongly
+  the more colourful the image is. A monochrome image gives neutral greys and an
+  indigo accent.
+- `Scheme::Dark` and `Scheme::Light` choose the kind of interface;
+  `Scheme::Auto` picks light for bright images and dark otherwise.
+- **The result is always readable.** Text, muted text and the status colours reach
+  a contrast ratio of at least 4.5 against `background`, `surface` and
+  `surface_raised`, and `accent_text` reaches 4.5 against `accent`, whatever the
+  image. A test sweeps the whole colour wheel to prove it. Colours are computed
+  in OKLCH so that lightness looks even across hues.
+- Fully transparent pixels are ignored; an image with no visible pixels is an
+  error.
+
+## Theme folders and loading
+
+A theme lives in its own folder, with `theme.toml` at the top:
+
+```text
+themes/
+  midnight/
+    theme.toml
+    art/background.webp
+  sunrise/
+    theme.toml
+```
+
+`lumina_theme::scan_themes(dir)` loads every theme folder directly inside
+`dir`:
+
+- A broken theme never stops the others from loading. The scan returns the
+  themes that loaded **and** a list of errors (one per skipped folder) to show
+  to the user.
+- A folder that does not exist holds no themes; that is not an error.
+- Files, and folders whose name starts with `.`, are ignored. Symbolic links to
+  theme folders are followed.
+- A folder without `theme.toml` is reported as an error rather than skipped
+  silently.
+- If two folders declare the same `id`, the first by folder name is kept and the
+  other is reported. Theme ids must be unique among installed themes.
+- `theme.toml` must be a regular file of at most 64 KiB (`MAX_THEME_FILE_BYTES`).
+
+Theme folders are **untrusted input**. `LoadedTheme::wallpaper_file()` resolves
+the wallpaper to a file that exists and is a regular file *inside* the theme
+folder. It checks the path again and follows symbolic links, so a link to a file
+elsewhere on the machine is refused.
+
+The themes that ship with Lumina are embedded in the binary
+(`lumina_theme::builtin_themes()`), so they work wherever it is installed. They
+are the files in [`themes/builtin/`](../themes/builtin); a test fails if a file
+there is not registered. Merging built-in and user themes, and deciding which
+wins when their ids collide, is the application's job and is not implemented
+yet.
 
 ## Strictness and versioning
 
@@ -123,7 +185,9 @@ requires Lumina to redistribute that game's art.
 
 Planned, and documented here so nobody builds on assumptions:
 
-- Palette extraction from the wallpaper (`extract_palette`).
+- Reading `extract_palette = true` from a theme: decoding the wallpaper image
+  and feeding its pixels to `extract_palette`.
+- Hot reload when `theme.toml` changes.
 - Fonts and font sizes.
 - Per-server theme overrides.
 - Animated or video wallpapers and parallax depth layers.

@@ -14,15 +14,21 @@
 //! assert_eq!(theme.meta.id.as_str(), "nocturne");
 //! ```
 
+mod builtin;
 mod color;
 mod error;
 mod extract;
+mod load;
 mod oklch;
 mod theme;
 
+pub use builtin::builtin_themes;
 pub use color::{Color, ColorParseError};
 pub use error::{ExtractError, ThemeError};
 pub use extract::{Scheme, extract_palette};
+pub use load::{
+    LoadError, LoadedTheme, MAX_THEME_FILE_BYTES, THEME_FILE_NAME, ThemeScan, scan_themes,
+};
 pub use theme::{
     Effects, MAX_WALLPAPER_BLUR, MIN_TEXT_CONTRAST, Palette, SCHEMA_VERSION, Theme, ThemeMeta,
     Wallpaper,
