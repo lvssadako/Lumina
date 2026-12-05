@@ -1,0 +1,21 @@
+[package]
+name = "lumina-app"
+description = "The Lumina desktop application."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "lumina"
+path = "src/main.rs"
+
+[dependencies]
+lumina-core.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

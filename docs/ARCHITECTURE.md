@@ -1,0 +1,88 @@
+# Architecture
+
+This document explains how Lumina is organised and the rules that keep it that
+way. It describes what exists **today** and marks what is still undecided.
+
+## Overview
+
+Lumina is a Cargo workspace. Each crate has one job, and dependencies only point
+in one direction.
+
+```mermaid
+graph TD
+    app[lumina-app<br/><i>binary: lumina</i>]
+    theme[lumina-theme]
+    plugin[lumina-plugin]
+    discord[lumina-discord]
+    core[lumina-core]
+
+    app --> theme
+    app --> plugin
+    app --> discord
+    app --> core
+    theme --> core
+    plugin --> core
+```
+
+`lumina-discord` has no dependency on the other library crates. It is shown
+connected to the app only, on purpose: the Discord layer must stay usable and
+testable without a window, a theme or a plugin.
+
+## Crates
+
+| Crate | Responsibility | State |
+| --- | --- | --- |
+| `lumina-core` | Types shared by several crates: `ExtensionId` (validated kebab-case identifier) and `is_safe_relative_path` (path-traversal guard). Kept tiny on purpose. | Implemented |
+| `lumina-theme` | The `theme.toml` format: `Theme`, `Palette`, `Color` (with WCAG contrast maths), wallpaper and effects. Parses and validates; does not render. | Implemented |
+| `lumina-plugin` | The `plugin.toml` format and the `Permission` model. Parses and validates; does not run plugins. | Implemented |
+| `lumina-discord` | Gateway, REST and (later) voice. Today only the redacting `Token` type. | Stub |
+| `lumina-app` | The `lumina` binary. Will own the window, wire everything together and host the plugin runtime. | Stub |
+
+## Dependency rules
+
+1. `lumina-core` depends on no other workspace crate.
+2. `lumina-theme` and `lumina-plugin` depend only on `lumina-core`. They never
+   depend on each other or on `lumina-discord`.
+3. `lumina-discord` depends on no UI, theme or plugin code.
+4. Only `lumina-app` (or a future `lumina-ui` crate it depends on) may depend on
+   a GUI toolkit. Every other crate stays free of rendering code so that it can
+   be unit-tested headlessly.
+5. No cycles. If two crates need the same type, move it down into `lumina-core`.
+
+## Design principles
+
+- **Themes are data, not code.** A theme is a validated TOML file. It can be
+  shared, diffed and reviewed. It cannot execute anything.
+- **Manifests are untrusted input.** Themes and plugins come from third parties.
+  Schemas are strict (`deny_unknown_fields`), versioned (`schema`), and every
+  path goes through `is_safe_relative_path`.
+- **Parse, don't validate.** Invalid states are made unrepresentable with types
+  (`ExtensionId`, `Color`, `Permission`) so the rest of the code never re-checks.
+- **Secrets are hard to leak.** Credentials live in `Token`, which has no
+  `Display` or `Serialize` and a redacting `Debug`.
+- **Permissions are explicit.** A plugin can only use what its manifest
+  requested and the user approved.
+- **No `unsafe`.** `unsafe_code = "forbid"` is set for the whole workspace.
+
+## Data flow (target design)
+
+```text
+theme.toml ──► lumina-theme ──► Theme ─────────────┐
+                                                    ├──► lumina-app ──► window
+wallpaper ───► palette extraction ──► Palette ──────┘        ▲
+                                                             │
+Discord ◄──► lumina-discord ──► events/state ────────────────┤
+                                                             │
+plugin.toml ─► lumina-plugin ─► runtime (undecided) ─────────┘
+```
+
+## Open decisions
+
+These are tracked as architecture decision records. Until they are decided, do
+not build on assumptions about them.
+
+| Decision | Record |
+| --- | --- |
+| Which UI framework renders the interface | [ADR 0001](adr/0001-ui-framework.md) |
+| How plugins are executed and sandboxed | [ADR 0002](adr/0002-plugin-runtime.md) |
+| How Lumina authenticates and talks to Discord | [ADR 0003](adr/0003-discord-access-model.md) |

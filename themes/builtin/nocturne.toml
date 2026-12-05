@@ -1,0 +1,28 @@
+# Nocturne: a deep midnight-blue dark theme.
+# Palette-only on purpose. Wallpaper-driven built-in themes will ship with
+# original artwork that this project owns or has licensed.
+
+[theme]
+schema = 1
+id = "nocturne"
+name = "Nocturne"
+version = "0.1.0"
+authors = ["Lumina contributors"]
+description = "Deep midnight blues with a cool periwinkle accent."
+license = "MIT OR Apache-2.0"
+
+[palette]
+background = "#0b0d17"
+surface = "#12162a"
+surface_raised = "#1a2040"
+text = "#e8eaf6"
+text_muted = "#9aa3c7"
+accent = "#8b9bff"
+accent_text = "#0b0d17"
+success = "#5ee0a0"
+warning = "#ffcf5c"
+danger = "#ff6b81"
+
+[effects]
+glass = false
+corner_radius = 10

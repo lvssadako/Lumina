@@ -1,0 +1,121 @@
+# CLAUDE.md
+
+Guidance for Claude Code (and any other coding agent) working in this repository.
+Humans: see [CONTRIBUTING.md](CONTRIBUTING.md); the rules there apply to you too.
+
+## What this project is
+
+**Lumina** is a native, theme-first desktop client for Discord, written in Rust.
+Its identity is wallpaper-driven themes (palette extracted from an image, blur
+and glass effects) plus a safe plugin system. It is **pre-alpha**: the file
+formats and a few safety types exist; there is no UI, no Discord connection and
+no plugin runtime yet. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
+[docs/ROADMAP.md](docs/ROADMAP.md) before starting anything non-trivial.
+
+## Commands
+
+```sh
+cargo build --workspace
+cargo test --workspace --all-features
+cargo fmt --all
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+cargo run -p lumina-app            # the binary is called `lumina`
+cargo test -p lumina-theme         # one crate
+```
+
+These exact checks run in CI on Linux, Windows and macOS. A change is not done
+until fmt, clippy (warnings are errors), tests and docs all pass.
+
+## Layout
+
+```text
+crates/lumina-core      ExtensionId, is_safe_relative_path
+crates/lumina-theme     theme.toml format, Color (WCAG contrast), validation
+crates/lumina-plugin    plugin.toml format, Permission model
+crates/lumina-discord   Discord layer; today only the redacting `Token`
+crates/lumina-app       binary `lumina`; will own the window and wiring
+themes/builtin/         palette-only built-in themes (tests parse every file)
+docs/                   ARCHITECTURE, THEMES, PLUGINS, ROADMAP, adr/
+```
+
+Dependency rules (details in ARCHITECTURE.md):
+
+- `lumina-core` depends on no workspace crate.
+- `lumina-theme` and `lumina-plugin` depend only on `lumina-core`, never on each
+  other or on `lumina-discord`.
+- `lumina-discord` depends on no UI, theme or plugin code.
+- GUI-toolkit code lives only in `lumina-app` (or a UI crate it depends on).
+- No dependency cycles. Shared types go down into `lumina-core`.
+
+## Conventions
+
+- **Edition 2024**, stable toolchain (`rust-toolchain.toml`).
+- Dependencies are declared once in the root `Cargo.toml` under
+  `[workspace.dependencies]`; crates use `dep.workspace = true`. Add new
+  dependencies there, with the narrowest feature set that works.
+- Every crate has `[lints] workspace = true`. The workspace enables clippy
+  `pedantic` and forbids `unsafe_code`. Do not add `#[allow(...)]` to silence a
+  lint without a comment explaining why; prefer fixing the code.
+- Every public item has a doc comment (`missing_docs`), and fallible public
+  functions have a `# Errors` section.
+- Libraries return typed errors with `thiserror`; do not use `unwrap` or
+  `expect` outside tests. Use `tracing` for logging, never `println!` in
+  library code.
+- Parse, don't validate: model invariants as types (`ExtensionId`, `Color`,
+  `Permission`) rather than re-checking strings.
+- Tests live next to the code (`#[cfg(test)] mod tests`). Cover failure cases,
+  not only the happy path. Doc examples are tests too.
+- Commit messages follow Conventional Commits (`feat(theme): ...`).
+- `Cargo.lock` is committed (this is an application).
+
+## Security and legal rules (do not bend these)
+
+1. **Never log, print, serialise or put a Discord token in an error message.**
+   Credentials are always the `lumina_discord::Token` type. Do not add `Display`,
+   `Serialize` or a non-redacting `Debug` to it. Tokens go to the OS credential
+   store, never to plain files.
+2. **Manifests are untrusted input.** Keep `#[serde(deny_unknown_fields)]`, keep
+   the `schema` version check, and pass every path from a manifest through
+   `lumina_core::is_safe_relative_path` before using it.
+3. **Plugin permissions are enforced, not advisory.** Never add a way for a
+   plugin to act without having requested the matching `Permission`.
+4. **No third-party copyrighted art.** Do not add wallpapers, icons or fonts from
+   games, anime or other franchises, and do not name those franchises in
+   built-in assets. Built-in themes use original artwork only. Wallpaper-driven
+   "inspired by" looks come from the user's own images plus palette extraction.
+5. **No account automation.** No self-bot, mass-action, scraping or auto-reply
+   features.
+6. **Do not publish releases or installers**, and do not remove the README
+   disclaimer, until ADR 0003 is accepted.
+7. No `unsafe` code.
+
+## Open decisions: do not assume the answer
+
+| Decision | Record | What it blocks |
+| --- | --- | --- |
+| UI framework | [ADR 0001](docs/adr/0001-ui-framework.md) | Any real UI work |
+| Plugin runtime | [ADR 0002](docs/adr/0002-plugin-runtime.md) | Running plugin code |
+| How Lumina talks to Discord | [ADR 0003](docs/adr/0003-discord-access-model.md) | Final design of `lumina-discord`, releases |
+
+If a task needs one of these, **stop and ask the maintainer** rather than picking
+silently. If the maintainer decides, update the ADR (status, decision,
+consequences) in the same change as the code, and update the index in
+`docs/adr/README.md`.
+
+## Suggested next steps
+
+In order, see [docs/ROADMAP.md](docs/ROADMAP.md) for the full list:
+
+1. Run the UI framework spike described in ADR 0001 and record the result.
+2. Implement palette extraction from an image in `lumina-theme` (a pure function
+   from pixels to `Palette`, no UI types).
+3. Load themes from disk (built-in and user folders) with a small, testable
+   loader.
+
+## Definition of done
+
+- fmt, clippy, tests and `cargo doc` pass with no warnings.
+- New behaviour has tests, including failure cases.
+- Public items are documented; affected files in `docs/` are updated.
+- Dependency rules and security rules above still hold.
