@@ -1,0 +1,27 @@
+# Argent: a bright, silvery light theme.
+# Palette-only on purpose. See nocturne.toml for the note about artwork.
+
+[theme]
+schema = 1
+id = "argent"
+name = "Argent"
+version = "0.1.0"
+authors = ["Lumina contributors"]
+description = "Cool silver-grey surfaces with an indigo accent."
+license = "MIT OR Apache-2.0"
+
+[palette]
+background = "#f4f5f8"
+surface = "#ffffff"
+surface_raised = "#e9ebf1"
+text = "#1a1d29"
+text_muted = "#5a6075"
+accent = "#4a5bd6"
+accent_text = "#ffffff"
+success = "#1f8f5f"
+warning = "#a86a00"
+danger = "#c62e47"
+
+[effects]
+glass = false
+corner_radius = 10

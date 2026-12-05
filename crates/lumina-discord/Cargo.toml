@@ -1,0 +1,12 @@
+[package]
+name = "lumina-discord"
+description = "Discord connectivity layer for Lumina (gateway and REST). Work in progress."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

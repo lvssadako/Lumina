@@ -1,21 +1,123 @@
 # Lumina
 
-A native, theme-first desktop client for Discord, written in Rust.
+**A native, theme-first desktop client for Discord, written in Rust.**
 
-Parallax is built around one idea: your chat app should look and feel the way
-you want. Themes are driven by wallpapers, with colors extracted automatically,
-and everything from blur and glass effects to fonts and accents can be customized
-or shared as a theme package. A plugin system, in the spirit of BetterDiscord and
+[![CI](https://github.com/lvssadako/Lumina/actions/workflows/ci.yml/badge.svg)](https://github.com/lvssadako/Lumina/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha-orange.svg)
+
+Lumina is built around one idea: your chat app should look and feel the way you
+want. Themes are driven by wallpapers, with colours extracted automatically, and
+everything from blur and glass effects to fonts and accents can be customised or
+shared as a theme package. A plugin system, in the spirit of BetterDiscord and
 Vencord, extends the client without touching its core.
 
-## Features
-- Wallpaper-driven themes with automatic palette extraction
-- Built-in themes inspired by anime-style game aesthetics (original artwork)
-- Plugin and theme system with a permission model
-- Native performance: no Electron
-- Cross-platform: Windows, macOS, Linux
+> [!WARNING]
+> **Lumina is pre-alpha and cannot connect to Discord yet.** Today the repository
+> contains the project foundations only: the theme and plugin file formats with
+> validation, a safe credential type, and the build and CI setup. Read the
+> [disclaimer](#disclaimer) before using any third-party Discord client.
+
+## Goals
+
+- **Theme-first.** Wallpaper-driven themes, with a palette extracted from the
+  image, live switching and a shareable theme format.
+- **Native and fast.** No Electron, no bundled browser. Low memory use, quick
+  startup.
+- **Extensible, but safe.** Plugins declare the permissions they need and run
+  inside a sandbox the user controls.
+- **Polished.** Consistent, accessible, carefully animated interface.
+- **Cross-platform.** Windows, macOS and Linux.
+
+## Status
+
+| Area | State |
+| --- | --- |
+| Theme format and validation (`lumina-theme`) | Implemented |
+| Plugin manifest and permission model (`lumina-plugin`) | Implemented |
+| Safe credential type (`lumina-discord::Token`) | Implemented |
+| Palette extraction from wallpapers | Planned |
+| User interface | Planned, framework not chosen yet |
+| Discord connection (gateway and REST) | Planned, access model not decided yet |
+| Plugin runtime | Planned, runtime not chosen yet |
+| Voice and video | Planned |
+
+See the [roadmap](docs/ROADMAP.md) for the milestones and the
+[architecture decision records](docs/adr/README.md) for the open questions.
+
+## Building from source
+
+You need a recent stable [Rust toolchain](https://rustup.rs). The repository pins
+the channel and the required components in `rust-toolchain.toml`.
+
+```sh
+git clone https://github.com/lvssadako/Lumina.git
+cd Lumina
+
+cargo build --workspace       # build everything
+cargo test --workspace        # run the tests
+cargo run -p lumina-app       # run the application (a stub for now)
+```
+
+Before sending a pull request, run the same checks as CI:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+```
+
+## Project layout
+
+```text
+crates/
+  lumina-core/      Shared primitives: extension identifiers, path safety
+  lumina-theme/     Theme file format, colours, validation
+  lumina-plugin/    Plugin manifest and permission model
+  lumina-discord/   Discord connectivity (gateway, REST), credential type
+  lumina-app/       The desktop application (binary: `lumina`)
+themes/builtin/     Themes that ship with Lumina
+docs/               Architecture, file formats, roadmap, decision records
+```
+
+Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Themes and plugins
+
+- [Theme format](docs/THEMES.md): palette, wallpaper and effects, with an example.
+- [Plugin format](docs/PLUGINS.md): manifest and permissions.
+
+Built-in themes ship with original artwork only. Lumina does not bundle
+third-party game art or other copyrighted wallpapers. Users can point a theme at
+their own images.
+
+## Contributing
+
+Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) first.
+To report a vulnerability, follow [SECURITY.md](SECURITY.md) instead of opening a
+public issue.
 
 ## Disclaimer
-Parallax is an unofficial project and is not affiliated with or endorsed by
-Discord Inc. Using a third-party client with a user account may violate
-Discord's Terms of Service and could put your account at risk. Use at your own risk.
+
+Lumina is an **unofficial** project. It is not affiliated with, endorsed by or
+sponsored by Discord Inc. "Discord" is a trademark of Discord Inc.
+
+Using a third-party client with a regular user account can violate
+[Discord's Terms of Service](https://discord.com/terms) and may lead to
+account restrictions or termination. How Lumina connects to Discord is still an
+open decision, documented in
+[ADR 0003](docs/adr/0003-discord-access-model.md). Whatever is chosen, you use
+Lumina at your own risk.
+
+## License
+
+Licensed under either of
+
+- [Apache License, Version 2.0](LICENSE-APACHE)
+- [MIT license](LICENSE-MIT)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in Lumina by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.
