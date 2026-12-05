@@ -148,12 +148,15 @@ themes/
   silently.
 - If two folders declare the same `id`, the first by folder name is kept and the
   other is reported. Theme ids must be unique among installed themes.
-- `theme.toml` must be a regular file of at most 64 KiB (`MAX_THEME_FILE_BYTES`).
+- `theme.toml` must be a regular file of at most 64 KiB (`MAX_THEME_FILE_BYTES`),
+  and it must live inside the theme folder: a symbolic link to a file elsewhere
+  is refused, so a hostile folder cannot get another file quoted back in a
+  parse error.
 
 Theme folders are **untrusted input**. `LoadedTheme::wallpaper_file()` resolves
 the wallpaper to a file that exists and is a regular file *inside* the theme
 folder. It checks the path again and follows symbolic links, so a link to a file
-elsewhere on the machine is refused.
+elsewhere on the machine is refused. Links that stay inside the folder are fine.
 
 The themes that ship with Lumina are embedded in the binary
 (`lumina_theme::builtin_themes()`), so they work wherever it is installed. They

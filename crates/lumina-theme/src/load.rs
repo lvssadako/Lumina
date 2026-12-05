@@ -70,10 +70,10 @@ pub enum LoadError {
         first: PathBuf,
     },
 
-    /// The wallpaper resolves to a file outside the theme folder, for example
-    /// through a symbolic link.
-    #[error("wallpaper `{}` is outside the theme folder", .0.display())]
-    WallpaperOutsideTheme(PathBuf),
+    /// A file of the theme (the manifest or the wallpaper) resolves to a place
+    /// outside the theme folder, for example through a symbolic link.
+    #[error("`{}` is outside the theme folder", .0.display())]
+    OutsideThemeFolder(PathBuf),
 }
 
 impl LoadError {
@@ -104,7 +104,10 @@ impl LoadedTheme {
     /// theme.
     pub fn load(dir: &Path) -> Result<Self, LoadError> {
         let path = dir.join(THEME_FILE_NAME);
-        let source = read_manifest(&path)?;
+        // A manifest that is a link to some file elsewhere would let a hostile
+        // folder get that file quoted back in a parse error.
+        let resolved = resolve_inside(dir, &path)?;
+        let source = read_manifest(&resolved, &path)?;
         let theme = Theme::from_toml(&source).map_err(|source| LoadError::Invalid {
             path: path.clone(),
             source,
@@ -144,12 +147,7 @@ impl LoadedTheme {
             });
         }
 
-        let file = self.dir.join(&wallpaper.path);
-        let resolved = fs::canonicalize(&file).map_err(|e| LoadError::io(&file, e))?;
-        let root = fs::canonicalize(&self.dir).map_err(|e| LoadError::io(&self.dir, e))?;
-        if !resolved.starts_with(&root) {
-            return Err(LoadError::WallpaperOutsideTheme(file));
-        }
+        let resolved = resolve_inside(&self.dir, &self.dir.join(&wallpaper.path))?;
         let metadata = fs::metadata(&resolved).map_err(|e| LoadError::io(&resolved, e))?;
         if !metadata.is_file() {
             return Err(LoadError::NotAFile(resolved));
@@ -158,21 +156,38 @@ impl LoadedTheme {
     }
 }
 
+/// Resolves `file` through the filesystem (following symbolic links) and
+/// returns its canonical path, provided it lies inside `dir`.
+///
+/// This is the single place that decides whether a file named by a theme
+/// really belongs to it. The check is made when called; see
+/// [`LoadedTheme::wallpaper_file`] for what that does and does not guarantee.
+fn resolve_inside(dir: &Path, file: &Path) -> Result<PathBuf, LoadError> {
+    let resolved = fs::canonicalize(file).map_err(|e| LoadError::io(file, e))?;
+    let root = fs::canonicalize(dir).map_err(|e| LoadError::io(dir, e))?;
+    if resolved.starts_with(&root) {
+        Ok(resolved)
+    } else {
+        Err(LoadError::OutsideThemeFolder(file.to_owned()))
+    }
+}
+
 /// Reads a manifest, refusing anything that is not a small regular file.
-fn read_manifest(path: &Path) -> Result<String, LoadError> {
-    let metadata = fs::metadata(path).map_err(|e| LoadError::io(path, e))?;
+/// `shown` is the path to name in errors (`path` may be an ugly canonical one).
+fn read_manifest(path: &Path, shown: &Path) -> Result<String, LoadError> {
+    let metadata = fs::metadata(path).map_err(|e| LoadError::io(shown, e))?;
     if !metadata.is_file() {
-        return Err(LoadError::NotAFile(path.to_owned()));
+        return Err(LoadError::NotAFile(shown.to_owned()));
     }
     // Do not trust the size above: the file may grow before it is read, so the
     // read itself is bounded too, by one byte more than allowed.
-    let file = fs::File::open(path).map_err(|e| LoadError::io(path, e))?;
+    let file = fs::File::open(path).map_err(|e| LoadError::io(shown, e))?;
     let mut text = String::new();
     file.take(MAX_THEME_FILE_BYTES + 1)
         .read_to_string(&mut text)
-        .map_err(|e| LoadError::io(path, e))?;
+        .map_err(|e| LoadError::io(shown, e))?;
     if u64::try_from(text.len()).map_or(true, |len| len > MAX_THEME_FILE_BYTES) {
-        return Err(LoadError::TooLarge(path.to_owned()));
+        return Err(LoadError::TooLarge(shown.to_owned()));
     }
     Ok(text)
 }
@@ -545,8 +560,36 @@ danger = "#ff0000"
         let loaded = LoadedTheme::load(&tmp.path().join("evil")).unwrap();
         assert!(matches!(
             loaded.wallpaper_file(),
-            Err(LoadError::WallpaperOutsideTheme(_))
+            Err(LoadError::OutsideThemeFolder(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_manifest_symlink_pointing_outside_the_folder_is_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new();
+        // Not a theme at all: the point is that it must never even be read,
+        // since a parse error would quote its contents.
+        let secret = tmp.write("secret.txt", "TOP-SECRET-VALUE = oops oops");
+        fs::create_dir(tmp.path().join("evil")).unwrap();
+        symlink(&secret, tmp.path().join("evil/theme.toml")).unwrap();
+
+        let err = LoadedTheme::load(&tmp.path().join("evil")).unwrap_err();
+        assert!(matches!(err, LoadError::OutsideThemeFolder(_)), "{err}");
+        assert!(!err.to_string().contains("TOP-SECRET"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_manifest_symlink_inside_the_folder_is_fine() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new();
+        tmp.write("ok/real/theme.toml", manifest("linked-manifest", ""));
+        symlink("real/theme.toml", tmp.path().join("ok/theme.toml")).unwrap();
+        assert!(LoadedTheme::load(&tmp.path().join("ok")).is_ok());
     }
 
     #[cfg(unix)]
