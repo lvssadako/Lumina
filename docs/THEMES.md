@@ -234,6 +234,17 @@ It compares modification time and length, so a rewrite that changes neither is
 missed. That is a limit of polling metadata, and not a problem for editing by
 hand.
 
+**In the application**, when the theme in use is one of yours (not a built-in
+one), Lumina looks at its folder once a second. Save `theme.toml` or the
+wallpaper and the change appears without restarting. If the saved file cannot be
+loaded, the last good version stays on screen and a warning explains why, on the
+Settings page and in the title bar of every other page, until it is fixed. If
+you change the theme's `id`, Lumina follows the folder and remembers the new id.
+An id that belongs to a built-in theme is refused and reported, as ever. Adding
+or deleting whole theme folders is noticed the next time the application
+looks for themes (for instance after you import a wallpaper), not by this
+watcher.
+
 The themes that ship with Lumina are embedded in the binary
 (`lumina_theme::builtin_themes()`), so they work wherever it is installed. They
 live in [`themes/builtin/`](../themes/builtin), either as one file,

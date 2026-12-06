@@ -350,14 +350,29 @@ fn main_area(app: &App) -> Element<'_, Message> {
         .on_press_maybe(enabled.then_some(message))
         .style(move |_theme, status| look.control(Control::Bar, status))
     };
-    let bar = row![
+    let mut bar = row![
         nav_button("‹", shell.can_go_back(), Message::Back),
         nav_button("›", shell.can_go_forward(), Message::Forward),
         text(title).font(bold()).size(15),
+        space().width(Length::Fill),
     ]
     .spacing(6)
     .align_y(Alignment::Center)
     .padding(Padding::from([10.0, 14.0]));
+    // A theme author who saves a typo must see that it was not applied, on
+    // whatever page they are looking at.
+    if app.reload_error().is_some() && shell.page() != Page::Settings {
+        bar = bar.push(
+            button(
+                text("⚠ The last change to your theme was not applied")
+                    .size(13)
+                    .color(look.warning()),
+            )
+            .padding(Padding::from([6.0, 10.0]))
+            .on_press(Message::Open(Page::Settings))
+            .style(move |_theme, status| look.control(Control::Bar, status)),
+        );
+    }
 
     let page: Element<'_, Message> = match shell.page() {
         Page::Home => home_page(app),
@@ -463,6 +478,16 @@ fn settings_page(app: &App) -> Element<'_, Message> {
                 .color(look.warning()),
         );
     }
+    if let Some(error) = app.reload_error() {
+        page = page.push(
+            text(format!(
+                "The last change to this theme could not be applied, so the previous \
+                 version is still shown: {error}"
+            ))
+            .size(13)
+            .color(look.warning()),
+        );
+    }
     for error in app.catalog().errors() {
         page = page.push(
             text(format!("Skipped a theme: {error}"))
@@ -471,6 +496,13 @@ fn settings_page(app: &App) -> Element<'_, Message> {
         );
     }
     page = page.push(import_section(app));
+    if app.is_watching() {
+        page = page.push(
+            text("Changes you save to this theme's files show up straight away.")
+                .size(12)
+                .color(look.muted()),
+        );
+    }
     page = page.push(
         text(match app.user_dir() {
             Some(dir) => format!("Your own themes go in {}", dir.display()),

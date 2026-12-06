@@ -15,6 +15,7 @@ mod shell;
 mod test_util;
 mod themes;
 mod view;
+mod watch;
 
 use iced::{Size, window};
 use tracing_subscriber::EnvFilter;
@@ -35,7 +36,7 @@ fn main() -> iced::Result {
 
     iced::application(App::boot, App::update, view::view)
         .title("Lumina")
-        .subscription(|_app: &App| App::subscription())
+        .subscription(App::subscription)
         .theme(|app: &App| app.look().theme())
         .style(|app: &App, _theme| app.look().window_style())
         .window(window::Settings {
