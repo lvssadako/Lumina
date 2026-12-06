@@ -6,6 +6,7 @@
 //! Discord yet: that is waiting on ADR 0003.
 
 mod app;
+mod import;
 mod look;
 mod paths;
 mod settings;
@@ -34,6 +35,7 @@ fn main() -> iced::Result {
 
     iced::application(App::boot, App::update, view::view)
         .title("Lumina")
+        .subscription(|_app: &App| App::subscription())
         .theme(|app: &App| app.look().theme())
         .style(|app: &App, _theme| app.look().window_style())
         .window(window::Settings {

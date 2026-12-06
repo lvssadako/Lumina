@@ -2,11 +2,12 @@
 
 use std::path::{Path, PathBuf};
 
-use iced::{Task, widget::image};
+use iced::{Event, Subscription, Task, event, widget::image, window};
 use lumina_core::ExtensionId;
-use lumina_theme::{Backdrop, Color, Effects, InstalledTheme, Palette, ThemeCatalog};
+use lumina_theme::{Backdrop, Color, Effects, InstalledTheme, Palette, Scheme, ThemeCatalog};
 
 use crate::{
+    import::{ImportForm, Request},
     look::Look,
     paths,
     settings::Settings,
@@ -125,6 +126,8 @@ pub(crate) struct App {
     backdrop: Option<image::Handle>,
     /// Why the active theme is not exactly as made, to show in Settings.
     problem: Option<String>,
+    /// The "import a wallpaper" form in Settings.
+    import: ImportForm,
 }
 
 /// Something that happened.
@@ -137,6 +140,18 @@ pub(crate) enum Message {
     SelectTheme(ExtensionId),
     /// A theme finished preparing.
     ThemeReady(Box<Prepared>),
+    /// The path field of the import form changed.
+    ImportPathEdited(String),
+    /// The name field of the import form changed.
+    ImportNameEdited(String),
+    /// A colour scheme was chosen in the import form.
+    ImportSchemeChosen(Scheme),
+    /// The import form was submitted.
+    ImportSubmitted,
+    /// An import ended: the id of the new theme, or why it failed.
+    Imported(Result<ExtensionId, String>),
+    /// A file was dropped on the window.
+    FileDropped(PathBuf),
 }
 
 impl App {
@@ -195,6 +210,7 @@ impl App {
             look,
             backdrop: None,
             problem: None,
+            import: ImportForm::default(),
         };
         (app, task.unwrap_or_else(Task::none))
     }
@@ -211,8 +227,63 @@ impl App {
             }
             Message::SelectTheme(id) => return self.select_theme(&id),
             Message::ThemeReady(prepared) => self.apply(*prepared),
+            Message::ImportPathEdited(path) => self.import.set_path(path),
+            Message::ImportNameEdited(name) => self.import.set_name(name),
+            Message::ImportSchemeChosen(scheme) => self.import.set_scheme(scheme),
+            Message::ImportSubmitted => return self.start_import(),
+            Message::Imported(result) => return self.finish_import(result),
+            Message::FileDropped(file) => {
+                let _ = self.shell.open(Page::Settings);
+                self.import.drop_file(&file);
+            }
         }
         Task::none()
+    }
+
+    /// What the window listens to besides its own widgets: files dropped on it.
+    pub(crate) fn subscription() -> Subscription<Message> {
+        event::listen_with(|event, _status, _window| match event {
+            Event::Window(window::Event::FileDropped(file)) => Some(Message::FileDropped(file)),
+            _ => None,
+        })
+    }
+
+    fn start_import(&mut self) -> Task<Message> {
+        let Some(request) = self.import.start(self.user_dir.as_deref()) else {
+            return Task::none();
+        };
+        import_in_background(request)
+    }
+
+    /// Shows how the import ended and, if it worked, makes the new theme the
+    /// current one.
+    fn finish_import(&mut self, result: Result<ExtensionId, String>) -> Task<Message> {
+        self.import.finish(&result);
+        let Ok(id) = result else {
+            return Task::none();
+        };
+        let fallback = self.reload_catalog();
+        // The new theme is what the user wants to see.
+        let select = self.select_theme(&id);
+        Task::batch([fallback, select])
+    }
+
+    /// Looks for themes again, for after one was added. If the theme in use has
+    /// disappeared, switches to the starting theme instead.
+    fn reload_catalog(&mut self) -> Task<Message> {
+        self.catalog = themes::load_catalog(self.user_dir.as_deref());
+        themes::log_catalog(&self.catalog, self.user_dir.as_deref());
+        let gone = self
+            .active
+            .as_ref()
+            .is_some_and(|id| self.catalog.get(id).is_none());
+        if !gone {
+            return Task::none();
+        }
+        match initial_theme(&self.catalog, None, None) {
+            Some(id) => self.select_theme(&id),
+            None => Task::none(),
+        }
     }
 
     fn select_theme(&mut self, id: &ExtensionId) -> Task<Message> {
@@ -297,10 +368,19 @@ impl App {
         self.problem.as_deref()
     }
 
+    pub(crate) const fn import(&self) -> &ImportForm {
+        &self.import
+    }
+
     /// Where the user's themes are looked for, for the Settings page.
     pub(crate) fn user_dir(&self) -> Option<&Path> {
         self.user_dir.as_deref()
     }
+}
+
+/// Imports a wallpaper as a theme without blocking the interface.
+fn import_in_background(request: Request) -> Task<Message> {
+    Task::future(async move { Message::Imported(request.run()) })
 }
 
 fn prepare_in_background(installed: &InstalledTheme) -> Task<Message> {
@@ -540,6 +620,157 @@ extract_palette = true
         assert!(app.settings_file.is_none());
         let _ = app.update(Message::SelectTheme(id("argent")));
         assert_eq!(app.active(), Some(&id("argent")));
+    }
+
+    /// An app whose user themes live in `tmp/themes`, with a wallpaper ready at
+    /// the returned path.
+    fn app_with_themes_dir(tmp: &TempDir) -> (App, PathBuf) {
+        let lake = builtin_themes()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.theme().meta.id.as_str() == "sunset-lake")
+            .unwrap();
+        let image = tmp.write("my photo.jpg", lake.wallpaper_bytes().unwrap());
+        let mut app = app();
+        app.user_dir = Some(tmp.path().join("themes"));
+        (app, image)
+    }
+
+    fn type_into_the_form(app: &mut App, path: &Path, name: &str) {
+        let _ = app.update(Message::ImportPathEdited(path.display().to_string()));
+        let _ = app.update(Message::ImportNameEdited(name.to_owned()));
+    }
+
+    #[test]
+    fn submitting_an_incomplete_form_does_no_work() {
+        let tmp = TempDir::new();
+        let (mut app, _image) = app_with_themes_dir(&tmp);
+        let task = app.update(Message::ImportSubmitted);
+        assert_eq!(task.units(), 0);
+        assert!(!app.import().is_working());
+        assert!(matches!(
+            app.import().state(),
+            crate::import::State::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn a_wallpaper_becomes_a_theme_that_is_then_shown() {
+        let tmp = TempDir::new();
+        let (mut app, image) = app_with_themes_dir(&tmp);
+        type_into_the_form(&mut app, &image, "My Photo");
+        let _ = app.update(Message::ImportSchemeChosen(Scheme::Dark));
+
+        // What the background task will do, on a copy so that the form itself
+        // can be submitted below.
+        let result = app
+            .import()
+            .clone()
+            .start(app.user_dir.as_deref())
+            .unwrap()
+            .run();
+        let new_id = result.clone().unwrap();
+        assert_eq!(new_id, id("my-photo"));
+
+        let task = app.update(Message::ImportSubmitted);
+        assert_eq!(task.units(), 1, "the import runs in the background");
+        assert!(app.import().is_working());
+        // Pressing again while it runs starts nothing.
+        assert_eq!(app.update(Message::ImportSubmitted).units(), 0);
+
+        let task = app.update(Message::Imported(result));
+        assert!(task.units() >= 1, "the new theme is prepared");
+        assert!(matches!(
+            app.import().state(),
+            crate::import::State::Done(_)
+        ));
+        assert_eq!(
+            app.import().path(),
+            "",
+            "the form is ready for the next one"
+        );
+        assert_eq!(app.active(), Some(&new_id));
+        assert!(app.is_switching());
+        let installed = app
+            .catalog()
+            .get(&new_id)
+            .expect("the catalog was reloaded");
+        assert!(!installed.is_built_in());
+        assert_eq!(installed.theme().meta.name, "My Photo");
+
+        // When its wallpaper is ready the window shows it.
+        let prepared = prepare(installed);
+        let _ = app.update(Message::ThemeReady(Box::new(prepared)));
+        assert!(app.backdrop().is_some());
+        assert!(!app.is_switching());
+    }
+
+    #[test]
+    fn a_failed_import_changes_nothing_but_the_message() {
+        let tmp = TempDir::new();
+        let (mut app, _image) = app_with_themes_dir(&tmp);
+        let themes_before = app.catalog().themes().len();
+        type_into_the_form(&mut app, &tmp.path().join("missing.png"), "Nope");
+        let result = app
+            .import()
+            .clone()
+            .start(app.user_dir.as_deref())
+            .unwrap()
+            .run();
+        assert!(result.is_err());
+        let _ = app.update(Message::ImportSubmitted);
+
+        let task = app.update(Message::Imported(result));
+        assert_eq!(task.units(), 0);
+        assert!(matches!(
+            app.import().state(),
+            crate::import::State::Failed(_)
+        ));
+        assert_eq!(app.import().name(), "Nope", "what was typed is kept");
+        assert_eq!(app.catalog().themes().len(), themes_before);
+        assert_eq!(app.active(), Some(&id("nocturne")));
+    }
+
+    #[test]
+    fn dropping_a_file_opens_settings_and_fills_the_form() {
+        let mut first = app();
+        assert_eq!(first.shell().page(), Page::Home);
+        let _ = first.update(Message::FileDropped(PathBuf::from("/pics/lake_view.png")));
+        assert_eq!(first.shell().page(), Page::Settings);
+        assert_eq!(first.import().path(), "/pics/lake_view.png");
+        assert_eq!(first.import().name(), "lake view");
+
+        // Something that is not an image still brings the user to the message.
+        let mut second = app();
+        let _ = second.update(Message::FileDropped(PathBuf::from("/docs/notes.txt")));
+        assert_eq!(second.shell().page(), Page::Settings);
+        assert_eq!(second.import().path(), "");
+        assert!(matches!(
+            second.import().state(),
+            crate::import::State::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn if_the_theme_in_use_disappears_the_starting_theme_takes_over() {
+        let tmp = TempDir::new();
+        let (mut app, image) = app_with_themes_dir(&tmp);
+        type_into_the_form(&mut app, &image, "Short Lived");
+        let result = app
+            .import()
+            .clone()
+            .start(app.user_dir.as_deref())
+            .unwrap()
+            .run();
+        let _ = app.update(Message::Imported(result));
+        assert_eq!(app.active(), Some(&id("short-lived")));
+
+        std::fs::remove_dir_all(tmp.path().join("themes").join("short-lived")).unwrap();
+        let task = app.reload_catalog();
+
+        assert_eq!(task.units(), 1);
+        assert_eq!(app.active(), Some(&id("nocturne")));
+        assert!(app.catalog().get(&id("short-lived")).is_none());
     }
 
     #[test]

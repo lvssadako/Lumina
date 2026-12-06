@@ -7,7 +7,7 @@ use iced::{
     Background, Border, Color, Shadow, Theme,
     border::Radius,
     theme,
-    widget::{button, container},
+    widget::{button, container, text_input},
 };
 use lumina_theme::{Color as ThemeColor, Effects, Palette};
 
@@ -153,6 +153,38 @@ impl Look {
             },
             shadow: Shadow::default(),
             snap: false,
+        }
+    }
+
+    /// The style of a text field in this state: a raised, outlined box, with the
+    /// outline in the accent colour while it has the keyboard focus.
+    pub(crate) fn input(&self, status: text_input::Status) -> text_input::Style {
+        let p = &self.palette;
+        let focused = matches!(status, text_input::Status::Focused { .. });
+        let hovered = matches!(
+            status,
+            text_input::Status::Hovered | text_input::Status::Focused { is_hovered: true }
+        );
+        let outline = if focused {
+            color(p.accent)
+        } else if hovered {
+            color(p.text_muted)
+        } else {
+            color(p.text_muted).scale_alpha(0.45)
+        };
+        text_input::Style {
+            background: Background::Color(
+                color(p.surface_raised).scale_alpha(self.panel_alpha().max(0.92)),
+            ),
+            border: Border {
+                color: outline,
+                width: if focused { 2.0 } else { 1.0 },
+                radius: Radius::new(self.radius().min(10.0)),
+            },
+            icon: color(p.text_muted),
+            placeholder: color(p.text_muted),
+            value: color(p.text),
+            selection: color(p.accent).scale_alpha(0.4),
         }
     }
 
@@ -377,5 +409,36 @@ mod tests {
         let active = look.control(Control::Bar, button::Status::Active);
         let disabled = look.control(Control::Bar, button::Status::Disabled);
         assert!(disabled.text_color.a < active.text_color.a);
+    }
+
+    #[test]
+    fn a_focused_text_field_is_outlined_in_the_accent_and_readable() {
+        for built_in in builtin_themes().unwrap() {
+            let name = &built_in.theme().meta.name;
+            let p = built_in.effective_palette().unwrap();
+            let look = Look::new(&p, built_in.theme().effects, true);
+
+            let idle = look.input(text_input::Status::Active);
+            let focused = look.input(text_input::Status::Focused { is_hovered: false });
+            assert_eq!(focused.border.color, color(p.accent), "{name}");
+            assert!(focused.border.width > idle.border.width, "{name}");
+            assert_ne!(focused.border.color, idle.border.color, "{name}");
+
+            // What is typed, and the hint before anything is typed, stand out
+            // from the field they are on.
+            let Background::Color(fill) = idle.background else {
+                panic!("{name}: the field has a plain fill");
+            };
+            // The fill is slightly translucent: composite it over the background.
+            let field = ours(mix(color(p.background), Color { a: 1.0, ..fill }, fill.a));
+            assert!(
+                p.text.contrast_ratio(field) >= MIN_TEXT_CONTRAST,
+                "{name}: value"
+            );
+            assert!(
+                p.text_muted.contrast_ratio(field) >= MIN_TEXT_CONTRAST,
+                "{name}: placeholder"
+            );
+        }
     }
 }

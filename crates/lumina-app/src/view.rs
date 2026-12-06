@@ -7,12 +7,13 @@ use iced::{
     Alignment, Background, Border, ContentFit, Element, Font, Length, Padding,
     border::Radius,
     font::Weight,
-    widget::{button, column, container, image, row, scrollable, space, stack, text},
+    widget::{button, column, container, image, row, scrollable, space, stack, text, text_input},
 };
-use lumina_theme::InstalledTheme;
+use lumina_theme::{InstalledTheme, Scheme};
 
 use crate::{
     app::{App, Message},
+    import::State,
     look::{Control, Surface, color},
     shell::{Page, Presence, Server},
 };
@@ -469,6 +470,7 @@ fn settings_page(app: &App) -> Element<'_, Message> {
                 .color(look.warning()),
         );
     }
+    page = page.push(import_section(app));
     page = page.push(
         text(match app.user_dir() {
             Some(dir) => format!("Your own themes go in {}", dir.display()),
@@ -482,6 +484,89 @@ fn settings_page(app: &App) -> Element<'_, Message> {
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+/// "Make a theme from your own wallpaper".
+fn import_section(app: &App) -> Element<'_, Message> {
+    let look = app.look();
+    let form = app.import();
+    let working = form.is_working();
+
+    let field = |label: &'static str,
+                 placeholder: &'static str,
+                 value: &str,
+                 edited: fn(String) -> Message| {
+        let input = text_input(placeholder, value)
+            .on_input_maybe((!working).then_some(edited))
+            .on_submit_maybe((!working).then_some(Message::ImportSubmitted))
+            .size(14)
+            .padding(Padding::from([8.0, 10.0]))
+            .style(move |_theme, status| look.input(status));
+        column![text(label).size(13).color(look.muted()), input].spacing(4)
+    };
+
+    let scheme_button = |label: &'static str, scheme: Scheme| {
+        button(text(label).size(13))
+            .padding(Padding::from([6.0, 12.0]))
+            .on_press_maybe((!working).then_some(Message::ImportSchemeChosen(scheme)))
+            .style(move |_theme, status| {
+                look.control(
+                    Control::Row {
+                        selected: form.scheme() == scheme,
+                    },
+                    status,
+                )
+            })
+    };
+    let schemes = row![
+        text("Colours").size(13).color(look.muted()),
+        scheme_button("Match the image", Scheme::Auto),
+        scheme_button("Dark", Scheme::Dark),
+        scheme_button("Light", Scheme::Light),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    let submit = button(text(if working { "Importing…" } else { "Import" }).size(14))
+        .padding(Padding::from([8.0, 18.0]))
+        .on_press_maybe((!working).then_some(Message::ImportSubmitted))
+        .style(move |_theme, status| look.control(Control::Primary, status));
+
+    let mut section = column![
+        text("Use your own wallpaper").font(bold()).size(18),
+        text(
+            "Lumina makes a theme from an image of yours, taking its colours from \
+             the picture. Drop a PNG, JPEG or WebP file on the window, or type where it is."
+        )
+        .size(13)
+        .color(look.muted()),
+        field(
+            "Image",
+            "Path to a PNG, JPEG or WebP file",
+            form.path(),
+            Message::ImportPathEdited,
+        ),
+        field(
+            "Name of the new theme",
+            "For example: Night over the bay",
+            form.name(),
+            Message::ImportNameEdited,
+        ),
+        schemes,
+    ]
+    .spacing(10);
+
+    let outcome: Element<'_, Message> = match form.state() {
+        State::Idle | State::Working => space().into(),
+        State::Done(message) => text(message).size(13).color(look.success()).into(),
+        State::Failed(problem) => text(problem).size(13).color(look.danger()).into(),
+    };
+    section = section.push(
+        row![submit, container(outcome).width(Length::Fill)]
+            .spacing(12)
+            .align_y(Alignment::Center),
+    );
+    section.into()
 }
 
 fn theme_row<'a>(

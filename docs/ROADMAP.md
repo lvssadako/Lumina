@@ -40,7 +40,8 @@ decisions are made; nothing here is a promise.
 - [x] Import-your-own-wallpaper, core logic (`import_wallpaper`, `ThemeCatalog`)
 - [x] The application loads the built-in and user themes at startup and logs
       what it found (`lumina-app`)
-- [ ] Import-your-own-wallpaper in the UI (M3, with iced)
+- [x] Import-your-own-wallpaper in the UI: drop an image or type its path
+      (`import`, `lumina-app`)
 
 ## M3: Application shell
 

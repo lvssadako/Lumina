@@ -293,6 +293,16 @@ attached.
 - An existing theme is never overwritten (including an empty folder of the same
   name), and the id of a built-in theme is reserved.
 
+In the application this is **Settings, Use your own wallpaper**. Drop a PNG,
+JPEG or WebP file on the window (it opens Settings and fills in the path and a
+name taken from the file name), or type the path (the quotes that Windows'
+"Copy as path" adds are ignored), choose a name and whether the colours should
+match the image or be dark or light, and press Import. The work runs in the
+background; when it succeeds the new theme is added to the list, marked "Yours",
+and switched to. When it fails, the reason is shown next to the button and
+nothing is left behind. The file is checked by what it really is, not by its
+extension.
+
 ## Strictness and versioning
 
 - Unknown keys are **errors**, to catch typos such as `glas = true`.
