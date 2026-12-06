@@ -60,17 +60,18 @@ pub(crate) enum Shape {
     Round,
 }
 
-/// Decodes `bytes`, a PNG, JPEG or WebP picture, within limits, and shrinks it
+/// Decodes `bytes`, a PNG, JPEG, WebP or GIF picture (the first picture of a
+/// GIF), within limits, and shrinks it
 /// so that neither side is longer than `longest_edge`; cut to `shape`.
 ///
 /// # Errors
 ///
 /// In words, if it is another format, is damaged or is too large.
 pub(crate) fn decode(bytes: &[u8], longest_edge: u32, shape: Shape) -> Result<Decoded, String> {
-    let Ok(format @ (ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP)) =
+    let Ok(format @ (ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif)) =
         image::guess_format(bytes)
     else {
-        return Err("it is not a PNG, JPEG or WebP picture".to_owned());
+        return Err("it is not a PNG, JPEG, WebP or GIF picture".to_owned());
     };
     let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
     // `Limits` is non-exhaustive, so it cannot be built with a struct literal.

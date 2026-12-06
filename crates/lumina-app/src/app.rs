@@ -1638,9 +1638,15 @@ impl App {
         Some((self.pictures.get(url)?, url))
     }
 
+    /// The picture at `url`, if it has come: one of a card.
+    pub(crate) fn picture(&self, url: &ImageUrl) -> Option<&pictures::Picture> {
+        self.pictures.get(url)
+    }
+
     /// What is on screen that has a picture to fetch: the user's own avatar,
     /// the icons of the servers, and the avatars of the authors and the pictures
-    /// attached to the messages of the channel open, newest first. Never more
+    /// attached to the messages of the channel open or on their cards, newest
+    /// first. Never more
     /// than a bounded number.
     fn pictures_on_screen(&self) -> Vec<ImageUrl> {
         /// Server icons, and avatars of authors, asked for at most.
@@ -1685,10 +1691,14 @@ impl App {
                             .and_then(|hash| cdn::avatar(author.id, hash)),
                     );
                 }
-                for attachment in &message.attachments {
-                    if thumbnails < MAX_THUMBNAILS
-                        && let Some(url) = attachment.picture()
-                    {
+                let attached = message.attachments.iter().filter_map(Attachment::picture);
+                let of_cards = message
+                    .embeds
+                    .iter()
+                    .flat_map(|card| [card.image.as_ref(), card.thumbnail.as_ref()])
+                    .flatten();
+                for url in attached.chain(of_cards) {
+                    if thumbnails < MAX_THUMBNAILS {
                         urls.push(url.clone());
                         thumbnails += 1;
                     }
@@ -4719,6 +4729,62 @@ danger = "#ff0000"
         )
     }
 
+    /// A message of channel 11 with these cards.
+    fn with_cards(number: u64, cards: &serde_json::Value) -> Chat {
+        serde_json::from_value(serde_json::json!({
+            "id": number.to_string(),
+            "channel_id": "11",
+            "author": {"id": "9", "username": "bo"},
+            "content": "look https://x.test/page",
+            "timestamp": "2026-12-06T10:00:00+00:00",
+            "embeds": cards,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_pictures_of_cards_are_fetched_from_discord_only_and_drawn() {
+        let mut app = own_online_app();
+        app.get_picture = fake_fetch;
+        let run = app.live.run();
+        let proxied = "https://images-ext-1.discordapp.net/external/k/https/x.test/t.png";
+        let cards = serde_json::json!([
+            {"title": "A page", "url": "https://x.test/page",
+             "thumbnail": {"url": "https://x.test/t.png", "proxy_url": proxied},
+             "image": {"url": "https://cdn.discordapp.com/attachments/1/2/i.png"}},
+            // A picture elsewhere is not fetched, and a card of only that is
+            // named instead.
+            {"url": "https://x.test/other", "image": {"url": "https://x.test/o.png"}},
+        ]);
+        let _ = app.update(Message::History(
+            run,
+            ChannelId(11),
+            Ok(vec![with_cards(101, &cards)]),
+        ));
+        settle_pictures(&mut app);
+        let asked = fetched();
+        assert!(asked.contains(&proxied.to_owned()), "{asked:?}");
+        assert!(asked.iter().any(|address| address.ends_with("/i.png")));
+        assert!(asked.iter().all(|address| {
+            ImageUrl::parse(address).is_ok() && !address.contains("x.test/o.png")
+        }));
+        let message = app
+            .data()
+            .messages(Snowflake::new(11).unwrap())
+            .next()
+            .unwrap()
+            .clone();
+        let first = &message.embeds[0];
+        assert!(app.picture(first.thumbnail.as_ref().unwrap()).is_some());
+        assert!(app.picture(first.image.as_ref().unwrap()).is_some());
+        drop(crate::view::view(&app));
+        // With pictures off, nothing is asked for and the view still draws.
+        let _ = app.update(Message::PicturesToggled(false));
+        assert!(app.picture(first.thumbnail.as_ref().unwrap()).is_none());
+        assert_eq!(app.pictures_on_screen(), Vec::<ImageUrl>::new());
+        drop(crate::view::view(&app));
+    }
+
     #[test]
     fn pictures_attached_to_messages_are_fetched_and_shown_and_nothing_else_is() {
         let mut app = own_online_app();
@@ -4728,6 +4794,7 @@ danger = "#ff0000"
             file("cat.png", "image/png", "cdn.discordapp.com"),
             file("dog.webp", "image/webp", "media.discordapp.net"),
             file("clip.gif", "image/gif", "cdn.discordapp.com"),
+            file("vector.svg", "image/svg+xml", "cdn.discordapp.com"),
             file("movie.mp4", "video/mp4", "cdn.discordapp.com"),
             file("evil.png", "image/png", "evil.example"),
         ];
@@ -4741,7 +4808,7 @@ danger = "#ff0000"
             .into_iter()
             .filter(|address| address.contains("/attachments/"))
             .collect();
-        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert_eq!(asked.len(), 3, "{asked:?}");
         assert!(asked.iter().all(|address| {
             address.starts_with("https://cdn.discordapp.com/")
                 || address.starts_with("https://media.discordapp.net/")
@@ -4757,7 +4824,7 @@ danger = "#ff0000"
             .iter()
             .map(|attachment| app.thumbnail(attachment).is_some())
             .collect();
-        assert_eq!(shown, [true, true, false, false, false]);
+        assert_eq!(shown, [true, true, true, false, false, false]);
         drop(crate::view::view(&app));
         // Turning pictures off takes them away.
         let _ = app.update(Message::PicturesToggled(false));

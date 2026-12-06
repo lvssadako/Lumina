@@ -511,14 +511,15 @@ pub struct Attachment {
 
 impl Attachment {
     /// The address of the file if it is a picture Lumina can show: a PNG, a
-    /// JPEG or a WebP, by its type or, if Discord gave none, its name.
+    /// JPEG, a WebP or a GIF (its first picture), by its type or, if Discord
+    /// gave none, its name.
     #[must_use]
     pub fn picture(&self) -> Option<&ImageUrl> {
         let url = self.url.as_ref()?;
         let shown = match self.content_type.as_deref() {
             Some(kind) => {
                 let kind = kind.split(';').next().unwrap_or_default().trim();
-                ["image/png", "image/jpeg", "image/webp"]
+                ["image/png", "image/jpeg", "image/webp", "image/gif"]
                     .iter()
                     .any(|known| kind.eq_ignore_ascii_case(known))
             }
@@ -526,7 +527,7 @@ impl Attachment {
                 .filename
                 .rsplit_once('.')
                 .is_some_and(|(_, extension)| {
-                    ["png", "jpg", "jpeg", "webp"]
+                    ["png", "jpg", "jpeg", "webp", "gif"]
                         .iter()
                         .any(|known| extension.eq_ignore_ascii_case(known))
                 }),
@@ -538,7 +539,8 @@ impl Attachment {
 /// A card Discord made from a link (or that an application sent). Only what the
 /// window shows is read, and every part of it is bounded: a part of the wrong
 /// type is no part, so that one odd field does not lose the whole message.
-/// The pictures of a card are not read: Lumina does not fetch them.
+/// Its pictures are read only as addresses on Discord's content network (the
+/// card's own picture is proxied there), and any other is dropped.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct Embed {
     /// Its title, if it has one.
@@ -566,6 +568,12 @@ pub struct Embed {
     /// Its fields, the first [`MAX_FIELDS`] that have something in them.
     #[serde(default, deserialize_with = "card_fields")]
     pub fields: Vec<EmbedField>,
+    /// A small picture beside its words, if it has one on the content network.
+    #[serde(default, deserialize_with = "card_picture")]
+    pub thumbnail: Option<ImageUrl>,
+    /// A large picture under its words, if it has one on the content network.
+    #[serde(default, deserialize_with = "card_picture")]
+    pub image: Option<ImageUrl>,
 }
 
 /// A titled piece of text in a card.
@@ -728,6 +736,30 @@ fn card_fields<'de, D: serde::Deserializer<'de>>(
         })
         .take(MAX_FIELDS)
         .collect())
+}
+
+/// The address of a card's picture: the one Discord proxies it through if it
+/// gives one, else its own, and only if that is on the content network.
+fn card_picture<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ImageUrl>, D::Error> {
+    #[derive(Deserialize)]
+    struct Source {
+        #[serde(default, deserialize_with = "image_address")]
+        proxy_url: Option<ImageUrl>,
+        #[serde(default, deserialize_with = "image_address")]
+        url: Option<ImageUrl>,
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Picture {
+        Source(Source),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Option::<Picture>::deserialize(deserializer)? {
+        Some(Picture::Source(source)) => source.proxy_url.or(source.url),
+        _ => None,
+    })
 }
 
 /// A text of at most [`MAX_FIELD_CHARS`] characters, if it is one.
@@ -1556,6 +1588,7 @@ mod tests {
             "image/png",
             "image/jpeg",
             "image/webp",
+            "image/gif",
             "IMAGE/PNG",
             "image/png; charset=binary",
         ] {
@@ -1568,7 +1601,6 @@ mod tests {
             );
         }
         for kind in [
-            "image/gif",
             "image/svg+xml",
             "text/html",
             "video/mp4",
@@ -1584,13 +1616,13 @@ mod tests {
             );
         }
         // By its name if there is no type.
-        for name in ["cat.png", "CAT.JPG", "a.b.jpeg", "x.webp"] {
+        for name in ["cat.png", "CAT.JPG", "a.b.jpeg", "x.webp", "cat.gif"] {
             assert!(
                 picture(format!(r#"{{"filename":"{name}","url":"{on}"}}"#)).is_some(),
                 "{name}"
             );
         }
-        for name in ["cat.gif", "cat", "png", "cat.png.exe", ".bin"] {
+        for name in ["cat", "png", "cat.png.exe", ".bin", "cat.svg"] {
             assert!(
                 picture(format!(r#"{{"filename":"{name}","url":"{on}"}}"#)).is_none(),
                 "{name}"
@@ -1811,6 +1843,37 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(fits.description, Some("x".repeat(MAX_CARD_CHARS)));
+    }
+
+    #[test]
+    fn a_card_keeps_only_pictures_on_the_content_network() {
+        let card = |json: &str| serde_json::from_str::<Embed>(json).unwrap();
+        let proxied = "https://images-ext-1.discordapp.net/external/k/https/x.test/a.png";
+        let both = card(&format!(
+            r#"{{"thumbnail":{{"url":"https://x.test/a.png","proxy_url":"{proxied}","width":64}},
+                "image":{{"url":"https://cdn.discordapp.com/attachments/1/2/b.png"}}}}"#
+        ));
+        assert_eq!(both.thumbnail.unwrap().as_str(), proxied);
+        assert_eq!(
+            both.image.unwrap().as_str(),
+            "https://cdn.discordapp.com/attachments/1/2/b.png"
+        );
+        // The card's own address elsewhere is never fetched, even if it has no
+        // proxy; nor is anything that is not an address.
+        for json in [
+            r#"{"thumbnail":{"url":"https://x.test/a.png"}}"#,
+            r#"{"thumbnail":{"url":"https://x.test/a.png","proxy_url":"https://x.test/p.png"}}"#,
+            r#"{"thumbnail":{"proxy_url":"http://cdn.discordapp.com/a.png"}}"#,
+            r#"{"thumbnail":"https://cdn.discordapp.com/a.png"}"#,
+            r#"{"thumbnail":{"url":5,"proxy_url":[]}}"#,
+            r#"{"thumbnail":null,"image":3}"#,
+        ] {
+            let found = card(json);
+            assert_eq!((found.thumbnail, found.image), (None, None), "{json}");
+        }
+        // The one the card does not proxy but that is on the network is kept.
+        let own = card(r#"{"image":{"url":"https://media.discordapp.net/a.png","proxy_url":"x"}}"#);
+        assert!(own.image.is_some());
     }
 
     #[test]

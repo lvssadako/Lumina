@@ -8,8 +8,8 @@ use iced::{
     border::Radius,
     font::{self, Weight},
     widget::{
-        button, checkbox, column, container, image, rich_text, row, scrollable, space, span, stack,
-        text, text::IntoFragment, text_input,
+        Column, button, checkbox, column, container, image, rich_text, row, scrollable, space,
+        span, stack, text, text::IntoFragment, text_input,
     },
 };
 use lumina_core::ExtensionId;
@@ -993,11 +993,13 @@ fn message_row<'a>(
     // original in the browser, like any link.
     for attachment in &message.attachments {
         if let Some((picture, address)) = app.thumbnail(attachment) {
-            body = body.push(thumbnail(picture, address));
+            body = body.push(thumbnail(picture, address.as_str(), 320.0));
         }
     }
     for card in shown.cards {
-        body = body.push(card_view(card, look, message.id, revealed));
+        if let Some(card) = card_view(card, app, message.id, revealed) {
+            body = body.push(card);
+        }
     }
     if !shown.reactions.is_empty() {
         body = body.push(
@@ -1032,9 +1034,29 @@ fn message_row<'a>(
 const CARD_WIDTH: f32 = 520.0;
 
 /// A card Discord made from a link: what it says, on a raised plate with a bar
-/// along its left edge in its own colour. Its pictures are not fetched. If its
-/// title leads somewhere, pressing it asks, like any link.
-fn card_view(card: Card, look: &Look, id: Snowflake, revealed: bool) -> Element<'_, Message> {
+/// along its left edge in its own colour, with its pictures if they have come
+/// (the small one beside the words, the large one under them). Pressing a
+/// picture, or the title, asks whether to open the card's address. A card that
+/// says nothing and has no picture to show is only named, if it can be.
+fn card_view(card: Card, app: &App, id: Snowflake, revealed: bool) -> Option<Element<'_, Message>> {
+    let look = app.look();
+    let opens = |url: &ImageUrl| card.link.clone().unwrap_or_else(|| url.as_str().to_owned());
+    let picture = |url: &Option<ImageUrl>, largest| {
+        let url = url.as_ref()?;
+        Some(thumbnail(app.picture(url)?, &opens(url), largest))
+    };
+    let (small, large) = (
+        picture(&card.thumbnail, 80.0),
+        picture(&card.image, CARD_WIDTH - 40.0),
+    );
+    if !card.has_words() && small.is_none() && large.is_none() {
+        return card.fallback.map(|label| {
+            text(format!("Link preview: {label}"))
+                .size(12)
+                .color(look.muted())
+                .into()
+        });
+    }
     let edge = card.color.map_or_else(
         || look.accent(),
         |rgb| {
@@ -1042,6 +1064,44 @@ fn card_view(card: Card, look: &Look, id: Snowflake, revealed: bool) -> Element<
             Color::from_rgb8(red, green, blue)
         },
     );
+    let mut inside = card_words(card, look, id, revealed);
+    if let Some(large) = large {
+        inside = inside.push(large);
+    }
+    let inside: Element<'_, Message> = match small {
+        Some(small) => row![inside.width(Length::Fill), small].spacing(12).into(),
+        None => inside.into(),
+    };
+    // The words set the height; the bar is drawn over the space left of them.
+    Some(
+        container(stack![
+            container(inside).padding(Padding {
+                top: 8.0,
+                right: 12.0,
+                bottom: 8.0,
+                left: 16.0,
+            }),
+            container(space())
+                .width(4)
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(edge)),
+                    border: Border {
+                        radius: 2.0.into(),
+                        ..Border::default()
+                    },
+                    ..container::Style::default()
+                }),
+        ])
+        .max_width(CARD_WIDTH)
+        .style(move |_| look.surface(Surface::Raised))
+        .into(),
+    )
+}
+
+/// What a card says: provider, author, title (a link if it leads somewhere),
+/// description, fields and footer, one under the other.
+fn card_words<'a>(card: Card, look: &Look, id: Snowflake, revealed: bool) -> Column<'a, Message> {
     let mut inside = column![].spacing(3);
     if let Some(provider) = card.provider {
         inside = inside.push(text(provider).size(11).color(look.muted()));
@@ -1079,45 +1139,22 @@ fn card_view(card: Card, look: &Look, id: Snowflake, revealed: bool) -> Element<
     if let Some(footer) = card.footer {
         inside = inside.push(text(footer).size(11).color(look.muted()));
     }
-    // The words set the height; the bar is drawn over the space left of them.
-    container(stack![
-        container(inside).padding(Padding {
-            top: 8.0,
-            right: 12.0,
-            bottom: 8.0,
-            left: 16.0,
-        }),
-        container(space())
-            .width(4)
-            .height(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(edge)),
-                border: Border {
-                    radius: 2.0.into(),
-                    ..Border::default()
-                },
-                ..container::Style::default()
-            }),
-    ])
-    .max_width(CARD_WIDTH)
-    .style(move |_| look.surface(Surface::Raised))
-    .into()
+    inside
 }
 
-/// A picture attached to a message, no more than 320 pixels on a side. Pressing
-/// it asks whether to open the original in the browser.
-fn thumbnail<'a>(picture: &pictures::Picture, address: &ImageUrl) -> Element<'a, Message> {
-    const LARGEST: f32 = 320.0;
+/// A picture, no more than `largest` pixels on a side. Pressing it asks whether
+/// to open `address` in the browser.
+fn thumbnail<'a>(picture: &pictures::Picture, address: &str, largest: f32) -> Element<'a, Message> {
     let side = |pixels: u32| f32::from(u16::try_from(pixels).unwrap_or(u16::MAX));
     let (width, height) = (side(picture.width), side(picture.height));
-    let scale = (LARGEST / width.max(height).max(1.0)).min(1.0);
+    let scale = (largest / width.max(height).max(1.0)).min(1.0);
     button(
         image(picture.handle.clone())
             .width(width * scale)
             .height(height * scale),
     )
     .padding(0)
-    .on_press(Message::LinkClicked(address.as_str().to_owned()))
+    .on_press(Message::LinkClicked(address.to_owned()))
     .style(|_theme, _status| button::Style::default())
     .into()
 }

@@ -164,8 +164,9 @@ the session tier only behind its opt-in.
       ones before it, until the beginning of the channel or the window of a
       channel (`WINDOW`) is reached
 - [x] Pictures: avatars and server icons (cut round on the pixels), and the
-      PNG, JPEG and WebP pictures attached to messages as thumbnails that open
-      the original after a question. Fetched from Discord's content network
+      PNG, JPEG, WebP and GIF (first picture) pictures attached to messages as
+      thumbnails that open the original after a question, and the thumbnail
+      and image of a link card. Fetched from Discord's content network
       only (`lumina-discord::cdn::ImageUrl`), with no credential, no redirect,
       8 MiB at most, decoded with limits on a thread of their own and kept in a
       bounded cache; Settings, "Pictures" turns it off
@@ -185,10 +186,10 @@ the session tier only behind its opt-in.
       title (a link that asks first), description with its markup, fields,
       footer and the colour of the edge, every part bounded and read loosely so
       that an odd one never loses the message
-      (`lumina-discord::Embed`, `lumina-app::{body, view}`). Open: the pictures
-      and videos of a card are not fetched (they live on other hosts than the
-      content network of `cdn`), so a card that is only a picture is named, not
-      drawn
+      (`lumina-discord::Embed`, `lumina-app::{body, view}`). The thumbnail and
+      the image of a card are drawn when they are on Discord's content network
+      or its proxy for links (`cdn::HOSTS`); anything else is never fetched.
+      Open: videos are not played, so a card that is only a video is named
 - [x] Message list with a bounded window of rows: a channel keeps its newest
       500 messages (`WINDOW`), paging back stops there and says so instead of
       dropping the newest, and scrolling does not rebuild the view (nothing

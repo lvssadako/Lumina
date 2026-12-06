@@ -18,8 +18,15 @@ use thiserror::Error;
 use crate::Snowflake;
 
 /// The hosts pictures are fetched from, and the only ones an [`ImageUrl`] can
-/// have: Discord's content network and its media proxy.
-pub const HOSTS: [&str; 2] = ["cdn.discordapp.com", "media.discordapp.net"];
+/// have: Discord's content network, its media proxy and the two hosts it
+/// proxies the pictures of links through (so that a site never sees who looks
+/// at its picture).
+pub const HOSTS: [&str; 4] = [
+    "cdn.discordapp.com",
+    "media.discordapp.net",
+    "images-ext-1.discordapp.net",
+    "images-ext-2.discordapp.net",
+];
 
 /// The longest address that is accepted. Real ones, with the signature of an
 /// attachment, are a few hundred characters.
@@ -174,6 +181,8 @@ mod tests {
             "https://media.discordapp.net/attachments/1/2/cat.png?width=400&height=300",
             "https://cdn.discordapp.com/attachments/1/2/my%20cat.png",
             "https://cdn.discordapp.com/avatars/1/abcdef.png?size=128",
+            "https://images-ext-1.discordapp.net/external/Zx9-_k/https/example.com/a.png",
+            "https://images-ext-2.discordapp.net/external/Zx9-_k/https/example.com/a.png?width=400&height=300",
         ] {
             let url = ImageUrl::parse(address).unwrap();
             assert_eq!(url.as_str(), address);
@@ -218,6 +227,18 @@ mod tests {
                 ImageUrlError::WrongHost,
             ),
             ("https://127.0.0.1/a.png", ImageUrlError::WrongHost),
+            (
+                "https://images-ext-3.discordapp.net/a.png",
+                ImageUrlError::WrongHost,
+            ),
+            (
+                "https://images-ext-1.discordapp.net.evil.test/a.png",
+                ImageUrlError::WrongHost,
+            ),
+            (
+                "https://external.discordapp.net/a.png",
+                ImageUrlError::WrongHost,
+            ),
             ("https://cdn.discordapp.com", ImageUrlError::Malformed),
             ("https://cdn.discordapp.com/", ImageUrlError::Malformed),
             (

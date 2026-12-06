@@ -8,7 +8,7 @@
 //! `<@123>` or `<#456>` is turned into the name it stands for. The rules are
 //! plain functions so that tests can check them without a window.
 
-use lumina_discord::{Embed, Message, Snowflake, User};
+use lumina_discord::{Embed, Message, Snowflake, User, cdn::ImageUrl};
 
 use crate::markdown;
 
@@ -101,6 +101,26 @@ pub(crate) struct Card {
     pub(crate) footer: Option<String>,
     /// The colour of its edge, as `0xRRGGBB`.
     pub(crate) color: Option<u32>,
+    /// Its small picture, to draw beside the words if it has come.
+    pub(crate) thumbnail: Option<ImageUrl>,
+    /// Its large picture, to draw under the words if it has come.
+    pub(crate) image: Option<ImageUrl>,
+    /// What to write instead if it has no words and its picture is not drawn
+    /// (pictures are off, or it has not come, or it could not be read): its
+    /// title or its address.
+    pub(crate) fallback: Option<String>,
+}
+
+impl Card {
+    /// Whether it says anything in words.
+    pub(crate) fn has_words(&self) -> bool {
+        self.provider.is_some()
+            || self.author.is_some()
+            || self.title.is_some()
+            || self.description.is_some()
+            || !self.fields.is_empty()
+            || self.footer.is_some()
+    }
 }
 
 /// What a card says, with the markup Discord puts in a text written as words.
@@ -124,6 +144,9 @@ fn card(embed: &Embed, message: &Message, lookup: &Lookup<'_>) -> Card {
             .collect(),
         footer: part(&embed.footer),
         color: embed.color,
+        thumbnail: embed.thumbnail.clone(),
+        image: embed.image.clone(),
+        fallback: embed.label(),
     }
 }
 
@@ -151,20 +174,22 @@ pub(crate) fn body(message: &Message, lookup: &Lookup<'_>) -> Body {
             }
         })
         .collect();
-    // A card with something to read is drawn; one with only an address (a
-    // picture or a video, which Lumina does not fetch) is named.
+    // A card with words or a picture of its own is drawn; one with only an
+    // address (a video, which Lumina does not play) is named.
+    let drawn =
+        |embed: &&Embed| embed.has_text() || embed.thumbnail.is_some() || embed.image.is_some();
     extras.extend(
         message
             .embeds
             .iter()
-            .filter(|embed| !embed.has_text())
+            .filter(|embed| !drawn(embed))
             .filter_map(Embed::label)
             .map(|label| format!("Link preview: {label}")),
     );
     let cards: Vec<Card> = message
         .embeds
         .iter()
-        .filter(|embed| embed.has_text())
+        .filter(drawn)
         .map(|embed| card(embed, message, lookup))
         .collect();
     if message.content.is_empty() && extras.is_empty() && cards.is_empty() {
@@ -401,6 +426,9 @@ mod tests {
                 fields: vec![("In #general".to_owned(), "**bold**".to_owned())],
                 footer: Some("bye".to_owned()),
                 color: Some(255),
+                thumbnail: None,
+                image: None,
+                fallback: Some("Hi <@3>".to_owned()),
             }
         );
         for card in &shown.cards[1..] {
@@ -485,6 +513,37 @@ mod tests {
             ]
         );
         assert_eq!(body_of(&message(|text| text)).reactions, []);
+    }
+
+    #[test]
+    fn a_card_with_only_a_picture_is_kept_for_drawing_and_one_with_none_is_named() {
+        let shown = body_of(&message(|text| {
+            text.replace(
+                r#""embeds":[]"#,
+                r#""embeds":[
+                    {"type":"image","url":"https://x.test/p","thumbnail":{"url":"https://x.test/a.png",
+                     "proxy_url":"https://images-ext-1.discordapp.net/external/k/a.png"}},
+                    {"type":"video","url":"https://x.test/v","thumbnail":{"url":"https://x.test/a.png"}},
+                    {"title":"Words","image":{"url":"https://cdn.discordapp.com/attachments/1/2/b.png"}}
+                ]"#,
+            )
+        }));
+        // The second has no picture Lumina may fetch and no words: it is named.
+        assert_eq!(shown.extras, ["Link preview: https://x.test/v"]);
+        assert_eq!(shown.cards.len(), 2);
+        let (only_picture, with_words) = (&shown.cards[0], &shown.cards[1]);
+        assert!(!only_picture.has_words());
+        assert_eq!(
+            only_picture.thumbnail.as_ref().map(ImageUrl::host),
+            Some("images-ext-1.discordapp.net")
+        );
+        assert_eq!(only_picture.image, None);
+        assert_eq!(only_picture.fallback.as_deref(), Some("https://x.test/p"));
+        assert!(with_words.has_words());
+        assert_eq!(
+            with_words.image.as_ref().map(ImageUrl::host),
+            Some("cdn.discordapp.com")
+        );
     }
 
     #[test]

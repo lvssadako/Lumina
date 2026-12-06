@@ -23,7 +23,7 @@ lumina-plugin-host = { path = "crates/lumina-plugin-host" }
 # External crates
 # Wallpapers are untrusted files, so only the three formats themes may use are
 # enabled, and not `rayon` (a default feature) or the many other codecs.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 # The UI toolkit (ADR 0001). Only `lumina-app` may depend on it. Without default
 # features: `wgpu` is the main renderer with `tiny-skia` as the software
 # fallback, `x11` and `wayland` are the Linux window backends, `image` draws
