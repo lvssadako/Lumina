@@ -148,7 +148,7 @@ const GENERAL: [Line; 9] = [
         "A long message, to see how lines wrap: the quick brown fox jumps over the lazy dog, then thinks about it for a while, and jumps back again because the first jump was not quite right.",
         false,
     ),
-    line("Kenji", 31, "Back in a bit, lunch.", false),
+    line("Kenji", 31, "Back in a bit, lunch. ||It is pizza.||", false),
     line("Mira", 20, "Enjoy! We will save you a seat.", false),
 ];
 
@@ -172,7 +172,12 @@ const SHOWCASE: [Line; 5] = [
         "@Preview User this would be a good one for the gallery.",
         true,
     ),
-    line("Mira", 1460, "Seconded.", false),
+    line(
+        "Mira",
+        1460,
+        "> deep blues with a warm accent\nSeconded. It would be a good one for the gallery.",
+        false,
+    ),
 ];
 
 const QUESTIONS: [Line; 3] = [
@@ -185,7 +190,7 @@ const QUESTIONS: [Line; 3] = [
     line(
         "Kenji",
         4301,
-        "Set `glass = false` in the theme's effects, or choose a darker wallpaper.",
+        "Two ways:\n- set `glass = false` in the theme's effects\n- or choose a darker wallpaper",
         false,
     ),
     line("Tobias", 4300, "That did it, thank you.", false),
@@ -195,7 +200,7 @@ const OFF_TOPIC: [Line; 2] = [
     line(
         "Mira",
         8604,
-        "Anyone else watching the clouds today?",
+        "Anyone else watching the clouds today? https://example.com/clouds",
         false,
     ),
     line(

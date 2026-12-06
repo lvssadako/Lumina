@@ -311,8 +311,8 @@ pub(crate) fn restore_saved<D: Discord>(
 
 /// Opens `address` in the user's browser. If that is not possible the address
 /// is on screen anyway, so the failure is only logged (without the address,
-/// which holds the sign-in's `state`).
-fn open_in_browser(address: &str) {
+/// which holds the sign-in's `state`, or is a link from somebody's message).
+pub(crate) fn open_in_browser(address: &str) {
     if let Err(error) = open::that_detached(address) {
         tracing::warn!(%error, "could not open the browser");
     }

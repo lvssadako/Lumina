@@ -1,6 +1,6 @@
 //! The application's state, the messages that change it, and how it changes.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use iced::{
@@ -27,6 +27,7 @@ use crate::{
     keys::{self, Shortcut, Step},
     live::{self, Live},
     look::Look,
+    markdown,
     own_account::{self, Field, OwnAccount, Typed},
     paths, plugin_run, plugins, preview,
     session::{self, Session},
@@ -138,11 +139,22 @@ fn fallback_palette() -> Palette {
     }
 }
 
+/// How many messages with shown spoilers are remembered.
+const MAX_REVEALED: usize = 1000;
+
 /// The whole application.
 #[derive(Debug)]
 pub(crate) struct App {
     catalog: ThemeCatalog,
     user_dir: Option<PathBuf>,
+    /// A web address from a message that the user clicked and is being asked
+    /// about: it is opened only if they say yes.
+    link_asked: Option<String>,
+    /// The messages whose spoilers the user showed. Bounded, and gone when the
+    /// window closes.
+    revealed: BTreeSet<Snowflake>,
+    /// Opens a web address in the user's browser.
+    open_link: fn(&str),
     /// The folder the user's plugins are looked for in.
     plugins_dir: Option<PathBuf>,
     /// The plugins found there at the last look.
@@ -319,6 +331,14 @@ pub(crate) enum Message {
     EarlierHistory(u64, ChannelId, Result<Vec<Chat>, String>),
     /// A direct conversation was chosen in the sidebar of Home.
     OpenDirect(ChannelId),
+    /// The user clicked a web address in a message.
+    LinkClicked(String),
+    /// The user said to open the address they were asked about.
+    LinkOpen,
+    /// The user said not to open it.
+    LinkDismissed,
+    /// The user clicked a spoiler: the spoilers of that message are shown.
+    Reveal(Snowflake),
     /// The user turned a plugin on or off.
     PluginEnabled(ExtensionId, bool),
     /// The user granted a plugin a permission, or took it back.
@@ -385,6 +405,9 @@ impl App {
         let app = Self {
             catalog,
             user_dir: None,
+            link_asked: None,
+            revealed: BTreeSet::new(),
+            open_link: account::open_in_browser,
             plugins_dir: None,
             plugins: plugins::Scan::default(),
             running: plugin_run::Running::default(),
@@ -433,11 +456,18 @@ impl App {
 
     fn dispatch(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Back => self.shell.back(),
-            Message::Forward => self.shell.forward(),
+            Message::Back => {
+                self.link_asked = None;
+                self.shell.back();
+            }
+            Message::Forward => {
+                self.link_asked = None;
+                self.shell.forward();
+            }
             Message::CyclePresence => self.shell.cycle_presence(),
             Message::Gateway(event) => self.gateway_event(&event),
             Message::Open(page) => {
+                self.link_asked = None;
                 if let Err(error) = self.shell.open(page) {
                     tracing::warn!(%error, "ignoring a request to open a page");
                 }
@@ -493,6 +523,10 @@ impl App {
                 self.earlier_arrived(run, channel, result);
             }
             Message::OpenDirect(channel) => self.open_direct(channel),
+            Message::LinkClicked(address) => self.link_clicked(address),
+            Message::LinkOpen => self.link_open(),
+            Message::LinkDismissed => self.link_asked = None,
+            Message::Reveal(message) => self.reveal(message),
             Message::PluginEnabled(id, on) => self.plugin_enabled(&id, on),
             Message::PluginPermission(id, permission, on) => {
                 self.plugin_permission(&id, permission, on);
@@ -1162,6 +1196,7 @@ impl App {
 
     /// Opens the direct conversation `channel`, and Home with it.
     fn open_direct(&mut self, channel: ChannelId) {
+        self.link_asked = None;
         match self.shell.select_direct(channel) {
             Ok(()) => {
                 let _ = self.shell.open(Page::Home);
@@ -1172,6 +1207,7 @@ impl App {
 
     /// Opens `channel` of `server`, and the server with it.
     fn open_channel(&mut self, server: ServerId, channel: ChannelId) {
+        self.link_asked = None;
         match self.shell.select_channel(server, channel) {
             Ok(()) => {
                 let _ = self.shell.open(Page::Server(server));
@@ -1488,6 +1524,40 @@ impl App {
     /// How a plugin that was asked to run is going.
     pub(crate) fn plugin_status(&self, id: &ExtensionId) -> Option<&plugin_run::Status> {
         self.running.status(id)
+    }
+
+    /// The address the user clicked and is being asked about.
+    pub(crate) fn link_asked(&self) -> Option<&str> {
+        self.link_asked.as_deref()
+    }
+
+    /// Whether the spoilers of a message were shown.
+    pub(crate) fn is_revealed(&self, message: Snowflake) -> bool {
+        self.revealed.contains(&message)
+    }
+
+    /// A web address in a message was clicked: nothing is opened until the user
+    /// has seen the whole address and said yes. Only what the markdown reader
+    /// itself takes for a web address is asked about.
+    fn link_clicked(&mut self, address: String) {
+        if markdown::is_web_address(&address) {
+            self.link_asked = Some(address);
+        }
+    }
+
+    /// The user agreed to open the address.
+    fn link_open(&mut self) {
+        if let Some(address) = self.link_asked.take() {
+            (self.open_link)(&address);
+        }
+    }
+
+    /// Shows the spoilers of a message.
+    fn reveal(&mut self, message: Snowflake) {
+        if self.revealed.len() >= MAX_REVEALED {
+            self.revealed.clear();
+        }
+        self.revealed.insert(message);
     }
 
     /// The text of the panels of the plugins that run, with the plugin's name.
@@ -4037,6 +4107,125 @@ danger = "#ff0000"
         // Nothing more is asked for.
         let _ = app.update(Message::LoadEarlier);
         assert!(app.earlier_loading.is_empty());
+    }
+
+    std::thread_local! {
+        /// The addresses the test window was asked to open in a browser.
+        static OPENED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn record_open(address: &str) {
+        OPENED.with(|opened| opened.borrow_mut().push(address.to_owned()));
+    }
+
+    fn opened() -> Vec<String> {
+        OPENED.with(|opened| opened.borrow().clone())
+    }
+
+    /// A message of channel 11 that says `content`.
+    fn saying(number: u64, content: &str) -> Chat {
+        serde_json::from_value(serde_json::json!({
+            "id": number.to_string(),
+            "channel_id": "11",
+            "author": {"id": "9", "username": "bo"},
+            "content": content,
+            "timestamp": "2026-12-06T10:00:00+00:00",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn every_kind_of_markup_can_be_drawn() {
+        let mut app = own_online_app();
+        let run = app.live.run();
+        let said = [
+            "**bold** *italic* __under__ ~~strike~~ `code` ```rust\nlet x = 1;\n```",
+            "# Big\n## Medium\n### Small\n-# fine print",
+            "> quoted\n> twice\n>>> and the rest\n- not an item",
+            "- one\n  - two\n    - three\n1. first\n2. second",
+            "||secret|| and ||https://example.com/hidden||",
+            "see https://example.com/a_b_c, or (https://example.org/x).",
+            "\u{1f600} **\u{e9}\u{e8}** > < & \\* \\_",
+        ];
+        let page: Vec<Chat> = said
+            .iter()
+            .zip(1u64..)
+            .map(|(content, number)| saying(100 + number, content))
+            .collect();
+        let _ = app.update(Message::History(run, ChannelId(11), Ok(page)));
+        drop(crate::view::view(&app));
+        // Showing the spoilers draws it again, with them.
+        let _ = app.update(Message::Reveal(Snowflake::new(105).unwrap()));
+        assert!(app.is_revealed(Snowflake::new(105).unwrap()));
+        assert!(!app.is_revealed(Snowflake::new(106).unwrap()));
+        drop(crate::view::view(&app));
+    }
+
+    #[test]
+    fn a_link_is_opened_only_after_the_user_says_yes() {
+        let mut app = own_online_app();
+        app.open_link = record_open;
+        assert_eq!(app.link_asked(), None);
+        let _ = app.update(Message::LinkClicked("https://example.com/a".to_owned()));
+        assert_eq!(app.link_asked(), Some("https://example.com/a"));
+        drop(crate::view::view(&app));
+        assert_eq!(opened(), Vec::<String>::new(), "asked, not opened");
+        let _ = app.update(Message::LinkOpen);
+        assert_eq!(opened(), ["https://example.com/a"]);
+        assert_eq!(app.link_asked(), None);
+        // Saying yes again opens nothing.
+        let _ = app.update(Message::LinkOpen);
+        assert_eq!(opened().len(), 1);
+    }
+
+    #[test]
+    fn a_link_that_is_declined_or_left_behind_is_not_opened() {
+        let mut app = own_online_app();
+        app.open_link = record_open;
+        let _ = app.update(Message::LinkClicked("https://example.com/b".to_owned()));
+        let _ = app.update(Message::LinkDismissed);
+        assert_eq!(app.link_asked(), None);
+        let _ = app.update(Message::LinkOpen);
+        // Going somewhere else forgets the question too.
+        let _ = app.update(Message::LinkClicked("https://example.com/c".to_owned()));
+        let _ = app.update(Message::Open(Page::Settings));
+        assert_eq!(app.link_asked(), None);
+        let _ = app.update(Message::LinkClicked("https://example.com/d".to_owned()));
+        let _ = app.update(Message::Back);
+        assert_eq!(app.link_asked(), None);
+        let _ = app.update(Message::LinkOpen);
+        assert_eq!(opened(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn only_web_addresses_are_ever_asked_about() {
+        let mut app = own_online_app();
+        app.open_link = record_open;
+        for address in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "ssh://host",
+            "https://example.com/a b",
+            "",
+            "https://",
+            "calc.exe",
+        ] {
+            let _ = app.update(Message::LinkClicked(address.to_owned()));
+            assert_eq!(app.link_asked(), None, "{address:?}");
+            let _ = app.update(Message::LinkOpen);
+        }
+        assert_eq!(opened(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_messages_with_shown_spoilers_are_remembered_only_so_far() {
+        let mut app = own_online_app();
+        for number in 1..=u64::try_from(MAX_REVEALED + 50).unwrap() {
+            let _ = app.update(Message::Reveal(Snowflake::new(number).unwrap()));
+            assert!(app.revealed.len() <= MAX_REVEALED);
+        }
+        let last = Snowflake::new(u64::try_from(MAX_REVEALED + 50).unwrap()).unwrap();
+        assert!(app.is_revealed(last));
     }
 
     #[test]

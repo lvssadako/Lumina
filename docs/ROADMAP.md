@@ -153,9 +153,14 @@ the session tier only behind its opt-in.
       `lumina-app::body`)
 - [x] Mentions, channels, custom emoji, times and links written as words, not
       as Discord's `<@123>` codes (`lumina-app::body`)
-- [x] Inline markdown: bold, italic, underline, strikethrough, code and code
-      blocks, read with a bounded parser; spoilers, quotes, lists and headings
-      stay as typed (`lumina-app::markdown`)
+- [x] Markdown as Discord's chat uses it, read with a bounded parser: bold,
+      italic, underline, strikethrough, code and code blocks, `||spoilers||`
+      (hidden until clicked), quotes, headings, small print and lists
+      (`lumina-app::markdown`)
+- [x] Web addresses in messages are links. A click only asks; the address is
+      shown in full and opened in the browser if the user says yes. Only
+      `http` and `https` addresses are ever links, and `[words](address)` is
+      shown as typed so that words cannot hide where a link goes
 - [x] Older messages on request: a button above the first message reads the
       ones before it, until the beginning of the channel or the window of a
       channel (`WINDOW`) is reached

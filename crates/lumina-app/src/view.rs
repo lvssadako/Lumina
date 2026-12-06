@@ -23,7 +23,7 @@ use crate::{
     keys,
     live::Status as ChatStatus,
     look::{Control, Look, Surface, color},
-    markdown::{self, Run},
+    markdown::{self, Block, Kind, Run},
     own_account::{Field, Step, Typed},
     plugin_run::{Status as PluginStatus, is_offered},
     shell::{ChannelId, Entry, Page, Presence, Server, ServerId},
@@ -789,9 +789,49 @@ fn conversation(app: &App, open: Option<ChannelId>) -> Element<'_, Message> {
     )
     .padding(Padding::from([8.0, 16.0]));
 
-    column![notice, problem, messages, plugin_panels(app), composer]
-        .spacing(6)
-        .into()
+    column![
+        notice,
+        problem,
+        messages,
+        link_question(app),
+        plugin_panels(app),
+        composer
+    ]
+    .spacing(6)
+    .into()
+}
+
+/// The question that stands above the message box after a link in a message
+/// was clicked: where it goes, in full, and whether to open it. Nothing a
+/// message says is opened without it.
+fn link_question(app: &App) -> Element<'_, Message> {
+    let look = app.look();
+    let Some(address) = app.link_asked() else {
+        return space().into();
+    };
+    // The whole address is shown, wrapped, so that nothing is hidden at its end.
+    container(
+        column![
+            text("Open this link in your browser?").size(13),
+            text(address.to_owned()).size(12).color(look.muted()),
+            row![
+                button(text("Open").size(12))
+                    .padding(Padding::from([4.0, 12.0]))
+                    .on_press(Message::LinkOpen)
+                    .style(move |_theme, status| look.control(Control::Primary, status)),
+                button(text("Cancel").size(12))
+                    .padding(Padding::from([4.0, 12.0]))
+                    .on_press(Message::LinkDismissed)
+                    .style(move |_theme, status| look.control(Control::Bar, status)),
+            ]
+            .spacing(8),
+        ]
+        .spacing(4),
+    )
+    .padding(Padding::from([8.0, 12.0]))
+    .width(Length::Fill)
+    .style(move |_| look.surface(Surface::Raised))
+    .into()
 }
 
 /// The panels of the plugins that run, above the message box: one muted line
@@ -917,7 +957,12 @@ fn message_row<'a>(
         // What the system wrote is told apart from what people say.
         body = body.push(text(shown.text).size(13).color(look.muted()));
     } else if !shown.text.is_empty() {
-        body = body.push(said(&shown.text, look));
+        body = body.push(said(
+            &shown.text,
+            look,
+            message.id,
+            app.is_revealed(message.id),
+        ));
     }
     for line in shown.extras {
         body = body.push(text(line).size(12).color(look.muted()));
@@ -938,21 +983,111 @@ fn message_row<'a>(
     }
 }
 
-/// What somebody said, with the bold, italic, underline, strikethrough and code
-/// they wrote. Plain text, which is most of it, stays a plain text widget.
-fn said<'a>(words: &str, look: &Look) -> Element<'a, Message> {
-    let runs = markdown::parse(words);
-    if let [only] = runs.as_slice()
-        && only.style == markdown::Style::default()
-    {
-        return text(only.text.clone()).size(14).into();
-    }
-    let spans: Vec<_> = runs.into_iter().map(|run| styled(run, look)).collect();
-    rich_text::<(), Message, _, _>(spans).size(14).into()
+/// What a click on part of a message means.
+#[derive(Debug, Clone)]
+enum Link {
+    /// A web address, which is only opened after the user says yes.
+    Address(String),
+    /// A hidden part, which is shown.
+    Spoiler,
 }
 
-/// One run of a message as a span.
-fn styled<'a>(run: Run, look: &Look) -> iced::widget::text::Span<'a, (), Font> {
+/// What somebody said, with what they marked up: bold, italic, underline,
+/// strikethrough, code, spoilers, links, quotes, headings and lists. Plain text,
+/// which is most of it, stays a plain text widget.
+fn said<'a>(words: &str, look: &Look, id: Snowflake, revealed: bool) -> Element<'a, Message> {
+    let blocks = markdown::blocks(words);
+    if let [only] = blocks.as_slice()
+        && only.kind == Kind::Text
+        && let [run] = only.runs.as_slice()
+        && run.style == markdown::Style::default()
+        && run.link.is_none()
+    {
+        return text(run.text.clone()).size(14).into();
+    }
+    column(
+        blocks
+            .into_iter()
+            .map(|block| block_row(block, look, id, revealed)),
+    )
+    .spacing(2)
+    .into()
+}
+
+/// One block of a message.
+fn block_row<'a>(block: Block, look: &Look, id: Snowflake, revealed: bool) -> Element<'a, Message> {
+    let (size, color) = match block.kind {
+        Kind::Heading(1) => (22.0, None),
+        Kind::Heading(2) => (18.0, None),
+        Kind::Heading(_) => (16.0, None),
+        Kind::Small => (11.0, Some(look.muted())),
+        Kind::Text | Kind::Quote | Kind::Item { .. } => (14.0, None),
+    };
+    let spans: Vec<_> = block
+        .runs
+        .into_iter()
+        .map(|run| styled(run, look, color, revealed))
+        .collect();
+    let words = rich_text::<Link, Message, _, _>(spans)
+        .size(size)
+        .on_link_click(move |link| match link {
+            Link::Address(address) => Message::LinkClicked(address),
+            Link::Spoiler => Message::Reveal(id),
+        });
+    match block.kind {
+        Kind::Quote => {
+            let bar = Color {
+                a: 0.6,
+                ..look.muted()
+            };
+            // The words set the height; the bar is drawn over the space left of
+            // them, as tall as they are.
+            stack![
+                container(words).padding(Padding {
+                    left: 11.0,
+                    ..Padding::ZERO
+                }),
+                container(space())
+                    .width(3)
+                    .height(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(bar)),
+                        border: Border {
+                            radius: 2.0.into(),
+                            ..Border::default()
+                        },
+                        ..container::Style::default()
+                    }),
+            ]
+            .into()
+        }
+        Kind::Item { depth, number } => {
+            let marker = number.map_or_else(|| "•".to_owned(), |number| format!("{number}."));
+            container(
+                row![
+                    text(marker).size(14).width(22).align_x(Alignment::End),
+                    words
+                ]
+                .spacing(6),
+            )
+            .padding(Padding {
+                left: f32::from(depth) * 16.0,
+                ..Padding::ZERO
+            })
+            .into()
+        }
+        Kind::Text | Kind::Heading(_) | Kind::Small => words.into(),
+    }
+}
+
+/// One run of a message as a span: `base` is the colour of the whole block, if
+/// it is not the usual one, and `revealed` whether its spoilers are shown.
+fn styled<'a>(
+    run: Run,
+    look: &Look,
+    base: Option<Color>,
+    revealed: bool,
+) -> iced::widget::text::Span<'a, Link, Font> {
     let style = run.style;
     let font = Font {
         weight: if style.bold {
@@ -974,6 +1109,7 @@ fn styled<'a>(run: Run, look: &Look) -> iced::widget::text::Span<'a, (), Font> {
     };
     let mut piece = span(run.text)
         .font(font)
+        .color_maybe(base)
         .underline(style.underline)
         .strikethrough(style.strike);
     if style.code {
@@ -984,6 +1120,27 @@ fn styled<'a>(run: Run, look: &Look) -> iced::widget::text::Span<'a, (), Font> {
                 ..look.muted()
             })
             .padding(Padding::from([1.0, 0.0]));
+    }
+    if style.spoiler && !revealed {
+        // A block of the same colour as the text on it, until it is clicked.
+        piece = piece
+            .color(look.muted())
+            .background(look.muted())
+            .link(Link::Spoiler);
+    } else if style.spoiler {
+        piece = piece.background(Color {
+            a: 0.2,
+            ..look.muted()
+        });
+    }
+    // A hidden spoiler stays hidden, even if what is in it is a link.
+    if let Some(address) = run.link
+        && (revealed || !style.spoiler)
+    {
+        piece = piece
+            .color(look.accent())
+            .underline(true)
+            .link(Link::Address(address));
     }
     piece
 }
