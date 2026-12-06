@@ -54,20 +54,14 @@ impl WebSocketConnector {
     }
 }
 
-// `rustls` deprecates its `ring` provider only because it has no post-quantum
-// key exchange. Lumina still picks it over `aws-lc-rs` so that building needs
-// no CMake or NASM on Windows; the connection is a normal, secure TLS 1.3 or 1.2
-// one either way. Revisit when the build toolchain allows `aws-lc-rs`.
-#[allow(deprecated, reason = "chosen on purpose, see the comment above")]
 fn tls_config() -> Result<Arc<ClientConfig>, rustls::Error> {
     let roots = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    let config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(crate::tls::provider())
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     Ok(Arc::new(config))
 }
 

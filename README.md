@@ -40,7 +40,7 @@ Vencord, extends the client without touching its core.
 | Safe credential type (`lumina-discord::Token`) | Implemented |
 | Theme loading from disk, wallpaper decoding, palette extraction | Implemented |
 | User interface | Early: window shell on made-up preview data (servers, channels, messages), live theme switching and editing, wallpaper import, keyboard shortcuts ([iced](docs/adr/0001-ui-framework.md)) |
-| Discord connection (gateway and REST) | Started: the access model is decided ([official APIs by default, own-account access as an opt-in](docs/DISCORD-ACCESS.md)) and the gateway protocol and the loop that keeps it alive exist, with a WebSocket transport tested on the loopback address; no sign-in yet, and nothing has been run against Discord |
+| Discord connection (gateway and REST) | Started: the access model is decided ([official APIs by default, own-account access as an opt-in](docs/DISCORD-ACCESS.md)) and the gateway protocol and the loop that keeps it alive exist, and so do the rules, the HTTPS requests and the loopback listener of the official tier's `OAuth2` sign-in, all tested on the loopback address; the sign-in screen is not built yet, the application is not registered with Discord yet, and nothing has been run against Discord |
 | Plugin runtime | Planned, runtime not chosen yet |
 | Voice and video | Planned |
 
@@ -83,7 +83,7 @@ crates/
   lumina-theme/     Theme file format, colours, validation
   lumina-plugin/    Plugin manifest and permission model
   lumina-discord/   Discord layer (gateway protocol, connection loop, state), credential type
-  lumina-net/       The network: the gateway WebSocket (later REST)
+  lumina-net/       The network: gateway WebSocket, HTTPS for sign-in, loopback listener
   lumina-app/       The desktop application (binary: `lumina`), built with iced
 themes/builtin/     Themes that ship with Lumina
 docs/               Architecture, file formats, roadmap, decision records

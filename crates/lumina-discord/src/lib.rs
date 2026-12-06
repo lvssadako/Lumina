@@ -17,6 +17,9 @@
 //! - [`connection`]: the loop that keeps a [`Link`] alive over any socket
 //!   (heartbeats, reconnecting, backing off), with the socket, the clock and the
 //!   dice passed in.
+//! - [`oauth`] and [`rest`]: the official tier's sign-in (`OAuth2` with PKCE, the
+//!   scopes `identify` and `guilds`) and its two questions, as rules with no
+//!   network and no randomness.
 //! - [`CredentialStore`] and [`MemoryStore`]: where a [`Token`] is kept between
 //!   runs. The store backed by the operating system lives in the application.
 //! - [`State`]: the account, the servers and a bounded window of recent messages
@@ -45,7 +48,9 @@ pub mod connection;
 mod credentials;
 pub mod gateway;
 mod model;
+pub mod oauth;
 mod rate_limit;
+pub mod rest;
 mod snowflake;
 mod state;
 mod token;

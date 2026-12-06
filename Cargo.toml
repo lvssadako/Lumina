@@ -29,13 +29,21 @@ iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-s
 # The gateway WebSocket (`lumina-net`). TLS is `rustls` with the `ring` provider
 # (no C toolchain beyond what `ring` itself needs) and the bundled Mozilla roots,
 # so the set of authorities Lumina trusts is the same on every system.
+# Operating-system randomness for sign-in (`lumina-net`).
+getrandom = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 semver = { version = "1", features = ["serde"] }
+# SHA-256 for the PKCE challenge of the official-tier sign-in.
+sha2 = { version = "0.11", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 toml = "1"
 tracing = "0.1"
+# Blocking HTTPS for the official tier's REST requests and token exchange
+# (`lumina-net`). Without its bundled `aws-lc-rs`: the TLS provider is the
+# same `ring` one the WebSocket uses, given to it explicitly.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 webpki-roots = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

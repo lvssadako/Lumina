@@ -94,9 +94,34 @@ These need the maintainer before the matching code is written:
   client and should not present itself as Discord's own application. If that
   stops the session tier from working at all, the maintainer decides what to do;
   nobody picks a disguise silently.
-- **The `OAuth2` application.** The official tier needs an application
-  registered by the maintainer (client id, redirect handling). A bot token that
-  the user supplies is the other way in.
+- **Registering the `OAuth2` application.** Decided (see below), but only the
+  maintainer can do it: the code cannot sign in until the application exists
+  and its client id is put in the program.
+
+### The official tier signs in with an `OAuth2` application (decided 2026-12-06)
+
+The maintainer chose an application registered by the project over a bot token
+that the user supplies. So:
+
+- The official tier is Discord's **authorization code grant with PKCE**, in the
+  user's browser, as a public client: the program holds no client secret (it
+  could not keep one), and `state` and the `iss` parameter of the answer are
+  checked. The answer comes back to a loopback address (`127.0.0.1`) on a port
+  taken from a short fixed list, because Discord matches redirect addresses
+  exactly.
+- It asks for the scopes **`identify` and `guilds`, and nothing else**. With
+  them Lumina can show who the user is and which servers they are in. It
+  **cannot** show channels or messages: Discord does not give a normal user's
+  chat to an application over `OAuth2`. The window says so; it does not fake it.
+  Channels and messages arrive only with the session tier, behind its opt-in.
+- A bot token that the user supplies is not built. It could be added later as a
+  third way in, with its own record.
+- What the maintainer has to do before sign-in can be tried: create the
+  application in Discord's developer portal, turn on its public-client setting,
+  register the redirect addresses listed in `docs/DISCORD-ACCESS.md`, and put
+  the client id (which is public, not a secret) in `OAUTH_CLIENT_ID` in
+  `crates/lumina-discord/src/oauth.rs`. Until then the sign-in screen says that
+  sign-in is not set up in this build.
 
 ## Consequences
 
@@ -107,6 +132,9 @@ These need the maintainer before the matching code is written:
   `lumina-app` can be replaced by either tier without redrawing the UI.
 - The README disclaimer stays, reworded to match this decision. It is not
   removed by this ADR.
+- The official tier shows the account and the server list and nothing more, so
+  the window is mostly empty on it until the session tier is on. That is the
+  honest result of option C, not a defect to paper over.
 - Code that needs an answer to a point under "Left open on purpose" stops and
   asks; it does not guess.
 - Anything that changes the tiers or the opt-in rules is a new record that

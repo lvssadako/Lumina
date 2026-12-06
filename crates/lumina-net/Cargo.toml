@@ -12,9 +12,11 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+getrandom.workspace = true
 lumina-discord.workspace = true
 rustls.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tungstenite.workspace = true
+ureq.workspace = true
 webpki-roots.workspace = true

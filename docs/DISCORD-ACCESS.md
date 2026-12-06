@@ -1,9 +1,8 @@
 # How Lumina connects to Discord
 
-Decided in [ADR 0003](adr/0003-discord-access-model.md) (option C). **Nothing
-here is built yet:** today the window shows made-up preview data and cannot sign
-in. This page says what will exist and what you will be told before you take a
-risk.
+Decided in [ADR 0003](adr/0003-discord-access-model.md) (option C). **Signing
+in is not built yet:** today the window shows made-up preview data. This page
+says what will exist and what you will be told before you take a risk.
 
 Lumina is unofficial. It is not affiliated with, endorsed by or sponsored by
 Discord Inc.
@@ -12,13 +11,14 @@ Discord Inc.
 
 | Tier | What it does | Risk to your account |
 | --- | --- | --- |
-| **Official** (the default) | Uses only what Discord's documented `OAuth2` and bot APIs allow, with the permissions you or a server owner grant. | The normal risk of authorising an application. |
+| **Official** (the default) | You sign in with Discord's own login page in your browser (`OAuth2`), and Lumina asks for two permissions only: to know who you are (`identify`) and which servers you are in (`guilds`). | The normal risk of authorising an application. |
 | **Session** (opt-in) | Signs in as you, with the same kind of connection Discord's own apps use, so Lumina can behave like a full chat client. | **Real.** See the notice below. |
 
 A fresh install is always on the official tier. The official tier cannot show
-your whole chat the way Discord's own app does: a bot only sees the servers it
-was added to, and `OAuth2` scopes do not expose everything. What it cannot do is
-not offered until you opt in to the session tier.
+your chat the way Discord's own app does: with those two permissions Lumina
+sees your name and your list of servers, not their channels or messages,
+because Discord does not give those to an application over `OAuth2`. What it
+cannot do is not offered until you opt in to the session tier.
 
 You can see which tier is active in the window, and you can switch the session
 tier off in Settings at any time. Switching it off signs you out and deletes the
@@ -75,3 +75,38 @@ This is shown in full before the first session sign-in:
 
 The accept button is never the default action and is never pre-selected. Closing
 the window or pressing Cancel leaves the session tier off.
+
+## For the maintainer: registering the application
+
+The official tier signs in with an `OAuth2` application that the project
+registers once, in [Discord's developer portal](https://discord.com/developers/applications)
+(decided in [ADR 0003](adr/0003-discord-access-model.md)). Lumina cannot sign
+anyone in until this is done, and nothing in the code can do it for you.
+
+1. Create an application. Its name and icon are what users see on Discord's
+   login page, so use "Lumina" and say it is unofficial in the description.
+2. Under *OAuth2*, turn on the **public client** setting. Lumina is a program on
+   the user's computer and cannot keep a client secret, so it uses PKCE instead
+   and never has one. Do not put a client secret anywhere in the repository.
+3. Under *OAuth2 → Redirects*, add every one of these addresses, exactly
+   (Discord compares them character for character, port included):
+
+   ```text
+   http://127.0.0.1:49251/callback
+   http://127.0.0.1:49252/callback
+   http://127.0.0.1:49253/callback
+   http://127.0.0.1:49254/callback
+   http://127.0.0.1:49255/callback
+   ```
+
+   Lumina listens on the first of these ports that is free (the list is
+   `REDIRECT_PORTS` in `crates/lumina-discord/src/oauth.rs`).
+4. Copy the *application id* (the client id) into `OAUTH_CLIENT_ID` in the same
+   file. It is public, not a secret, and is visible in the login page's address.
+5. Check Discord's current OAuth2 documentation, because what a public client
+   may do has changed before: that the token exchange works with PKCE and no
+   secret, that the `iss` parameter is still sent on the return, and that those
+   two scopes still give the account and the server list.
+
+Everything above is written against Discord's documentation but **has never been
+tried against Discord**: the tests use servers on the loopback address.

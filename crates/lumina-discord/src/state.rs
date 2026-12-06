@@ -96,6 +96,29 @@ impl State {
         self.stored
     }
 
+    /// Starts over as `user` with these servers, as a gateway ready followed by
+    /// a server event for each would, but for a sign-in that has no gateway: the
+    /// official tier learns who the user is and which servers they are in from
+    /// REST, and nothing else. A server that appears twice is kept once.
+    pub fn sign_in(&mut self, user: User, guilds: Vec<Guild>) -> Change {
+        *self = Self {
+            me: Some(user),
+            ..Self::default()
+        };
+        for guild in guilds {
+            if !self.guilds.iter().any(|known| known.id == guild.id) {
+                self.guilds.push(guild);
+            }
+        }
+        Change::Session
+    }
+
+    /// Forgets the account, the servers and every message: the user signed out.
+    pub fn sign_out(&mut self) -> Change {
+        *self = Self::default();
+        Change::Session
+    }
+
     /// Folds one event into the state.
     pub fn apply(&mut self, event: &Event) -> Change {
         match event {
@@ -188,6 +211,60 @@ mod tests {
         event(&format!(
             r#"{{"op":0,"s":2,"t":"GUILD_CREATE","d":{{"id":"{id}","name":"{name}"}}}}"#
         ))
+    }
+
+    fn user(id: u64, name: &str) -> User {
+        User {
+            id: Snowflake::new(id).unwrap(),
+            username: name.to_owned(),
+            global_name: None,
+            avatar: None,
+            bot: false,
+        }
+    }
+
+    fn plain_guild(id: u64, name: &str) -> Guild {
+        Guild {
+            id: Snowflake::new(id).unwrap(),
+            name: name.to_owned(),
+            icon: None,
+            channels: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn signing_in_replaces_everything_with_the_account_and_its_servers() {
+        let mut state = State::default();
+        state.apply(&ready("old"));
+        state.apply(&guild(10, "Old server"));
+        state.apply(&message(100, 1, "old words"));
+        let change = state.sign_in(
+            user(8, "new"),
+            vec![
+                plain_guild(20, "A"),
+                plain_guild(21, "B"),
+                plain_guild(20, "A again"),
+            ],
+        );
+        assert_eq!(change, Change::Session);
+        assert_eq!(state.me().unwrap().username, "new");
+        let names: Vec<&str> = state.guilds().iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["A", "B"]);
+        assert_eq!(state.stored_messages(), 0);
+        assert_eq!(state.messages(Snowflake::new(100).unwrap()).count(), 0);
+    }
+
+    #[test]
+    fn signing_out_forgets_it_all() {
+        let mut state = State::default();
+        state.sign_in(user(8, "me"), vec![plain_guild(20, "A")]);
+        state.apply(&message(100, 1, "words"));
+        assert_eq!(state.sign_out(), Change::Session);
+        assert!(state.me().is_none());
+        assert_eq!(state.guilds(), []);
+        assert_eq!(state.stored_messages(), 0);
+        // Signing out twice is harmless.
+        assert_eq!(state.sign_out(), Change::Session);
     }
 
     fn message(channel: u64, id: u64, content: &str) -> Event {

@@ -43,10 +43,13 @@ crates/lumina-discord   Discord layer, no sockets: redacting `Token`, access tie
                         plain-data model (`User`, `Guild`, `Channel`, `Message`),
                         the gateway protocol as an I/O-free state machine (`gateway`),
                         the loop that keeps it alive over a `Socket` trait
-                        (`connection`) and `State`, the bounded read model the
-                        window shows
-crates/lumina-net       the network: the gateway WebSocket (tungstenite + rustls),
-                        the only crate with sockets and TLS
+                        (`connection`), the official tier's sign-in rules (`oauth`:
+                        PKCE, scopes, callback checks, token parsing; `rest`:
+                        account and server list) and `State`, the bounded read
+                        model the window shows
+crates/lumina-net       the network, the only crate with sockets and TLS (rustls, ring):
+                        the gateway WebSocket, the HTTPS client of the official
+                        tier, the loopback listener for the sign-in's return
 crates/lumina-app       binary `lumina`; the only crate that knows iced: window state
                         (`app`, `shell`, made-up `preview` session fed in as gateway events, `when`
                         for message times), styles from a
@@ -131,7 +134,7 @@ Dependency rules (details in ARCHITECTURE.md):
 | --- | --- | --- |
 | ~~UI framework~~ | [ADR 0001](docs/adr/0001-ui-framework.md): **iced**, accepted 2026-12-05 | nothing; UI work may start |
 | Plugin runtime | [ADR 0002](docs/adr/0002-plugin-runtime.md) | Running plugin code |
-| ~~How Lumina talks to Discord~~ | [ADR 0003](docs/adr/0003-discord-access-model.md): **official APIs by default, session access only as a labelled opt-in** (option C), accepted 2026-12-06 | nothing, except the points it leaves open (distribution, notice text, how the session tier identifies itself, the `OAuth2` application): ask the maintainer |
+| ~~How Lumina talks to Discord~~ | [ADR 0003](docs/adr/0003-discord-access-model.md): **official APIs by default, session access only as a labelled opt-in** (option C), accepted 2026-12-06 | nothing, except the points it leaves open (distribution, notice text, how the session tier identifies itself, registering the `OAuth2` application and its client id; the official tier itself signs in with an `OAuth2` application, decided 2026-12-06): ask the maintainer |
 
 If a task needs one of these, **stop and ask the maintainer** rather than picking
 silently. If the maintainer decides, update the ADR (status, decision,

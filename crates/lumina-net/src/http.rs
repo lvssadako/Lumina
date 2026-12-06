@@ -1,0 +1,598 @@
+use std::fmt;
+use std::time::Duration;
+
+use lumina_discord::oauth::{self, Login, Tokens};
+use lumina_discord::rest::{self, Authorization, Endpoint, RestError};
+use lumina_discord::{Guild, Limits, Snowflake, Token, User};
+use thiserror::Error;
+use ureq::Agent;
+use ureq::tls::{TlsConfig, TlsProvider};
+
+/// How long one request may take from start to end.
+const TIMEOUT: Duration = Duration::from_secs(30);
+/// How long connecting may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Why a request did not get an answer.
+#[derive(Debug, Error)]
+pub enum HttpError {
+    /// The connection or the exchange failed. The text is for the log and has no
+    /// credential in it.
+    #[error("network problem: {0}")]
+    Network(String),
+    /// The answer is larger than [`rest::MAX_BODY_BYTES`].
+    #[error("the answer is too large")]
+    TooLarge,
+}
+
+/// Why signing in, or looking at the account, did not work.
+#[derive(Debug, Error)]
+pub enum SignInError {
+    /// The network failed.
+    #[error(transparent)]
+    Http(#[from] HttpError),
+    /// Discord's answer was a refusal or was not understood.
+    #[error(transparent)]
+    Rest(#[from] RestError),
+    /// Discord did not grant the tokens.
+    #[error(transparent)]
+    Token(#[from] oauth::TokenError),
+}
+
+/// What a request got back. The body may hold tokens, so it does not print.
+pub struct Response {
+    /// The status code.
+    pub status: u16,
+    /// The body, as text.
+    pub body: String,
+    /// The value of the `Retry-After` header, if any.
+    pub retry_after: Option<String>,
+    /// What the rate-limit headers say.
+    pub limits: Limits,
+}
+
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("body", &format_args!("{} bytes", self.body.len()))
+            .finish_non_exhaustive()
+    }
+}
+
+/// Makes the HTTPS requests of the official tier: who the user is, which
+/// servers they are in, and the exchange of the sign-in's tokens.
+///
+/// It only ever talks to Discord (`https://discord.com`): the addresses come
+/// from [`lumina_discord`], not from the caller, so a credential cannot be sent
+/// anywhere else. It never follows a redirect (the `Authorization` header must
+/// not go along), never speaks without TLS, limits how long and how large an
+/// answer can be, and says "Lumina" in its `User-Agent`, not anything else.
+pub struct HttpsClient {
+    agent: Agent,
+    /// What stands in for `https://discord.com`: only a test changes it.
+    origin: String,
+}
+
+impl fmt::Debug for HttpsClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpsClient")
+            .field("origin", &self.origin)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for HttpsClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn agent(https_only: bool, timeout: Duration) -> Agent {
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(crate::tls::provider())
+        .build();
+    Agent::config_builder()
+        .tls_config(tls)
+        .https_only(https_only)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_global(Some(timeout))
+        .timeout_connect(Some(CONNECT_TIMEOUT.min(timeout)))
+        .user_agent(concat!(
+            "Lumina/",
+            env!("CARGO_PKG_VERSION"),
+            " (unofficial client)"
+        ))
+        .build()
+        .new_agent()
+}
+
+impl HttpsClient {
+    /// A client for Discord.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            agent: agent(true, TIMEOUT),
+            origin: oauth::ISSUER.to_owned(),
+        }
+    }
+
+    /// A client for a server that stands in for Discord, without TLS.
+    #[cfg(test)]
+    fn local(origin: &str, timeout: Duration) -> Self {
+        Self {
+            agent: agent(false, timeout),
+            origin: origin.to_owned(),
+        }
+    }
+
+    /// Puts this client's origin in place of Discord's in an address.
+    fn at(&self, url: &str) -> String {
+        url.replacen(oauth::ISSUER, &self.origin, 1)
+    }
+
+    fn finish(
+        result: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> Result<Response, HttpError> {
+        let mut response = result.map_err(|error| match error {
+            ureq::Error::BodyExceedsLimit(_) => HttpError::TooLarge,
+            other => HttpError::Network(other.to_string()),
+        })?;
+        let status = response.status().as_u16();
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        let retry_after = header("retry-after");
+        let limits = {
+            let headers = response.headers();
+            Limits::from_headers(|name| headers.get(name).and_then(|value| value.to_str().ok()))
+        };
+        let limit = u64::try_from(rest::MAX_BODY_BYTES).unwrap_or(u64::MAX);
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(limit)
+            .read_to_string()
+            .map_err(|error| match error {
+                ureq::Error::BodyExceedsLimit(_) => HttpError::TooLarge,
+                other => HttpError::Network(other.to_string()),
+            })?;
+        Ok(Response {
+            status,
+            body,
+            retry_after,
+            limits,
+        })
+    }
+
+    fn get_url(&self, url: &str, authorization: &Authorization) -> Result<Response, HttpError> {
+        let result = self
+            .agent
+            .get(self.at(url))
+            .header("Authorization", authorization.as_str())
+            .call();
+        Self::finish(result)
+    }
+
+    fn post_form_url(&self, url: &str, form: &oauth::Form) -> Result<Response, HttpError> {
+        let result = self
+            .agent
+            .post(self.at(url))
+            .content_type("application/x-www-form-urlencoded")
+            .send(form.as_str());
+        Self::finish(result)
+    }
+
+    /// Trades the code the browser brought back for tokens.
+    ///
+    /// # Errors
+    ///
+    /// [`SignInError`] if the network failed, Discord refused (for a code that
+    /// was used or has expired, for example) or the answer was not a grant.
+    pub fn exchange(&self, login: &Login, code: &Token) -> Result<Tokens, SignInError> {
+        let form = login.token_request(code);
+        self.tokens(&form)
+    }
+
+    /// Gets a new access token with a refresh token.
+    ///
+    /// # Errors
+    ///
+    /// [`SignInError`], as for [`HttpsClient::exchange`]. A refresh token that
+    /// is no longer accepted shows as [`oauth::TokenError::Refused`]: the user
+    /// has to sign in again.
+    pub fn refresh(&self, client: Snowflake, refresh: &Token) -> Result<Tokens, SignInError> {
+        let form = oauth::refresh_request(client, refresh);
+        self.tokens(&form)
+    }
+
+    fn tokens(&self, form: &oauth::Form) -> Result<Tokens, SignInError> {
+        let response = self.post_form_url(oauth::TOKEN_URL, form)?;
+        match response.status {
+            200..=299 => Ok(oauth::parse_tokens(&response.body)?),
+            // Discord says why in the body, for example `invalid_grant`.
+            400 | 401 => match oauth::parse_tokens(&response.body) {
+                Err(refusal @ oauth::TokenError::Refused(_)) => Err(refusal.into()),
+                _ => Err(RestError::Refused(response.status).into()),
+            },
+            status => Err(rest::check_status(status, response.retry_after.as_deref())
+                .err()
+                .unwrap_or(RestError::Refused(status))
+                .into()),
+        }
+    }
+
+    /// Ends the grant, when the user signs out. Tokens that cannot be revoked
+    /// (the network is down) are still forgotten by the caller.
+    ///
+    /// # Errors
+    ///
+    /// [`SignInError`] if the request failed or Discord refused.
+    pub fn revoke(&self, client: Snowflake, token: &Token) -> Result<(), SignInError> {
+        let form = oauth::revoke_request(client, token);
+        let response = self.post_form_url(oauth::REVOKE_URL, &form)?;
+        rest::check_status(response.status, response.retry_after.as_deref())?;
+        Ok(())
+    }
+
+    /// Asks who the user is and which servers they are in.
+    ///
+    /// # Errors
+    ///
+    /// [`SignInError`] if a request failed, the token is not accepted
+    /// ([`RestError::Unauthorized`]: refresh it) or an answer was not understood.
+    pub fn account(&self, access: &Token) -> Result<(User, Vec<Guild>), SignInError> {
+        let authorization = rest::bearer(access);
+        let user = self.ask(Endpoint::CurrentUser, &authorization)?;
+        let guilds = self.ask(Endpoint::CurrentUserGuilds, &authorization)?;
+        Ok((rest::parse_user(&user)?, rest::parse_guilds(&guilds)?))
+    }
+
+    fn ask(
+        &self,
+        endpoint: Endpoint,
+        authorization: &Authorization,
+    ) -> Result<String, SignInError> {
+        let response = self.get_url(&endpoint.url(), authorization)?;
+        rest::check_status(response.status, response.retry_after.as_deref())?;
+        Ok(response.body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread::{self, JoinHandle};
+
+    use lumina_discord::oauth::{REDIRECT_PORTS, TokenError};
+
+    use super::*;
+
+    /// A server that answers each connection in turn with the next canned
+    /// response, then closes it, and gives back what it was asked.
+    fn serve(responses: Vec<Vec<u8>>) -> (String, JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let handle = thread::spawn(move || {
+            let mut seen = Vec::new();
+            for response in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                seen.push(read_request(&mut stream));
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+            seen
+        });
+        (origin, handle)
+    }
+
+    /// Reads one request: the head and, if it says so, the body.
+    fn read_request(stream: &mut std::net::TcpStream) -> String {
+        let mut data = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        loop {
+            let read = stream.read(&mut chunk).unwrap();
+            if read == 0 {
+                break;
+            }
+            data.extend_from_slice(&chunk[..read]);
+            let text = String::from_utf8_lossy(&data).into_owned();
+            if let Some(end) = text.find("\r\n\r\n") {
+                let length = text[..end]
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|n| n.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if data.len() >= end + 4 + length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&data).into_owned()
+    }
+
+    fn reply(status: &str, headers: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    fn client(origin: &str) -> HttpsClient {
+        HttpsClient::local(origin, Duration::from_secs(5))
+    }
+
+    const USER: &str = r#"{"id":"80351110224678912","username":"nelly","global_name":"Nelly"}"#;
+    const GUILDS: &str = r#"[{"id":"1","name":"Workshop"},{"id":"2","name":"Lounge"}]"#;
+    const GRANT: &str = r#"{"access_token":"at","token_type":"Bearer","expires_in":604800,
+        "refresh_token":"rt","scope":"identify guilds"}"#;
+
+    fn client_id() -> Snowflake {
+        Snowflake::new(1_234_567_890_123_456_789).unwrap()
+    }
+
+    fn login() -> Login {
+        Login::new(client_id(), REDIRECT_PORTS[0], [7; 48]).unwrap()
+    }
+
+    #[test]
+    fn the_account_is_asked_for_with_the_token_as_a_bearer_and_lumina_as_the_agent() {
+        let (origin, server) = serve(vec![
+            reply("200 OK", "Content-Type: application/json\r\n", USER),
+            reply("200 OK", "Content-Type: application/json\r\n", GUILDS),
+        ]);
+        let (user, guilds) = client(&origin).account(&Token::new("tok-123")).unwrap();
+        assert_eq!(user.display_name(), "Nelly");
+        let names: Vec<&str> = guilds.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["Workshop", "Lounge"]);
+
+        let seen = server.join().unwrap();
+        assert!(
+            seen[0].starts_with("GET /api/v10/users/@me HTTP/1.1\r\n"),
+            "{}",
+            seen[0]
+        );
+        assert!(seen[1].starts_with("GET /api/v10/users/@me/guilds HTTP/1.1\r\n"));
+        for request in &seen {
+            let lower = request.to_ascii_lowercase();
+            assert!(
+                lower.contains("authorization: bearer tok-123\r\n"),
+                "{request}"
+            );
+            assert!(lower.contains("user-agent: lumina/"), "{request}");
+            assert!(lower.contains("(unofficial client)"), "{request}");
+            assert!(
+                !lower.contains("discord"),
+                "never says it is Discord: {request}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_code_is_exchanged_with_the_verifier_and_no_secret() {
+        let (origin, server) = serve(vec![reply("200 OK", "", GRANT)]);
+        let login = login();
+        let tokens = client(&origin)
+            .exchange(&login, &Token::new("the-code"))
+            .unwrap();
+        assert_eq!(tokens.access.expose(), "at");
+        let request = server.join().unwrap().remove(0);
+        assert!(
+            request.starts_with("POST /api/v10/oauth2/token HTTP/1.1\r\n"),
+            "{request}"
+        );
+        let lower = request.to_ascii_lowercase();
+        assert!(lower.contains("content-type: application/x-www-form-urlencoded"));
+        let body = request.split("\r\n\r\n").nth(1).unwrap();
+        assert!(body.contains("grant_type=authorization_code"));
+        assert!(body.contains("code=the-code"));
+        assert!(body.contains("code_verifier="));
+        assert!(!body.contains("client_secret"));
+        assert!(
+            !lower.contains("authorization:"),
+            "no header to leak: {request}"
+        );
+    }
+
+    #[test]
+    fn refreshing_and_revoking_post_to_their_own_addresses() {
+        let (origin, server) = serve(vec![reply("200 OK", "", GRANT), reply("200 OK", "", "{}")]);
+        let client = client(&origin);
+        client
+            .refresh(client_id(), &Token::new("old-refresh"))
+            .unwrap();
+        client
+            .revoke(client_id(), &Token::new("old-refresh"))
+            .unwrap();
+        let seen = server.join().unwrap();
+        assert!(seen[0].starts_with("POST /api/v10/oauth2/token HTTP/1.1"));
+        assert!(seen[0].contains("grant_type=refresh_token&refresh_token=old-refresh"));
+        assert!(seen[1].starts_with("POST /api/v10/oauth2/token/revoke HTTP/1.1"));
+        assert!(seen[1].contains("token=old-refresh"));
+    }
+
+    #[test]
+    fn what_discord_refuses_is_told_apart() {
+        let cases: Vec<(Vec<u8>, &str)> = vec![
+            (
+                reply(
+                    "401 Unauthorized",
+                    "",
+                    r#"{"message":"401: Unauthorized","code":0}"#,
+                ),
+                "Unauthorized",
+            ),
+            (
+                reply("429 Too Many Requests", "Retry-After: 2.5\r\n", "{}"),
+                "RateLimited(2.5s)",
+            ),
+            (
+                reply("500 Internal Server Error", "", "<html>oops</html>"),
+                "Server(500)",
+            ),
+            (reply("403 Forbidden", "", "{}"), "Refused(403)"),
+        ];
+        for (response, expected) in cases {
+            let (origin, server) = serve(vec![response]);
+            let error = client(&origin).account(&Token::new("t")).unwrap_err();
+            assert!(
+                matches!(&error, SignInError::Rest(rest) if format!("{rest:?}") == expected),
+                "{error:?} vs {expected}"
+            );
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_refused_code_says_why_and_other_failures_do_not_pretend() {
+        let (origin, server) = serve(vec![
+            reply(
+                "400 Bad Request",
+                "",
+                r#"{"error":"invalid_grant","error_description":"Invalid \"code\""}"#,
+            ),
+            reply("401 Unauthorized", "", r#"{"error":"invalid_client"}"#),
+            reply("400 Bad Request", "", "<html>nope</html>"),
+            reply("200 OK", "", "not json"),
+            reply("503 Service Unavailable", "", ""),
+        ]);
+        let client = client(&origin);
+        let login = login();
+        let code = Token::new("c");
+        let first = client.exchange(&login, &code).unwrap_err();
+        assert!(
+            matches!(first, SignInError::Token(TokenError::Refused(ref why)) if why == "invalid_grant"),
+            "{first:?}"
+        );
+        let unauthorized = client.exchange(&login, &code).unwrap_err();
+        assert!(
+            matches!(unauthorized, SignInError::Token(TokenError::Refused(ref why)) if why == "invalid_client"),
+            "{unauthorized:?}"
+        );
+        let second = client.exchange(&login, &code).unwrap_err();
+        assert!(
+            matches!(second, SignInError::Rest(RestError::Refused(400))),
+            "{second:?}"
+        );
+        let third = client.exchange(&login, &code).unwrap_err();
+        assert!(
+            matches!(third, SignInError::Token(TokenError::Malformed)),
+            "{third:?}"
+        );
+        let fourth = client.exchange(&login, &code).unwrap_err();
+        assert!(
+            matches!(fourth, SignInError::Rest(RestError::Server(503))),
+            "{fourth:?}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_redirect_is_not_followed_so_the_token_stays_put() {
+        let (origin, server) = serve(vec![reply(
+            "302 Found",
+            "Location: http://127.0.0.1:1/steal\r\n",
+            "",
+        )]);
+        let error = client(&origin).account(&Token::new("secret")).unwrap_err();
+        assert!(
+            matches!(error, SignInError::Rest(RestError::Refused(302))),
+            "{error:?}"
+        );
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_answer_over_the_cap_is_too_large_not_an_allocation() {
+        let body = "x".repeat(rest::MAX_BODY_BYTES + 10);
+        let (origin, server) = serve(vec![reply("200 OK", "", &body)]);
+        let error = client(&origin).account(&Token::new("t")).unwrap_err();
+        assert!(
+            matches!(error, SignInError::Http(HttpError::TooLarge)),
+            "{error:?}"
+        );
+        let _ = server.join();
+    }
+
+    #[test]
+    fn a_server_that_never_answers_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let client = HttpsClient::local(&origin, Duration::from_millis(300));
+        let started = std::time::Instant::now();
+        let error = client.account(&Token::new("t")).unwrap_err();
+        assert!(
+            matches!(error, SignInError::Http(HttpError::Network(_))),
+            "{error:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        drop(listener);
+    }
+
+    #[test]
+    fn nobody_listening_is_a_network_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let error = client(&origin).account(&Token::new("t")).unwrap_err();
+        assert!(
+            matches!(error, SignInError::Http(HttpError::Network(_))),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn the_real_client_never_speaks_without_tls() {
+        // The real client asks for https only: a plain address is refused
+        // before anything is sent, so the token never crosses in the clear.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/users/@me", listener.local_addr().unwrap());
+        let real = HttpsClient::new();
+        let header = rest::bearer(&Token::new("secret"));
+        let result = real
+            .agent
+            .get(url.as_str())
+            .header("Authorization", header.as_str())
+            .call();
+        assert!(result.is_err());
+        assert!(listener.accept().is_err(), "no connection was made");
+    }
+
+    #[test]
+    fn the_real_client_goes_to_discord_and_nowhere_else() {
+        let real = HttpsClient::new();
+        assert_eq!(real.at(oauth::TOKEN_URL), oauth::TOKEN_URL);
+        assert!(
+            real.at(&Endpoint::CurrentUser.url())
+                .starts_with("https://discord.com/")
+        );
+        assert_eq!(
+            format!("{real:?}"),
+            r#"HttpsClient { origin: "https://discord.com", .. }"#
+        );
+    }
+
+    #[test]
+    fn a_response_never_prints_its_body() {
+        let response = Response {
+            status: 200,
+            body: "{\"access_token\":\"leak\"}".to_owned(),
+            retry_after: None,
+            limits: Limits::default(),
+        };
+        let shown = format!("{response:?}");
+        assert!(!shown.contains("leak") && shown.contains("200"), "{shown}");
+    }
+}

@@ -82,8 +82,16 @@ the session tier only behind its opt-in.
       gateway events that carry them (`User`, `Guild`, `Channel`, `Message`)
 - [x] Where a credential is kept: the `CredentialStore` trait and an in-memory
       store for "do not remember me" and tests (`lumina-discord`)
-- [ ] Sign-in, and the credential store backed by the operating system's
-      (official tier first)
+- [x] The official tier's sign-in without a screen: `OAuth2` with PKCE, scopes
+      `identify` and `guilds` only, the checks on the browser's return, token
+      exchange and refresh, account and server list (`lumina-discord::oauth` and
+      `rest`, `lumina-net`), tested on the loopback address
+- [ ] The application registered with Discord and its client id put in
+      `OAUTH_CLIENT_ID` (the maintainer: see
+      [ADR 0003](adr/0003-discord-access-model.md) and
+      [`DISCORD-ACCESS.md`](DISCORD-ACCESS.md))
+- [ ] The sign-in screen and the credential store backed by the operating
+      system's, so the refresh token survives a restart
 - [x] Gateway connection: the loop that drives `Link` over a socket, with
       capped backoff (`lumina-discord::connection`), and the WebSocket transport
       (`lumina-net`), tested on the loopback address. Not yet run against
