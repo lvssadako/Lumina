@@ -29,6 +29,8 @@ pub(crate) enum Shortcut {
     Server(usize),
     /// Open the server before or after the current one, going round.
     AdjacentServer(Step),
+    /// Open the channel before or after the current one, going round.
+    AdjacentChannel(Step),
     /// Switch to the theme before or after the current one, going round.
     Theme(Step),
     /// Move the keyboard focus to the next or previous text field.
@@ -43,6 +45,7 @@ pub(crate) enum Shortcut {
 /// | Command+0 | Home |
 /// | Command+1 to 9 | the first to ninth server |
 /// | Command+Alt+↑, Command+Alt+↓ | the previous, next server |
+/// | Alt+↑, Alt+↓ | the previous, next channel |
 /// | Command+, | Settings |
 /// | Command+T, Command+Shift+T | the next, previous theme |
 /// | Tab, Shift+Tab | the next, previous text field |
@@ -60,6 +63,12 @@ pub(crate) fn shortcut(key: &Key, modifiers: Modifiers) -> Option<Shortcut> {
         }
         Key::Named(Named::ArrowDown) if command && alt => {
             Some(Shortcut::AdjacentServer(Step::Next))
+        }
+        Key::Named(Named::ArrowUp) if alt && !command => {
+            Some(Shortcut::AdjacentChannel(Step::Previous))
+        }
+        Key::Named(Named::ArrowDown) if alt && !command => {
+            Some(Shortcut::AdjacentChannel(Step::Next))
         }
         Key::Named(Named::Tab) if !command && !alt => Some(Shortcut::Focus(if shift {
             Step::Previous
@@ -105,6 +114,7 @@ pub(crate) fn help() -> Vec<(String, &'static str)> {
             format!("{command}Alt+↑ / {command}Alt+↓"),
             "Previous / next server",
         ),
+        ("Alt+↑ / Alt+↓".to_owned(), "Previous / next channel"),
         (format!("{command}0"), "Home"),
         (format!("{command},"), "Settings"),
         (
@@ -156,6 +166,14 @@ mod tests {
             shortcut(&named(Named::ArrowDown), CMD | ALT),
             Some(Shortcut::AdjacentServer(Step::Next))
         );
+        assert_eq!(
+            shortcut(&named(Named::ArrowUp), ALT),
+            Some(Shortcut::AdjacentChannel(Step::Previous))
+        );
+        assert_eq!(
+            shortcut(&named(Named::ArrowDown), ALT),
+            Some(Shortcut::AdjacentChannel(Step::Next))
+        );
     }
 
     #[test]
@@ -204,7 +222,8 @@ mod tests {
         // Plain arrows move the caret or scroll; Alt alone is not Command.
         assert_eq!(shortcut(&named(Named::ArrowLeft), NONE), None);
         assert_eq!(shortcut(&named(Named::ArrowUp), CMD), None);
-        assert_eq!(shortcut(&named(Named::ArrowUp), ALT), None);
+        assert_eq!(shortcut(&named(Named::ArrowUp), NONE), None);
+        assert_eq!(shortcut(&named(Named::ArrowDown), SHIFT), None);
         assert_eq!(shortcut(&named(Named::Enter), NONE), None);
         assert_eq!(shortcut(&named(Named::Escape), NONE), None);
         // Command+Alt+letter is for other things, like system shortcuts.
@@ -220,13 +239,21 @@ mod tests {
     #[test]
     fn every_shortcut_is_listed_in_the_help() {
         let help = help();
-        assert_eq!(help.len(), 7);
+        assert_eq!(help.len(), 8);
         let all = help
             .iter()
             .map(|(keys, what)| format!("{keys} {what}"))
             .collect::<Vec<_>>()
             .join("\n");
-        for needle in ["Back", "Open a server", "Home", "Settings", "theme", "Tab"] {
+        for needle in [
+            "Back",
+            "Open a server",
+            "channel",
+            "Home",
+            "Settings",
+            "theme",
+            "Tab",
+        ] {
             assert!(all.contains(needle), "{needle} is missing from {all}");
         }
         assert!(help.iter().all(|(keys, _)| !keys.is_empty()));

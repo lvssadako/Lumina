@@ -52,6 +52,9 @@ says so instead of pretending.
 
 - [x] Window, layout and navigation scaffold: server rail, back and forward
       buttons, user bar, Home, server and Settings pages
+- [x] Made-up channels and conversation (`sample`), to judge a theme on
+      something that looks like chat: avatars, a highlighted mention, long
+      lines that wrap, a composer that says why it does nothing
 - [x] Theme applied to every surface, including glass and a pre-blurred wallpaper
 - [x] Settings screen with the theme picker, theme credits and load problems
 - [x] Remember the chosen theme between runs (`settings.toml`)

@@ -10,6 +10,7 @@ mod import;
 mod keys;
 mod look;
 mod paths;
+mod sample;
 mod settings;
 mod shell;
 #[cfg(test)]

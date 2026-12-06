@@ -40,7 +40,8 @@ crates/lumina-theme     theme.toml format, Color (WCAG contrast), validation,
 crates/lumina-plugin    plugin.toml format, Permission model
 crates/lumina-discord   Discord layer; today only the redacting `Token`
 crates/lumina-app       binary `lumina`; the only crate that knows iced: window state
-                        (`app`, `shell`), styles from a palette (`look`), drawing
+                        (`app`, `shell`, made-up `sample` conversation), styles from a
+                        palette (`look`), drawing
                         (`view`), config and themes folders (`paths`), saved choices
                         (`settings`), wallpaper import form (`import`), theme
                         catalog (`themes`), a polling clock (`watch`),

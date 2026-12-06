@@ -15,6 +15,8 @@ use lumina_theme::{Color as ThemeColor, Effects, Palette};
 const HOVER_ALPHA: f32 = 0.10;
 /// Opacity of the accent tint that marks the selected row of a list.
 const SELECTED_ALPHA: f32 = 0.24;
+/// Opacity of the accent tint behind a message that mentions the user.
+const MENTION_ALPHA: f32 = 0.16;
 /// Opacity of side panels when the theme has a wallpaper and wants glass.
 const GLASS_ALPHA: f32 = 0.62;
 
@@ -40,6 +42,8 @@ pub(crate) enum Surface {
     Raised,
     /// A small notification badge.
     Badge,
+    /// A message that mentions the user.
+    Mention,
 }
 
 /// The kinds of button the window uses.
@@ -140,6 +144,10 @@ impl Look {
                 Some(self.radius()),
             ),
             Surface::Badge => (color(p.danger), Some(f32::MAX)),
+            Surface::Mention => (
+                color(p.accent).scale_alpha(MENTION_ALPHA),
+                Some(self.radius().min(10.0)),
+            ),
         };
         container::Style {
             text_color: Some(match surface {
@@ -185,6 +193,28 @@ impl Look {
             placeholder: color(p.text_muted),
             value: color(p.text),
             selection: color(p.accent).scale_alpha(0.4),
+        }
+    }
+
+    /// The style of the round picture that stands for `name` (a person or a
+    /// place): one of the palette's colours, always the same for the same name,
+    /// with text that reads on it.
+    pub(crate) fn avatar(&self, name: &str) -> container::Style {
+        let p = &self.palette;
+        let choices = [p.accent, p.success, p.warning, p.danger];
+        let sum = name
+            .bytes()
+            .fold(0_usize, |sum, byte| sum + usize::from(byte));
+        let fill = choices[sum % choices.len()];
+        container::Style {
+            text_color: Some(color(readable_on(fill, p))),
+            background: Some(Background::Color(color(fill))),
+            border: Border {
+                radius: Radius::new(f32::MAX),
+                ..Border::default()
+            },
+            shadow: Shadow::default(),
+            snap: false,
         }
     }
 
@@ -439,6 +469,58 @@ mod tests {
                 p.text_muted.contrast_ratio(field) >= MIN_TEXT_CONTRAST,
                 "{name}: placeholder"
             );
+        }
+    }
+
+    #[test]
+    fn avatars_are_stable_round_and_readable_on_every_theme() {
+        for built_in in builtin_themes().unwrap() {
+            let name = &built_in.theme().meta.name;
+            let p = built_in.effective_palette().unwrap();
+            let look = Look::new(&p, built_in.theme().effects, true);
+            let mut fills = std::collections::HashSet::new();
+            for person in ["Mira", "Tobias", "Ana", "Kenji", "Zed", "x", ""] {
+                let style = look.avatar(person);
+                assert_eq!(style, look.avatar(person), "{name}: stable");
+                assert_eq!(style.border.radius.top_left, f32::MAX, "{name}: round");
+                let Some(Background::Color(fill)) = style.background else {
+                    panic!("{name}: avatars have a plain fill");
+                };
+                let text = style.text_color.expect("avatars set their text colour");
+                assert!(
+                    ours(text).contrast_ratio(ours(fill)) >= 3.0,
+                    "{name}: {person} text on its picture"
+                );
+                fills.insert(ours(fill));
+            }
+            assert!(fills.len() > 1, "{name}: not all the same colour");
+        }
+    }
+
+    #[test]
+    fn a_mention_is_tinted_with_the_accent_and_stays_readable() {
+        for built_in in builtin_themes().unwrap() {
+            let name = &built_in.theme().meta.name;
+            let p = built_in.effective_palette().unwrap();
+            let look = Look::new(&p, built_in.theme().effects, true);
+            let style = look.surface(Surface::Mention);
+            let Some(Background::Color(tint)) = style.background else {
+                panic!("{name}");
+            };
+            assert!(tint.a > 0.0 && tint.a < 0.5, "{name}: a tint, not a block");
+            for base in [p.background, p.surface] {
+                let under = mix(color(base), Color { a: 1.0, ..tint }, tint.a);
+                let ratio = p.text.contrast_ratio(ours(under));
+                assert!(
+                    ratio >= MIN_TEXT_CONTRAST,
+                    "{name}: text on a mention over {base} is {ratio:.2}"
+                );
+                let muted = p.text_muted.contrast_ratio(ours(under));
+                assert!(
+                    muted >= 3.0,
+                    "{name}: muted text on a mention is {muted:.2}"
+                );
+            }
         }
     }
 }

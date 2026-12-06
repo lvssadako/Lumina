@@ -8,7 +8,12 @@
 //! made-up servers and a made-up user, so that the layout and the themes can be
 //! seen and used. Nothing here claims to be a real account.
 
-use crate::keys::Step;
+use std::collections::HashMap;
+
+use crate::{
+    keys::Step,
+    sample::{self, ChannelId},
+};
 
 /// Longest navigation history kept in either direction. Going back further than
 /// this would need a very long session; the limit only bounds memory.
@@ -160,11 +165,23 @@ impl Navigator {
 #[error("there is no server with id {0:?} in the list")]
 pub(crate) struct UnknownServer(pub ServerId);
 
+/// The server or channel asked for does not exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum UnknownPlace {
+    #[error("there is no server with id {0:?} in the list")]
+    Server(ServerId),
+    #[error("there is no channel with id {0:?}")]
+    Channel(ChannelId),
+}
+
 /// Everything the window shows apart from the theme.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Shell {
     user: User,
     servers: Vec<Server>,
+    /// The channel last open in each server. A server not in here shows its
+    /// first channel.
+    channels: HashMap<ServerId, ChannelId>,
     nav: Navigator,
 }
 
@@ -193,6 +210,7 @@ impl Shell {
                 server(7, "Photo Walk", true, 0),
                 server(8, "Open Source Hub", false, 0),
             ],
+            channels: HashMap::new(),
             nav: Navigator::new(Page::Home),
         }
     }
@@ -211,6 +229,55 @@ impl Shell {
 
     pub(crate) const fn page(&self) -> Page {
         self.nav.current()
+    }
+
+    /// The channel open in `server`: the last one chosen there, else the first.
+    pub(crate) fn channel(&self, server: ServerId) -> ChannelId {
+        self.channels
+            .get(&server)
+            .copied()
+            .or_else(|| sample::channels().first().map(|channel| channel.id))
+            .unwrap_or(ChannelId(0))
+    }
+
+    /// Makes `channel` the one open in `server`. Opening the server is a
+    /// separate step ([`open`](Self::open)).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnknownPlace`] if there is no such server or channel; nothing
+    /// changes.
+    pub(crate) fn select_channel(
+        &mut self,
+        server: ServerId,
+        channel: ChannelId,
+    ) -> Result<(), UnknownPlace> {
+        if self.server(server).is_none() {
+            return Err(UnknownPlace::Server(server));
+        }
+        if sample::channel_by_id(channel).is_none() {
+            return Err(UnknownPlace::Channel(channel));
+        }
+        self.channels.insert(server, channel);
+        Ok(())
+    }
+
+    /// The channel before or after the one open, in the server being shown,
+    /// going round. `None` when no server is being shown.
+    pub(crate) fn adjacent_channel(&self, step: Step) -> Option<(ServerId, ChannelId)> {
+        let Page::Server(server) = self.page() else {
+            return None;
+        };
+        let channels = sample::channels();
+        let here = channels
+            .iter()
+            .position(|channel| channel.id == self.channel(server))
+            .unwrap_or(0);
+        let there = match step {
+            Step::Next => (here + 1) % channels.len(),
+            Step::Previous => (here + channels.len() - 1) % channels.len(),
+        };
+        Some((server, channels[there].id))
     }
 
     /// The page before or after the current one in the rail: Home, then the
@@ -429,6 +496,64 @@ mod tests {
         for step in [Step::Next, Step::Previous] {
             assert_eq!(shell.adjacent(step), Page::Home);
         }
+    }
+
+    #[test]
+    fn each_server_remembers_its_own_channel() {
+        let mut shell = Shell::preview();
+        let (a, b) = (ServerId(1), ServerId(2));
+        let first = sample::channels()[0].id;
+        let other = sample::channels()[2].id;
+        assert_eq!(shell.channel(a), first, "the first one until chosen");
+        assert_eq!(shell.select_channel(a, other), Ok(()));
+        assert_eq!(shell.channel(a), other);
+        assert_eq!(shell.channel(b), first, "other servers are not affected");
+        // Choosing a channel does not move to the server by itself.
+        assert_eq!(shell.page(), Page::Home);
+    }
+
+    #[test]
+    fn only_real_servers_and_channels_can_be_selected() {
+        let mut shell = Shell::preview();
+        let before = shell.clone();
+        assert_eq!(
+            shell.select_channel(ServerId(999), sample::channels()[0].id),
+            Err(UnknownPlace::Server(ServerId(999)))
+        );
+        assert_eq!(
+            shell.select_channel(ServerId(1), ChannelId(999)),
+            Err(UnknownPlace::Channel(ChannelId(999)))
+        );
+        assert_eq!(shell, before, "nothing changed");
+    }
+
+    #[test]
+    fn channels_go_round_in_the_server_being_shown() {
+        let mut shell = Shell::preview();
+        // Not on a server: nothing to move through.
+        assert_eq!(shell.adjacent_channel(Step::Next), None);
+        shell.open(Page::Settings).unwrap();
+        assert_eq!(shell.adjacent_channel(Step::Previous), None);
+
+        shell.open(Page::Server(ServerId(3))).unwrap();
+        let ids: Vec<ChannelId> = sample::channels().iter().map(|c| c.id).collect();
+        assert_eq!(
+            shell.adjacent_channel(Step::Next),
+            Some((ServerId(3), ids[1]))
+        );
+        assert_eq!(
+            shell.adjacent_channel(Step::Previous),
+            Some((ServerId(3), *ids.last().unwrap())),
+            "from the first, backwards goes to the last"
+        );
+        shell
+            .select_channel(ServerId(3), *ids.last().unwrap())
+            .unwrap();
+        assert_eq!(
+            shell.adjacent_channel(Step::Next),
+            Some((ServerId(3), ids[0])),
+            "from the last, forwards goes to the first"
+        );
     }
 
     #[test]

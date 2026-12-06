@@ -193,6 +193,16 @@ installed, Lumina starts on the default one and keeps the remembered id until
 the user chooses another theme. `LUMINA_THEME` (an id) overrides the remembered
 theme for one run.
 
+### Trying a theme
+
+Open a server in the application: its channels hold a **made-up conversation**
+(people who do not exist, text that says nothing) with avatars, a highlighted
+mention, long lines that wrap, muted timestamps and a composer, which is what a
+theme has to look good on. Press `Ctrl+T` (`⌘T` on macOS) to move to the next
+theme, and edit your own theme's files with the application open: the changes
+appear as you save them. The window labels the conversation as a preview
+everywhere it shows it.
+
 ### Scanning a folder
 
 `lumina_theme::scan_themes(dir)` loads every theme folder directly inside

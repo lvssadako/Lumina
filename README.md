@@ -37,7 +37,7 @@ Vencord, extends the client without touching its core.
 | Plugin manifest and permission model (`lumina-plugin`) | Implemented |
 | Safe credential type (`lumina-discord::Token`) | Implemented |
 | Theme loading from disk, wallpaper decoding, palette extraction | Implemented |
-| User interface | Early: window shell with preview data and live theme switching ([iced](docs/adr/0001-ui-framework.md)) |
+| User interface | Early: window shell on made-up preview data (servers, channels, messages), live theme switching and editing, wallpaper import, keyboard shortcuts ([iced](docs/adr/0001-ui-framework.md)) |
 | Discord connection (gateway and REST) | Planned, access model not decided yet |
 | Plugin runtime | Planned, runtime not chosen yet |
 | Voice and video | Planned |

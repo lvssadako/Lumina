@@ -16,7 +16,8 @@ use crate::{
     import::State,
     keys,
     look::{Control, Surface, color},
-    shell::{Page, Presence, Server},
+    sample::{self, Line},
+    shell::{Page, Presence, Server, ServerId},
 };
 
 const RAIL_WIDTH: f32 = 76.0;
@@ -194,7 +195,7 @@ fn sidebar(app: &App) -> Element<'_, Message> {
             app.shell()
                 .server(id)
                 .map_or_else(|| "Unknown server".to_owned(), |s| s.name.clone()),
-            note("Channels will appear here.", app),
+            channel_list(app, id),
         ),
         Page::Settings => ("Settings".to_owned(), settings_menu(app)),
     };
@@ -212,6 +213,53 @@ fn sidebar(app: &App) -> Element<'_, Message> {
     .height(Length::Fill)
     .style(move |_| look.surface(Surface::Sidebar))
     .into()
+}
+
+/// The channels of a server, one button each.
+fn channel_list(app: &App, server: ServerId) -> Element<'_, Message> {
+    let look = app.look();
+    let open = app.shell().channel(server);
+    let entries = column(sample::channels().iter().map(|channel| {
+        let selected = channel.id == open;
+        let name =
+            text(format!("# {}", channel.name))
+                .size(14)
+                .font(if channel.unread && !selected {
+                    bold()
+                } else {
+                    Font::DEFAULT
+                });
+        let dot: Element<'_, Message> = if channel.unread {
+            container(space())
+                .width(8)
+                .height(8)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(look.accent())),
+                    border: Border {
+                        radius: Radius::new(4.0),
+                        ..Border::default()
+                    },
+                    ..container::Style::default()
+                })
+                .into()
+        } else {
+            space().into()
+        };
+        button(
+            row![name, space().width(Length::Fill), dot]
+                .align_y(Alignment::Center)
+                .spacing(8),
+        )
+        .width(Length::Fill)
+        .padding(Padding::from([7.0, 12.0]))
+        .on_press(Message::OpenChannel(server, channel.id))
+        .style(move |_theme, status| look.control(Control::Row { selected }, status))
+        .into()
+    }))
+    .spacing(2);
+    container(column![entries, note("These channels are made up.", app)].spacing(10))
+        .padding(Padding::from([0.0, 8.0]))
+        .into()
 }
 
 fn note<'a>(message: &'static str, app: &'a App) -> Element<'a, Message> {
@@ -331,9 +379,13 @@ fn main_area(app: &App) -> Element<'_, Message> {
 
     let title = match shell.page() {
         Page::Home => "Home".to_owned(),
-        Page::Server(id) => shell
-            .server(id)
-            .map_or_else(|| "Unknown server".to_owned(), |s| s.name.clone()),
+        Page::Server(id) => shell.server(id).map_or_else(
+            || "Unknown server".to_owned(),
+            |s| {
+                let channel = sample::channel_by_id(shell.channel(id)).map_or("", |c| c.name);
+                format!("{} · # {channel}", s.name)
+            },
+        ),
         Page::Settings => "Appearance".to_owned(),
     };
 
@@ -425,15 +477,70 @@ fn home_page(app: &App) -> Element<'_, Message> {
 
 fn server_page<'a>(app: &'a App, server: &'a Server) -> Element<'a, Message> {
     let look = app.look();
-    column![
-        heading(&server.name),
-        text("Messages will appear here once Lumina can connect to Discord.")
-            .size(14)
+    let channel = app.shell().channel(server.id);
+    let lines = sample::lines(channel);
+
+    let notice = container(
+        text("Preview: these messages are made up. Lumina cannot connect to Discord yet.")
+            .size(12)
             .color(look.muted()),
+    )
+    .padding(Padding::from([0.0, 20.0]));
+
+    let messages = scrollable(
+        column(lines.iter().map(|line| message_row(app, line)))
+            .spacing(6)
+            .padding(Padding::from([4.0, 12.0])),
+    )
+    .anchor_bottom()
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    // Sending is not possible without a connection: the field is there so that
+    // the theme can be judged on it, and says why it does nothing.
+    let composer = container(
+        text_input("Messages cannot be sent in the preview", "")
+            .size(14)
+            .padding(Padding::from([10.0, 12.0]))
+            .style(move |_theme, status| look.input(status)),
+    )
+    .padding(Padding::from([8.0, 16.0]));
+
+    column![notice, messages, composer].spacing(6).into()
+}
+
+/// One made-up message: a round picture, who and when, and what was said.
+fn message_row<'a>(app: &'a App, line: &'a Line) -> Element<'a, Message> {
+    let look = app.look();
+    let initial: String = line.author.chars().take(1).collect();
+    let picture = container(text(initial).font(bold()).size(15).center())
+        .width(36)
+        .height(36)
+        .center(36)
+        .style(move |_| look.avatar(line.author));
+    let who = row![
+        text(line.author).font(bold()).size(14),
+        text(line.time).size(12).color(look.muted()),
     ]
-    .spacing(12)
-    .padding(Padding::from([8.0, 28.0]))
-    .into()
+    .spacing(8)
+    .align_y(Alignment::Center);
+    let body = column![who, text(line.text).size(14)]
+        .spacing(2)
+        .width(Length::Fill);
+    let content = row![picture, body].spacing(12);
+
+    if line.mentions_you {
+        container(content)
+            .padding(Padding::from([6.0, 8.0]))
+            .width(Length::Fill)
+            .style(move |_| look.surface(Surface::Mention))
+            .into()
+    } else {
+        container(content)
+            .padding(Padding::from([6.0, 8.0]))
+            .width(Length::Fill)
+            .into()
+    }
 }
 
 // Settings: choosing a theme.

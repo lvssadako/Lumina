@@ -13,8 +13,9 @@ use crate::{
     keys::{self, Shortcut, Step},
     look::Look,
     paths,
+    sample::ChannelId,
     settings::Settings,
-    shell::{Page, Shell},
+    shell::{Page, ServerId, Shell},
     themes, watch,
 };
 
@@ -144,6 +145,8 @@ pub(crate) enum Message {
     Back,
     Forward,
     Open(Page),
+    /// A channel was chosen in the sidebar.
+    OpenChannel(ServerId, ChannelId),
     CyclePresence,
     SelectTheme(ExtensionId),
     /// A theme finished preparing.
@@ -240,6 +243,7 @@ impl App {
                     tracing::warn!(%error, "ignoring a request to open a page");
                 }
             }
+            Message::OpenChannel(server, channel) => self.open_channel(server, channel),
             Message::SelectTheme(id) => return self.select_theme(&id),
             Message::ThemeReady(prepared) => self.apply(*prepared),
             Message::ImportPathEdited(path) => self.import.set_path(path),
@@ -270,6 +274,16 @@ impl App {
         }
     }
 
+    /// Opens `channel` of `server`, and the server with it.
+    fn open_channel(&mut self, server: ServerId, channel: ChannelId) {
+        match self.shell.select_channel(server, channel) {
+            Ok(()) => {
+                let _ = self.shell.open(Page::Server(server));
+            }
+            Err(error) => tracing::warn!(%error, "ignoring a request to open a channel"),
+        }
+    }
+
     /// Does what a shortcut key asks for.
     fn run_shortcut(&mut self, shortcut: Shortcut) -> Task<Message> {
         let page = match shortcut {
@@ -288,6 +302,12 @@ impl App {
                 None => return Task::none(),
             },
             Shortcut::AdjacentServer(step) => self.shell.adjacent(step),
+            Shortcut::AdjacentChannel(step) => {
+                if let Some((server, channel)) = self.shell.adjacent_channel(step) {
+                    self.open_channel(server, channel);
+                }
+                return Task::none();
+            }
             Shortcut::Theme(step) => return self.step_theme(step),
             Shortcut::Focus(Step::Next) => return iced::widget::operation::focus_next(),
             Shortcut::Focus(Step::Previous) => return iced::widget::operation::focus_previous(),
@@ -1195,6 +1215,61 @@ danger = "#ff0000"
                 event::Status::Ignored
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn choosing_a_channel_opens_its_server_and_is_remembered() {
+        let mut app = app();
+        let channels = crate::sample::channels();
+        let (server, other) = (ServerId(2), ServerId(3));
+
+        let _ = app.update(Message::OpenChannel(server, channels[1].id));
+        assert_eq!(app.shell().page(), Page::Server(server));
+        assert_eq!(app.shell().channel(server), channels[1].id);
+
+        // Going elsewhere and coming back finds the same channel.
+        let _ = app.update(Message::Open(Page::Server(other)));
+        assert_eq!(app.shell().channel(other), channels[0].id);
+        let _ = app.update(Message::Open(Page::Server(server)));
+        assert_eq!(app.shell().channel(server), channels[1].id);
+
+        // Unknown servers and channels are ignored, whole.
+        let before = app.shell().clone();
+        let _ = app.update(Message::OpenChannel(ServerId(999), channels[0].id));
+        let _ = app.update(Message::OpenChannel(server, ChannelId(999)));
+        assert_eq!(app.shell(), &before);
+    }
+
+    #[test]
+    fn channel_shortcuts_stay_in_the_server_being_shown() {
+        let mut app = app();
+        let channels = crate::sample::channels();
+        let press = |app: &mut App, step| {
+            let task = app.update(Message::Shortcut(Shortcut::AdjacentChannel(step)));
+            assert_eq!(task.units(), 0);
+        };
+
+        // On Home there is no channel to move through.
+        let before = app.shell().clone();
+        press(&mut app, Step::Next);
+        assert_eq!(app.shell(), &before);
+
+        let _ = app.update(Message::Open(Page::Server(ServerId(4))));
+        press(&mut app, Step::Next);
+        assert_eq!(app.shell().channel(ServerId(4)), channels[1].id);
+        press(&mut app, Step::Previous);
+        press(&mut app, Step::Previous);
+        assert_eq!(
+            app.shell().channel(ServerId(4)),
+            channels.last().unwrap().id,
+            "round the top to the bottom"
+        );
+        assert_eq!(app.shell().page(), Page::Server(ServerId(4)));
+        assert_eq!(
+            app.shell().channel(ServerId(1)),
+            channels[0].id,
+            "others untouched"
         );
     }
 
