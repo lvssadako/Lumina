@@ -40,9 +40,20 @@ pub(crate) struct Body {
     pub(crate) extras: Vec<String>,
     /// The cards Discord made from links, with what they say.
     pub(crate) cards: Vec<Card>,
+    /// What people reacted with, in the order Discord gives it.
+    pub(crate) reactions: Vec<Chip>,
     /// A line for a reply, to be drawn above it: whom it replies to and what
     /// that said, or that the message is not available.
     pub(crate) reply: Option<String>,
+}
+
+/// One emoji under a message, with how many people reacted with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Chip {
+    /// The emoji and the count, as written: `👍 3`, `:party: 12`.
+    pub(crate) label: String,
+    /// Whether the signed-in account is one of those who reacted.
+    pub(crate) mine: bool,
 }
 
 /// The most characters of the message replied to that are shown.
@@ -125,6 +136,7 @@ pub(crate) fn body(message: &Message, lookup: &Lookup<'_>) -> Body {
             edited: false,
             extras: Vec::new(),
             cards: Vec::new(),
+            reactions: Vec::new(),
             reply: None,
         };
     }
@@ -164,6 +176,14 @@ pub(crate) fn body(message: &Message, lookup: &Lookup<'_>) -> Body {
         edited: message.edited.is_some(),
         extras,
         cards,
+        reactions: message
+            .reactions
+            .iter()
+            .map(|reaction| Chip {
+                label: format!("{} {}", reaction.emoji.label(), reaction.count),
+                mine: reaction.me,
+            })
+            .collect(),
         reply: reply_line(message, lookup),
     }
 }
@@ -307,6 +327,7 @@ mod tests {
                 edited: false,
                 extras: Vec::new(),
                 cards: Vec::new(),
+                reactions: Vec::new(),
                 reply: None,
             }
         );
@@ -438,6 +459,32 @@ mod tests {
         assert_eq!(reply_to(0, "null"), None);
         // Not a reply, and no line.
         assert_eq!(body_of(&message(|text| text)).reply, None);
+    }
+
+    #[test]
+    fn reactions_are_an_emoji_and_a_count() {
+        let shown = body_of(&message(|text| {
+            text.replace(
+                r#""embeds":[]"#,
+                r#""embeds":[],"reactions":[
+                    {"emoji":{"name":"\ud83d\udc4d"},"count":3,"me":true},
+                    {"emoji":{"id":"5","name":"party"},"count":12}]"#,
+            )
+        }));
+        assert_eq!(
+            shown.reactions,
+            [
+                Chip {
+                    label: "\u{1f44d} 3".to_owned(),
+                    mine: true
+                },
+                Chip {
+                    label: ":party: 12".to_owned(),
+                    mine: false
+                },
+            ]
+        );
+        assert_eq!(body_of(&message(|text| text)).reactions, []);
     }
 
     #[test]

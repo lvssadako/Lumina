@@ -263,6 +263,10 @@ impl Link {
                     | Event::MessageUpdate(_)
                     | Event::MessageDelete { .. }
                     | Event::MessageDeleteBulk { .. }
+                    | Event::ReactionAdd { .. }
+                    | Event::ReactionRemove { .. }
+                    | Event::ReactionRemoveAll { .. }
+                    | Event::ReactionRemoveEmoji { .. }
                     | Event::Other(_) => {}
                 }
                 vec![Action::Event(event)]

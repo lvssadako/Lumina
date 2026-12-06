@@ -171,6 +171,11 @@ the session tier only behind its opt-in.
       bounded cache; Settings, "Pictures" turns it off
       (`lumina-net::PictureClient`, `lumina-app::pictures`). **Never run
       against Discord.**
+- [x] Reactions: the emoji under a message with how many people reacted, the
+      account's own outlined, kept up to date from the gateway's reaction
+      events (add, remove, remove all, remove one emoji); at most twenty
+      different ones per message. Custom emoji are written `:name:`, not drawn
+      (`lumina-discord::{Reaction, State}`, `lumina-app::{body, view}`)
 - [x] Replies: a line above the message says whom it replies to and what that
       said (the first line, shortened), or that the message is not available.
       Only what Discord sends with the reply is read: no chain of replies is

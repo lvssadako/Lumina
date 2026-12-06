@@ -220,6 +220,27 @@ impl Look {
         }
     }
 
+    /// The style of a reaction under a message: a small pill with a quiet fill,
+    /// outlined in the accent colour if the signed-in account reacted too.
+    pub(crate) fn chip(&self, mine: bool) -> container::Style {
+        let (fill, outline) = if mine {
+            (self.accent().scale_alpha(0.25), self.accent())
+        } else {
+            (self.muted().scale_alpha(0.15), Color::TRANSPARENT)
+        };
+        container::Style {
+            text_color: Some(self.text()),
+            background: Some(Background::Color(fill)),
+            border: Border {
+                color: outline,
+                width: 1.0,
+                radius: Radius::new(9.0),
+            },
+            shadow: Shadow::default(),
+            snap: false,
+        }
+    }
+
     /// The style of a button of this kind in this state.
     pub(crate) fn control(&self, control: Control, status: button::Status) -> button::Style {
         let p = &self.palette;

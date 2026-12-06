@@ -5,7 +5,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use super::url::GatewayUrl;
-use crate::model::{Channel, Embed, Guild, Message, Timestamp, User};
+use crate::model::{Channel, Embed, Guild, Message, ReactionEmoji, Timestamp, User};
 use crate::snowflake::Snowflake;
 
 /// The most bytes of one gateway message Lumina reads. A big server's
@@ -77,6 +77,44 @@ pub enum Event {
         channel_id: Snowflake,
         /// The messages: at most [`MAX_BULK`], however many Discord names.
         ids: Vec<Snowflake>,
+    },
+    /// Someone reacted to a message.
+    ReactionAdd {
+        /// The channel the message is in.
+        channel_id: Snowflake,
+        /// The message.
+        message_id: Snowflake,
+        /// Who reacted.
+        user_id: Snowflake,
+        /// With what.
+        emoji: ReactionEmoji,
+    },
+    /// Someone took their reaction back.
+    ReactionRemove {
+        /// The channel the message is in.
+        channel_id: Snowflake,
+        /// The message.
+        message_id: Snowflake,
+        /// Whose reaction it was.
+        user_id: Snowflake,
+        /// What it was.
+        emoji: ReactionEmoji,
+    },
+    /// Every reaction was taken off a message.
+    ReactionRemoveAll {
+        /// The channel the message is in.
+        channel_id: Snowflake,
+        /// The message.
+        message_id: Snowflake,
+    },
+    /// Every reaction with one emoji was taken off a message.
+    ReactionRemoveEmoji {
+        /// The channel the message is in.
+        channel_id: Snowflake,
+        /// The message.
+        message_id: Snowflake,
+        /// The emoji.
+        emoji: ReactionEmoji,
     },
     /// A channel was created, or the account was added to a conversation. Only
     /// direct messages are of use to Lumina; the event is [`Event::Other`] for
@@ -196,6 +234,24 @@ struct RawDelete {
     channel_id: Snowflake,
 }
 
+/// A reaction added or taken back, as Discord sends it.
+#[derive(Deserialize)]
+struct RawReaction {
+    channel_id: Snowflake,
+    message_id: Snowflake,
+    user_id: Snowflake,
+    emoji: ReactionEmoji,
+}
+
+/// Every reaction, or those with one emoji, taken off a message.
+#[derive(Deserialize)]
+struct RawReactionsGone {
+    channel_id: Snowflake,
+    message_id: Snowflake,
+    #[serde(default)]
+    emoji: Option<ReactionEmoji>,
+}
+
 #[derive(Deserialize)]
 struct RawDeleteBulk {
     ids: Vec<Snowflake>,
@@ -226,52 +282,7 @@ pub fn parse(text: &str) -> Result<Incoming, FrameError> {
         0 => {
             let sequence = raw.s.ok_or(FrameError::Missing("s"))?;
             let name = raw.t.ok_or(FrameError::Missing("t"))?;
-            let event = match name.as_str() {
-                "READY" => {
-                    let ready: RawReady =
-                        serde_json::from_value(raw.d).map_err(|error| malformed(&error))?;
-                    Event::Ready(Box::new(ready.into()))
-                }
-                "RESUMED" => Event::Resumed,
-                "GUILD_CREATE" => Event::GuildCreate(Box::new(
-                    serde_json::from_value(raw.d).map_err(|error| malformed(&error))?,
-                )),
-                "MESSAGE_CREATE" => Event::MessageCreate(Box::new(
-                    serde_json::from_value(raw.d).map_err(|error| malformed(&error))?,
-                )),
-                // Edits and deletions are about messages Lumina may not hold;
-                // one that is not understood is not an error.
-                "MESSAGE_UPDATE" => match serde_json::from_value::<MessageEdit>(raw.d) {
-                    Ok(mut edit) => {
-                        if let Some(embeds) = &mut edit.embeds {
-                            embeds.truncate(crate::model::MAX_SHOWN);
-                        }
-                        Event::MessageUpdate(Box::new(edit))
-                    }
-                    Err(_) => Event::Other(name),
-                },
-                "MESSAGE_DELETE" => match serde_json::from_value::<RawDelete>(raw.d) {
-                    Ok(RawDelete { id, channel_id }) => Event::MessageDelete { channel_id, id },
-                    Err(_) => Event::Other(name),
-                },
-                "MESSAGE_DELETE_BULK" => match serde_json::from_value::<RawDeleteBulk>(raw.d) {
-                    Ok(mut bulk) => {
-                        bulk.ids.truncate(MAX_BULK);
-                        Event::MessageDeleteBulk {
-                            channel_id: bulk.channel_id,
-                            ids: bulk.ids,
-                        }
-                    }
-                    Err(_) => Event::Other(name),
-                },
-                // Channels come and go all the time and Lumina uses few of
-                // them: one that is not understood is not an error.
-                "CHANNEL_CREATE" => match serde_json::from_value::<Channel>(raw.d) {
-                    Ok(channel) if channel.is_direct() => Event::ChannelCreate(Box::new(channel)),
-                    _ => Event::Other(name),
-                },
-                _ => Event::Other(name),
-            };
+            let event = dispatch_event(name, raw.d)?;
             Ok(Incoming::Dispatch { sequence, event })
         }
         1 => Ok(Incoming::Heartbeat),
@@ -293,6 +304,97 @@ pub fn parse(text: &str) -> Result<Incoming, FrameError> {
         11 => Ok(Incoming::HeartbeatAck),
         other => Ok(Incoming::Unknown(other)),
     }
+}
+
+/// Reads the data of the dispatch `name`. An event Lumina has no use for, or one
+/// about something it may not hold, is [`Event::Other`] rather than an error.
+fn dispatch_event(name: String, data: Value) -> Result<Event, FrameError> {
+    Ok(match name.as_str() {
+        "READY" => {
+            let ready: RawReady =
+                serde_json::from_value(data).map_err(|error| malformed(&error))?;
+            Event::Ready(Box::new(ready.into()))
+        }
+        "RESUMED" => Event::Resumed,
+        "GUILD_CREATE" => Event::GuildCreate(Box::new(
+            serde_json::from_value(data).map_err(|error| malformed(&error))?,
+        )),
+        "MESSAGE_CREATE" => Event::MessageCreate(Box::new(
+            serde_json::from_value(data).map_err(|error| malformed(&error))?,
+        )),
+        // Edits and deletions are about messages Lumina may not hold;
+        // one that is not understood is not an error.
+        "MESSAGE_UPDATE" => match serde_json::from_value::<MessageEdit>(data) {
+            Ok(mut edit) => {
+                if let Some(embeds) = &mut edit.embeds {
+                    embeds.truncate(crate::model::MAX_SHOWN);
+                }
+                Event::MessageUpdate(Box::new(edit))
+            }
+            Err(_) => Event::Other(name),
+        },
+        "MESSAGE_DELETE" => match serde_json::from_value::<RawDelete>(data) {
+            Ok(RawDelete { id, channel_id }) => Event::MessageDelete { channel_id, id },
+            Err(_) => Event::Other(name),
+        },
+        "MESSAGE_DELETE_BULK" => match serde_json::from_value::<RawDeleteBulk>(data) {
+            Ok(mut bulk) => {
+                bulk.ids.truncate(MAX_BULK);
+                Event::MessageDeleteBulk {
+                    channel_id: bulk.channel_id,
+                    ids: bulk.ids,
+                }
+            }
+            Err(_) => Event::Other(name),
+        },
+        // Reactions come in great numbers and are only a count to
+        // show: one that is not understood, or has nothing to show, is
+        // not an error.
+        "MESSAGE_REACTION_ADD" => match serde_json::from_value::<RawReaction>(data) {
+            Ok(reaction) if reaction.emoji.is_shown() => Event::ReactionAdd {
+                channel_id: reaction.channel_id,
+                message_id: reaction.message_id,
+                user_id: reaction.user_id,
+                emoji: reaction.emoji,
+            },
+            _ => Event::Other(name),
+        },
+        "MESSAGE_REACTION_REMOVE" => match serde_json::from_value::<RawReaction>(data) {
+            Ok(reaction) if reaction.emoji.is_shown() => Event::ReactionRemove {
+                channel_id: reaction.channel_id,
+                message_id: reaction.message_id,
+                user_id: reaction.user_id,
+                emoji: reaction.emoji,
+            },
+            _ => Event::Other(name),
+        },
+        "MESSAGE_REACTION_REMOVE_ALL" => match serde_json::from_value::<RawReactionsGone>(data) {
+            Ok(gone) => Event::ReactionRemoveAll {
+                channel_id: gone.channel_id,
+                message_id: gone.message_id,
+            },
+            Err(_) => Event::Other(name),
+        },
+        "MESSAGE_REACTION_REMOVE_EMOJI" => match serde_json::from_value::<RawReactionsGone>(data) {
+            Ok(RawReactionsGone {
+                channel_id,
+                message_id,
+                emoji: Some(emoji),
+            }) if emoji.is_shown() => Event::ReactionRemoveEmoji {
+                channel_id,
+                message_id,
+                emoji,
+            },
+            _ => Event::Other(name),
+        },
+        // Channels come and go all the time and Lumina uses few of
+        // them: one that is not understood is not an error.
+        "CHANNEL_CREATE" => match serde_json::from_value::<Channel>(data) {
+            Ok(channel) if channel.is_direct() => Event::ChannelCreate(Box::new(channel)),
+            _ => Event::Other(name),
+        },
+        _ => Event::Other(name),
+    })
 }
 
 impl From<RawReady> for Ready {
@@ -574,6 +676,80 @@ mod tests {
         match parse(&text) {
             Ok(Incoming::Dispatch { event, .. }) => event,
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn reactions_are_read_as_events_and_odd_ones_are_not_errors() {
+        let up = || ReactionEmoji {
+            id: None,
+            name: Some("x".to_owned()),
+        };
+        let at = |number: u64| Snowflake::new(number).unwrap();
+        let body =
+            r#""channel_id":"4","message_id":"9","user_id":"3","emoji":{"id":null,"name":"x"}"#;
+        assert_eq!(
+            dispatch("MESSAGE_REACTION_ADD", &format!("{{{body}}}")),
+            Event::ReactionAdd {
+                channel_id: at(4),
+                message_id: at(9),
+                user_id: at(3),
+                emoji: up()
+            }
+        );
+        assert_eq!(
+            dispatch("MESSAGE_REACTION_REMOVE", &format!("{{{body}}}")),
+            Event::ReactionRemove {
+                channel_id: at(4),
+                message_id: at(9),
+                user_id: at(3),
+                emoji: up()
+            }
+        );
+        assert_eq!(
+            dispatch(
+                "MESSAGE_REACTION_REMOVE_ALL",
+                r#"{"channel_id":"4","message_id":"9"}"#
+            ),
+            Event::ReactionRemoveAll {
+                channel_id: at(4),
+                message_id: at(9)
+            }
+        );
+        assert_eq!(
+            dispatch(
+                "MESSAGE_REACTION_REMOVE_EMOJI",
+                r#"{"channel_id":"4","message_id":"9","emoji":{"name":"x"}}"#
+            ),
+            Event::ReactionRemoveEmoji {
+                channel_id: at(4),
+                message_id: at(9),
+                emoji: up()
+            }
+        );
+        for (name, data) in [
+            ("MESSAGE_REACTION_ADD", r#"{"channel_id":"4"}"#),
+            ("MESSAGE_REACTION_ADD", "[]"),
+            (
+                "MESSAGE_REACTION_ADD",
+                r#"{"channel_id":"4","message_id":"9","user_id":"3","emoji":{"name":""}}"#,
+            ),
+            ("MESSAGE_REACTION_REMOVE", r#"{"user_id":"3"}"#),
+            ("MESSAGE_REACTION_REMOVE_ALL", "5"),
+            (
+                "MESSAGE_REACTION_REMOVE_EMOJI",
+                r#"{"channel_id":"4","message_id":"9"}"#,
+            ),
+            (
+                "MESSAGE_REACTION_REMOVE_EMOJI",
+                r#"{"channel_id":"4","message_id":"9","emoji":{"name":""}}"#,
+            ),
+        ] {
+            assert_eq!(
+                dispatch(name, data),
+                Event::Other(name.to_owned()),
+                "{data}"
+            );
         }
     }
 

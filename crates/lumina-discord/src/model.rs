@@ -252,6 +252,142 @@ pub struct Message {
     /// reply to a message that is gone (kind 19 without this) has none.
     #[serde(default, rename = "referenced_message", deserialize_with = "reply_to")]
     pub reply: Option<Reply>,
+    /// The emoji people reacted with, and how many did. At most
+    /// [`MAX_REACTIONS`] are kept.
+    #[serde(default, deserialize_with = "reaction_list")]
+    pub reactions: Vec<Reaction>,
+}
+
+/// The most different reactions one message keeps: Discord allows twenty.
+pub const MAX_REACTIONS: usize = 20;
+
+/// An emoji people react with: a Unicode one has only a name (the emoji
+/// itself), a custom one has an id as well.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct ReactionEmoji {
+    /// The id of a custom emoji.
+    #[serde(default, deserialize_with = "loose_id")]
+    pub id: Option<Snowflake>,
+    /// Its name: the character of a Unicode emoji, the short name of a custom
+    /// one (which Discord leaves out when the emoji was deleted).
+    #[serde(default, deserialize_with = "short_text")]
+    pub name: Option<String>,
+}
+
+impl ReactionEmoji {
+    /// Whether it is something to show: it has an id or a name that is not
+    /// empty.
+    #[must_use]
+    pub fn is_shown(&self) -> bool {
+        self.id.is_some() || self.name.as_deref().is_some_and(|name| !name.is_empty())
+    }
+
+    /// Whether `other` is the same emoji: a custom one by its id, a Unicode one
+    /// by its name.
+    #[must_use]
+    pub fn is_same(&self, other: &Self) -> bool {
+        match (self.id, other.id) {
+            (Some(mine), Some(theirs)) => mine == theirs,
+            (None, None) => self.name == other.name,
+            _ => false,
+        }
+    }
+
+    /// What to write for it: a Unicode emoji as itself, a custom one as
+    /// `:name:`.
+    #[must_use]
+    pub fn label(&self) -> String {
+        let name = self.name.as_deref().filter(|name| !name.is_empty());
+        match (self.id, name) {
+            (None, Some(name)) => name.to_owned(),
+            (Some(_), Some(name)) => format!(":{name}:"),
+            _ => ":emoji:".to_owned(),
+        }
+    }
+}
+
+/// One emoji on a message, with how many people reacted with it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Reaction {
+    /// The emoji.
+    pub emoji: ReactionEmoji,
+    /// How many people did.
+    #[serde(default, deserialize_with = "loose_count")]
+    pub count: u32,
+    /// Whether the signed-in account is one of them.
+    #[serde(default, deserialize_with = "loose_flag")]
+    pub me: bool,
+}
+
+/// An id, if it is a text that is one: anything else is none.
+fn loose_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Snowflake>, D::Error> {
+    Ok(match Option::<Loose>::deserialize(deserializer)? {
+        Some(Loose::Text(text)) => text.parse().ok(),
+        _ => None,
+    })
+}
+
+/// A count, if it is a number: at most `u32::MAX`, and 0 for anything else.
+fn loose_count<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Number {
+        Value(u64),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Option::<Number>::deserialize(deserializer)? {
+        Some(Number::Value(value)) => u32::try_from(value).unwrap_or(u32::MAX),
+        _ => 0,
+    })
+}
+
+/// A flag, if it is one: false for anything else.
+fn loose_flag<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Flag {
+        Value(bool),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(matches!(
+        Option::<Flag>::deserialize(deserializer)?,
+        Some(Flag::Value(true))
+    ))
+}
+
+/// The first [`MAX_REACTIONS`] reactions that have an emoji to show and at least
+/// one person; anything that is not one is skipped.
+fn reaction_list<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Reaction>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Item {
+        Reaction(Reaction),
+        Other(serde::de::IgnoredAny),
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Items {
+        List(Vec<Item>),
+        Other(serde::de::IgnoredAny),
+    }
+    let items = match Option::<Items>::deserialize(deserializer)? {
+        Some(Items::List(items)) => items,
+        _ => Vec::new(),
+    };
+    Ok(items
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Reaction(reaction) if reaction.emoji.is_shown() && reaction.count > 0 => {
+                Some(reaction)
+            }
+            _ => None,
+        })
+        .take(MAX_REACTIONS)
+        .collect())
 }
 
 /// The message another one replies to: only what a line above the reply needs.
@@ -1534,6 +1670,48 @@ mod tests {
         let cut = reply(&long).unwrap().unwrap();
         assert_eq!(cut.content.chars().count(), MAX_LABEL_CHARS);
         assert!(!cut.has_files);
+    }
+
+    #[test]
+    fn reactions_are_read_and_bounded() {
+        let with = |json: &str| {
+            let text = MESSAGE.replace(
+                r#""embeds":[]"#,
+                &format!(r#""embeds":[],"reactions":{json}"#),
+            );
+            serde_json::from_str::<Message>(&text).unwrap().reactions
+        };
+        let seen = with(
+            r#"[{"emoji":{"id":null,"name":"\ud83d\udc4d"},"count":3,"me":true,"count_details":{"burst":0}},
+                {"emoji":{"id":"77","name":"party"},"count":12,"me":false},
+                {"emoji":{"id":"78","name":null},"count":1}]"#,
+        );
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].emoji.label(), "\u{1f44d}");
+        assert_eq!((seen[0].count, seen[0].me), (3, true));
+        assert_eq!(seen[1].emoji.label(), ":party:");
+        assert_eq!(seen[1].emoji.id, Snowflake::new(77));
+        assert_eq!(
+            seen[2].emoji.label(),
+            ":emoji:",
+            "a deleted emoji has no name"
+        );
+        assert!(!seen[2].me);
+        // Odd things are skipped or read as nothing, and never lose the message.
+        assert_eq!(with("null"), []);
+        assert_eq!(with(r#""no""#), []);
+        assert_eq!(with(r#"[1,"x",null,{},{"emoji":5,"count":1}]"#), []);
+        assert_eq!(
+            with(r#"[{"emoji":{"name":""},"count":1},{"emoji":{"name":"a"},"count":0}]"#),
+            [],
+            "an empty emoji and an empty count are nothing to show"
+        );
+        let odd = with(r#"[{"emoji":{"id":5,"name":"a"},"count":"many","me":"yes"}]"#);
+        assert!(odd.is_empty(), "a count that is no number is none: {odd:?}");
+        let huge = with(r#"[{"emoji":{"name":"a"},"count":99999999999,"me":1}]"#);
+        assert_eq!((huge[0].count, huge[0].me), (u32::MAX, false));
+        let many = vec![r#"{"emoji":{"name":"a"},"count":1}"#; MAX_REACTIONS + 9].join(",");
+        assert_eq!(with(&format!("[{many}]")).len(), MAX_REACTIONS);
     }
 
     #[test]

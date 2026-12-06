@@ -11,7 +11,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::gateway::{Event, MAX_DIRECT, MessageEdit};
-use crate::model::{Channel, Guild, Message, User};
+use crate::model::{Channel, Guild, MAX_REACTIONS, Message, Reaction, User};
 use crate::snowflake::Snowflake;
 
 /// The most messages kept for one channel: the newest ones.
@@ -186,6 +186,67 @@ impl State {
             Event::MessageUpdate(edit) => self.edit(edit),
             Event::MessageDelete { channel_id, id } => self.remove(*channel_id, &[*id]),
             Event::MessageDeleteBulk { channel_id, ids } => self.remove(*channel_id, ids),
+            Event::ReactionAdd {
+                channel_id,
+                message_id,
+                user_id,
+                emoji,
+            } => {
+                let mine = self.is_me(*user_id);
+                self.react(*channel_id, *message_id, |reactions| {
+                    if let Some(known) = reactions.iter_mut().find(|r| r.emoji.is_same(emoji)) {
+                        known.count = known.count.saturating_add(1);
+                        known.me |= mine;
+                    } else if reactions.len() < MAX_REACTIONS {
+                        reactions.push(Reaction {
+                            emoji: emoji.clone(),
+                            count: 1,
+                            me: mine,
+                        });
+                    } else {
+                        return false;
+                    }
+                    true
+                })
+            }
+            Event::ReactionRemove {
+                channel_id,
+                message_id,
+                user_id,
+                emoji,
+            } => {
+                let mine = self.is_me(*user_id);
+                self.react(*channel_id, *message_id, |reactions| {
+                    let Some(at) = reactions.iter().position(|r| r.emoji.is_same(emoji)) else {
+                        return false;
+                    };
+                    reactions[at].count = reactions[at].count.saturating_sub(1);
+                    if mine {
+                        reactions[at].me = false;
+                    }
+                    if reactions[at].count == 0 {
+                        reactions.remove(at);
+                    }
+                    true
+                })
+            }
+            Event::ReactionRemoveAll {
+                channel_id,
+                message_id,
+            } => self.react(*channel_id, *message_id, |reactions| {
+                let any = !reactions.is_empty();
+                reactions.clear();
+                any
+            }),
+            Event::ReactionRemoveEmoji {
+                channel_id,
+                message_id,
+                emoji,
+            } => self.react(*channel_id, *message_id, |reactions| {
+                let before = reactions.len();
+                reactions.retain(|r| !r.emoji.is_same(emoji));
+                reactions.len() != before
+            }),
             Event::ChannelCreate(channel) => {
                 if channel.is_direct() {
                     self.put_direct(channel);
@@ -198,18 +259,41 @@ impl State {
         }
     }
 
+    /// The message `id` of `channel`, if it is held.
+    fn held(&mut self, channel: Snowflake, id: Snowflake) -> Option<&mut Message> {
+        let messages = self.messages.get_mut(&channel)?;
+        let at = messages.list.partition_point(|kept| kept.id < id);
+        messages.list.get_mut(at).filter(|message| message.id == id)
+    }
+
+    /// Changes the reactions of a message that is held, with `change`, which
+    /// says whether it changed them. A message that is not held is none of the
+    /// window's business.
+    fn react(
+        &mut self,
+        channel: Snowflake,
+        id: Snowflake,
+        change: impl FnOnce(&mut Vec<Reaction>) -> bool,
+    ) -> Change {
+        let changed = self
+            .held(channel, id)
+            .is_some_and(|message| change(&mut message.reactions));
+        if changed {
+            Change::Messages(channel)
+        } else {
+            Change::Nothing
+        }
+    }
+
+    /// Whether `user` is the signed-in account.
+    fn is_me(&self, user: Snowflake) -> bool {
+        self.me.as_ref().is_some_and(|me| me.id == user)
+    }
+
     /// Applies an edit to a message that is held; one that is not held is none
     /// of the window's business.
     fn edit(&mut self, edit: &MessageEdit) -> Change {
-        let Some(messages) = self.messages.get_mut(&edit.channel_id) else {
-            return Change::Nothing;
-        };
-        let at = messages.list.partition_point(|kept| kept.id < edit.id);
-        let Some(message) = messages
-            .list
-            .get_mut(at)
-            .filter(|message| message.id == edit.id)
-        else {
+        let Some(message) = self.held(edit.channel_id, edit.id) else {
             return Change::Nothing;
         };
         if let Some(content) = &edit.content {
@@ -474,6 +558,142 @@ mod tests {
         assert_eq!(texts(&state, 5), ["old", "new", "old"]);
         let edited: Vec<bool> = state.messages(id(5)).map(|m| m.edited.is_some()).collect();
         assert_eq!(edited, [false, true, false]);
+    }
+
+    /// A reaction event: `name` without the `MESSAGE_REACTION_` in front.
+    fn reaction(name: &str, channel: u64, message: u64, user: u64, emoji: &str) -> Event {
+        event(&format!(
+            r#"{{"op":0,"s":3,"t":"MESSAGE_REACTION_{name}","d":{{"channel_id":"{channel}",
+                "message_id":"{message}","user_id":"{user}","emoji":{emoji}}}}}"#
+        ))
+    }
+
+    fn counts(state: &State, channel: u64, message: u64) -> Vec<(String, u32, bool)> {
+        state
+            .messages(id(channel))
+            .find(|m| m.id == id(message))
+            .unwrap()
+            .reactions
+            .iter()
+            .map(|r| (r.emoji.label(), r.count, r.me))
+            .collect()
+    }
+
+    #[test]
+    fn reactions_are_counted_as_they_come_and_go() {
+        const UP: &str = r#"{"id":null,"name":"\ud83d\udc4d"}"#;
+        const PARTY: &str = r#"{"id":"77","name":"party"}"#;
+        let mut state = State::default();
+        state.apply(&ready("me")); // the account is user 7
+        state.apply(&message(5, 100, "hello"));
+        state.apply(&message(5, 101, "other"));
+        let here = Change::Messages(id(5));
+        assert_eq!(state.apply(&reaction("ADD", 5, 100, 1, UP)), here);
+        assert_eq!(state.apply(&reaction("ADD", 5, 100, 2, UP)), here);
+        assert_eq!(state.apply(&reaction("ADD", 5, 100, 7, PARTY)), here);
+        assert_eq!(
+            counts(&state, 5, 100),
+            [
+                ("\u{1f44d}".to_owned(), 2, false),
+                (":party:".to_owned(), 1, true)
+            ]
+        );
+        assert_eq!(counts(&state, 5, 101), []);
+        // The account joins the first, and then takes it back.
+        state.apply(&reaction("ADD", 5, 100, 7, UP));
+        assert_eq!(counts(&state, 5, 100)[0], ("\u{1f44d}".to_owned(), 3, true));
+        state.apply(&reaction("REMOVE", 5, 100, 7, UP));
+        assert_eq!(
+            counts(&state, 5, 100)[0],
+            ("\u{1f44d}".to_owned(), 2, false)
+        );
+        // The last one to go takes the emoji with it.
+        state.apply(&reaction("REMOVE", 5, 100, 7, PARTY));
+        state.apply(&reaction("REMOVE", 5, 100, 1, UP));
+        state.apply(&reaction("REMOVE", 5, 100, 2, UP));
+        assert_eq!(counts(&state, 5, 100), []);
+    }
+
+    #[test]
+    fn a_whole_emoji_or_every_reaction_can_go_at_once() {
+        let mut state = State::default();
+        state.apply(&message(5, 100, "hello"));
+        for (user, emoji) in [(1, "a"), (2, "a"), (3, "b")] {
+            state.apply(&reaction(
+                "ADD",
+                5,
+                100,
+                user,
+                &format!(r#"{{"name":"{emoji}"}}"#),
+            ));
+        }
+        let gone = |name: &str, emoji: &str| {
+            event(&format!(
+                r#"{{"op":0,"s":3,"t":"MESSAGE_REACTION_{name}","d":{{"channel_id":"5",
+                    "message_id":"100"{emoji}}}}}"#
+            ))
+        };
+        assert_eq!(
+            state.apply(&gone("REMOVE_EMOJI", r#","emoji":{"name":"a"}"#)),
+            Change::Messages(id(5))
+        );
+        assert_eq!(counts(&state, 5, 100), [("b".to_owned(), 1, false)]);
+        assert_eq!(
+            state.apply(&gone("REMOVE_EMOJI", r#","emoji":{"name":"a"}"#)),
+            Change::Nothing
+        );
+        assert_eq!(
+            state.apply(&gone("REMOVE_ALL", "")),
+            Change::Messages(id(5))
+        );
+        assert_eq!(counts(&state, 5, 100), []);
+        assert_eq!(state.apply(&gone("REMOVE_ALL", "")), Change::Nothing);
+    }
+
+    #[test]
+    fn a_reaction_to_what_is_not_held_or_cannot_be_read_changes_nothing() {
+        let mut state = State::default();
+        state.apply(&message(5, 100, "hello"));
+        let up = r#"{"name":"x"}"#;
+        for unheld in [
+            reaction("ADD", 5, 999, 1, up),
+            reaction("ADD", 6, 100, 1, up),
+            reaction("REMOVE", 5, 100, 1, up),
+            reaction("REMOVE", 5, 999, 1, up),
+        ] {
+            assert_eq!(state.apply(&unheld), Change::Nothing, "{unheld:?}");
+        }
+        for odd in [
+            reaction("ADD", 5, 100, 1, r#"{"name":""}"#),
+            reaction("ADD", 5, 100, 1, "5"),
+            reaction("REMOVE", 5, 100, 1, "{}"),
+        ] {
+            assert!(matches!(odd, Event::Other(_)), "{odd:?}");
+            assert_eq!(state.apply(&odd), Change::Nothing);
+        }
+        assert_eq!(counts(&state, 5, 100), []);
+    }
+
+    #[test]
+    fn a_message_keeps_no_more_different_reactions_than_it_may() {
+        let mut state = State::default();
+        state.apply(&message(5, 100, "hello"));
+        for n in 0..MAX_REACTIONS + 5 {
+            state.apply(&reaction(
+                "ADD",
+                5,
+                100,
+                1,
+                &format!(r#"{{"name":"e{n}"}}"#),
+            ));
+        }
+        assert_eq!(counts(&state, 5, 100).len(), MAX_REACTIONS);
+        // One of those it has still counts.
+        assert_eq!(
+            state.apply(&reaction("ADD", 5, 100, 2, r#"{"name":"e0"}"#)),
+            Change::Messages(id(5))
+        );
+        assert_eq!(counts(&state, 5, 100)[0].1, 2);
     }
 
     #[test]

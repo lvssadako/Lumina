@@ -998,6 +998,19 @@ fn message_row<'a>(
     for card in shown.cards {
         body = body.push(card_view(card, look, message.id, revealed));
     }
+    if !shown.reactions.is_empty() {
+        body = body.push(
+            row(shown.reactions.into_iter().map(|chip| {
+                container(text(chip.label).size(12))
+                    .padding(Padding::from([2.0, 8.0]))
+                    .style(move |_| look.chip(chip.mine))
+                    .into()
+            }))
+            .spacing(4)
+            .wrap()
+            .vertical_spacing(4),
+        );
+    }
     let content = row![picture, body].spacing(12);
 
     if me.is_some_and(|me| message.mentions(me)) {

@@ -11,7 +11,8 @@
 #[cfg(test)]
 use lumina_discord::State;
 use lumina_discord::{
-    Channel, ChannelKind, Embed, Guild, Message, Reply, Snowflake, Timestamp, User,
+    Channel, ChannelKind, Embed, Guild, Message, Reaction, ReactionEmoji, Reply, Snowflake,
+    Timestamp, User,
     gateway::{Event, Ready},
 };
 
@@ -93,6 +94,9 @@ struct Line {
     card: Option<Card>,
     /// Who and what it replies to, if it is a reply.
     reply: Option<(&'static str, &'static str)>,
+    /// What people reacted with: the emoji and how many, and whether the user
+    /// did too.
+    reactions: &'static [(&'static str, u32, bool)],
 }
 
 /// A made-up link card.
@@ -118,6 +122,7 @@ const fn line(
         mentions_you,
         card: None,
         reply: None,
+        reactions: &[],
     }
 }
 
@@ -125,6 +130,12 @@ impl Line {
     /// The same line as a reply to what `author` said.
     const fn replying_to(mut self, author: &'static str, text: &'static str) -> Self {
         self.reply = Some((author, text));
+        self
+    }
+
+    /// The same line with these reactions under it.
+    const fn reacted(mut self, reactions: &'static [(&'static str, u32, bool)]) -> Self {
+        self.reactions = reactions;
         self
     }
 
@@ -198,7 +209,12 @@ const SHOWCASE: [Line; 5] = [
         1494,
         "Took it from the sunset in the wallpaper. *Lumina* does that for you.",
         false,
-    ),
+    )
+    .reacted(&[
+        ("\u{1f305}", 4, true),
+        ("\u{2728}", 2, false),
+        ("\u{1f44d}", 11, false),
+    ]),
     line(
         "Kenji",
         1468,
@@ -380,6 +396,18 @@ pub(crate) fn events(now: Timestamp) -> Vec<Event> {
                     mention_everyone: false,
                     kind: if line.reply.is_some() { 19 } else { 0 },
                     edited: None,
+                    reactions: line
+                        .reactions
+                        .iter()
+                        .map(|(emoji, count, mine)| Reaction {
+                            emoji: ReactionEmoji {
+                                id: None,
+                                name: Some((*emoji).to_owned()),
+                            },
+                            count: *count,
+                            me: *mine,
+                        })
+                        .collect(),
                     reply: line.reply.map(|(name, text)| {
                         let (name, number) = person(name);
                         Reply {
@@ -558,6 +586,12 @@ mod tests {
                 message.content
             );
         }
+        // Reactions, to see how they look, one of them the user's own.
+        let reactions: Vec<&lumina_discord::Reaction> =
+            all.iter().flat_map(|message| &message.reactions).collect();
+        assert!(reactions.len() > 1, "reactions");
+        assert!(reactions.iter().any(|reaction| reaction.me));
+        assert!(reactions.iter().any(|reaction| !reaction.me));
         // A reply, to see how one looks: to someone who said it.
         assert!(
             all.iter()
