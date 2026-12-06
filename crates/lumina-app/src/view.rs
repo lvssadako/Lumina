@@ -1342,10 +1342,11 @@ fn pictures_section(app: &App) -> Element<'_, Message> {
             .label("Show avatars, server icons and attached pictures")
             .on_toggle(Message::PicturesToggled),
         text(
-            "When this is on, Lumina asks Discord's picture servers (cdn.discordapp.com) \
-             for the pictures on screen (PNG, JPEG and WebP only), which tells Discord your internet address, as \
-             any chat program does. Nothing is asked for when it is off, or when you are \
-             not signed in."
+            "When this is on, Lumina asks Discord's picture servers (cdn.discordapp.com, \
+             media.discordapp.net and Discord's proxy for pictures linked from elsewhere) for \
+             the pictures on screen (PNG, JPEG, WebP and GIF, a GIF as its first picture), \
+             which tells Discord your internet address, as any chat program does. Nothing is \
+             asked for when it is off, or when you are not signed in."
         )
         .size(12)
         .color(look.muted()),

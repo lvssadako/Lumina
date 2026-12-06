@@ -71,7 +71,10 @@ cannot sign in yet (see M4), and the window says so instead of pretending.
       there is no accessibility tree), so this waits on upstream or on a new ADR;
       see [ADR 0001](adr/0001-ui-framework.md)
 - [ ] Check the remaining [ADR 0001](adr/0001-ui-framework.md) risks (IME and
-      emoji input, accessibility) on all three systems
+      emoji input, accessibility) on all three systems. Done on Linux/X11 without
+      an input method: accents, CJK, Arabic and colour emoji type and edit
+      correctly. Open: a real input method, Windows, macOS, Wayland and the GPU
+      renderer, which need those systems
 
 ## M4: Discord, read-only
 

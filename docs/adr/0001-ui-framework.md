@@ -109,11 +109,24 @@ macOS were only compiled and linted, not run:
   everything that was ever loaded, load older pages when the user scrolls to the
   top and drop the far end, and must not rebuild the list on every scroll step.
   The GPU renderer was not measured; layout is the same CPU work for both.
-- **IME and colour emoji.** Not checked: there is no composer yet (M4).
+- **IME and colour emoji.** Checked on Linux only, 2026-12-06, in the one text
+  field kind there is (Settings, "Name of the new theme"; the sign-in fields and
+  a future composer are the same widget), on X11 (Xvfb, the `tiny-skia`
+  renderer, keys sent by `xdotool`, so **no input method was involved**). Typed
+  and drawn correctly: accented Latin, Han characters, Hangul, Arabic (shaped,
+  right to left, and the cursor and Backspace follow the letters in reading
+  order), colour emoji (Noto Color Emoji), a family emoji joined with
+  zero-width joiners and an emoji with a skin tone. Backspace removes each of
+  those as one character. Not checked, and not checkable from the container: a
+  real input method (the preedit text of ibus, fcitx, the Windows IME, macOS
+  dead keys and Japanese or Chinese conversion), Windows, macOS, Wayland, and the
+  `wgpu` renderer. Those stay open.
 - **Accessibility.** This one does not pass. iced 0.14 has no accessibility tree
   (no AccessKit), so screen readers see nothing, and its buttons cannot take
   keyboard focus. Text fields can (Tab, with a visible focus ring). The
-  mitigation so far is a keyboard shortcut for every action in the window. If
+  mitigation so far is a keyboard shortcut for every action in the window.
+  iced 0.14.0 was still the newest release on crates.io on 2026-12-06, so there
+  is nothing to upgrade to. If
   screen-reader support is a requirement, this needs upstream work or a new
   record that supersedes this one; that is the maintainer's call and has not
   been made.
