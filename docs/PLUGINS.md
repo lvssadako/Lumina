@@ -19,8 +19,9 @@ and validated by the `lumina-plugin` crate.
 > most), `panel_set` (the text shows above the message box, in the plugin's
 > name), `style_accent` (the accent colour, if it reads on the theme) and, for
 > `messages.read`, the text of the messages on screen, once each;
-> `send_message`, `notify` and `http_get` answer `-3` ("not available"): this
-> client only reads, and nothing runs plugins in a release.
+> `send_message`, `notify` and `http_get` answer `-3` ("not available"): only
+> the user writes to Discord, in the window, and nothing runs plugins in a
+> release.
 > The manifest below is stable enough to build tooling
 > around; the interface in [Writing a plugin](#writing-a-plugin) is not stable
 > before Lumina 1.0.

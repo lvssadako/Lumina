@@ -235,9 +235,11 @@ its own, over `lumina_discord::connection::run`). What it does and does not do:
   ones that are not. A message shows its attachments and link cards by name
   only (nothing is fetched), says "(edited)", and a note of the system (a
   pin, someone joining) is written as what its author did.
-- It **only reads**. Nothing is sent but the protocol's keep-alive; there is no
-  composer, no reply, no reaction and no automatic answer (requirement 5 of
-  `CLAUDE.md`).
+- It first **only read**. Since the decision "The session tier may write, as the
+  user's own acts" (above) the window also writes, and only when the user
+  presses for it: a message, a reply, a reaction, the edit or the deletion of
+  one of their own messages. Besides those and the protocol's keep-alive nothing
+  is sent, and there is no automatic answer (requirement 5 of `CLAUDE.md`).
 - The window says how the connection is going and that the account is unofficial
   at all times. It ends when the user signs out or turns the tier off, and what
   a run that was ended still reports is ignored.
@@ -246,8 +248,30 @@ its own, over `lumina_discord::connection::run`). What it does and does not do:
   for them until it does; history over REST still works. The community's notes
   name the commands (opcode 37, and 14, deprecated) but give neither their
   payload nor the events that are withheld, so no frame is built from memory), presence, typing,
-  and everything that sends. Like the sign-in, it was written
-  from the community's notes and **has never been run against Discord**.
+  attachments, and starting or writing in threads and forums. Like the sign-in,
+  it was written from the community's notes and **has never been run against
+  Discord**.
+
+**What was built for writing (2026-12-06).** In three layers, each tested on its
+own:
+
+- `lumina_discord::write` (no I/O): `Draft` (the checked text), `Nonce`, and
+  `Write`, the request for each act (send, reply through `message_reference`,
+  edit, delete, react, take a reaction back), with the address checked and the
+  emoji percent-encoded into the path of a reaction.
+- `lumina_net::HttpsClient::write`: one request, no redirect and no retry, the
+  token in the header only; a refusal, a "wait" or an answer that cannot be read
+  is a typed error.
+- `lumina-app::compose` and the window: the message box and the actions of the
+  message that was pressed. The box says what the text is for (a message, a
+  reply, an edit), keeps one unsent text per channel, refuses a second request
+  while one is under way and honours the wait Discord asked for. What Discord
+  answers is shown at once and the gateway's report of the same thing finds it
+  there. A message that was not sent stays in the box, and the same text to the
+  same place is sent with the same `nonce`, so a press after a lost answer is not
+  a second message. Deleting asks first. The box and the buttons exist only
+  while the account of the session tier is connected: in the preview and with
+  the official sign-in nothing is written.
 
 ## Consequences
 

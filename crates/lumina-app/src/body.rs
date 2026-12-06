@@ -8,7 +8,7 @@
 //! `<@123>` or `<#456>` is turned into the name it stands for. The rules are
 //! plain functions so that tests can check them without a window.
 
-use lumina_discord::{Embed, Message, Snowflake, User, cdn::ImageUrl};
+use lumina_discord::{Embed, Message, ReactionEmoji, Snowflake, User, cdn::ImageUrl};
 
 use crate::markdown;
 
@@ -54,6 +54,8 @@ pub(crate) struct Chip {
     pub(crate) label: String,
     /// Whether the signed-in account is one of those who reacted.
     pub(crate) mine: bool,
+    /// The emoji, to react with it or take the reaction back.
+    pub(crate) emoji: ReactionEmoji,
 }
 
 /// The most characters of the message replied to that are shown.
@@ -207,6 +209,7 @@ pub(crate) fn body(message: &Message, lookup: &Lookup<'_>) -> Body {
             .map(|reaction| Chip {
                 label: format!("{} {}", reaction.emoji.label(), reaction.count),
                 mine: reaction.me,
+                emoji: reaction.emoji.clone(),
             })
             .collect(),
         reply: reply_line(message, lookup),
@@ -504,11 +507,19 @@ mod tests {
             [
                 Chip {
                     label: "\u{1f44d} 3".to_owned(),
-                    mine: true
+                    mine: true,
+                    emoji: ReactionEmoji {
+                        id: None,
+                        name: Some("\u{1f44d}".to_owned())
+                    },
                 },
                 Chip {
                     label: ":party: 12".to_owned(),
-                    mine: false
+                    mine: false,
+                    emoji: ReactionEmoji {
+                        id: Snowflake::new(5),
+                        name: Some("party".to_owned())
+                    },
                 },
             ]
         );

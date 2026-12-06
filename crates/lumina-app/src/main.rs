@@ -11,6 +11,7 @@ mod account;
 mod app;
 mod blocking;
 mod body;
+mod compose;
 mod import;
 mod keep;
 mod keys;

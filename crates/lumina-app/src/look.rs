@@ -59,6 +59,9 @@ pub(crate) enum Control {
     Bar,
     /// The main action of a card.
     Primary,
+    /// A reaction under a message that can be pressed: like [`Look::chip`], and
+    /// outlined if the account reacted with it.
+    Chip { mine: bool },
 }
 
 impl Look {
@@ -319,6 +322,17 @@ impl Look {
                 },
                 self.radius().min(8.0),
             ),
+            Control::Chip { mine } => {
+                let accent = color(p.accent);
+                let base = if mine { accent } else { color(p.text_muted) };
+                let amount = match (mine, hovered) {
+                    (true, false) => 0.25,
+                    (true, true) => 0.4,
+                    (false, false) => 0.15,
+                    (false, true) => 0.3,
+                };
+                (Some(Background::Color(base.scale_alpha(amount))), text, 9.0)
+            }
             Control::Primary => {
                 let accent = color(p.accent);
                 let fill = if hovered {
@@ -338,12 +352,19 @@ impl Look {
                 (Some(Background::Color(fill)), label, self.radius())
             }
         };
+        // A reaction the account made is outlined, as its chip is.
+        let outline = match control {
+            Control::Chip { mine: true } => (color(p.accent), 1.0),
+            Control::Chip { mine: false } => (Color::TRANSPARENT, 1.0),
+            _ => (Color::TRANSPARENT, 0.0),
+        };
         button::Style {
             background,
             text_color,
             border: Border {
+                color: outline.0,
+                width: outline.1,
                 radius: Radius::new(radius),
-                ..Border::default()
             },
             shadow: Shadow::default(),
             snap: false,

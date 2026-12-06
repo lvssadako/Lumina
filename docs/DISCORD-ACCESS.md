@@ -47,8 +47,11 @@ and the posts of their forums (archived ones are not shown), your direct
 messages and the messages in them, and
 reads the newest messages of a channel when you open it (a button loads older
 ones, up to a few hundred), and follows edits and deletions as they happen. It
-only reads: it
-does not send messages, and it answers nothing for you. If the connection is
+writes only what you ask for, when you press for it: a message (with Enter or
+the Send button), a reply, a reaction, the edit or the deletion of one of your
+own messages (which asks first). It sends nothing by itself, answers nothing for
+you, makes one request at a time and never repeats one on its own: if a request
+fails, the message stays in the box and you decide. It cannot send files yet. If the connection is
 lost it tries again and says so; if Discord refuses it, it says so and stops.
 Signing out or turning the tier off ends it. Direct messages and group
 conversations are listed on Home, newest first. Not there yet: the QR code

@@ -217,8 +217,14 @@ the session tier only behind its opt-in.
 
 ## M5: Messaging
 
-- [ ] Sending messages and attachments
-- [ ] Replies, reactions, edits and deletions
+- [x] Sending messages (session tier, text only): the user's own act, one
+      request at a time, no retry and no queue, a `nonce` so that a repeat is not
+      a second message ([ADR 0003](adr/0003-discord-access-model.md), "The
+      session tier may write"). Never run against Discord
+- [ ] Attachments
+- [x] Replies, reactions, edits and deletions (session tier): press a message to
+      reply, react with five quick emoji or press a chip, and edit or delete
+      one of your own (deleting asks first)
 - [ ] Emoji and GIF pickers
 - [ ] Threads and forum channels: starting, writing in and finding archived
       ones (the read-only part is under M4)

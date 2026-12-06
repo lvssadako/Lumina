@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use iced::{
     Event, Subscription, Task, clipboard, event,
@@ -12,9 +13,10 @@ use iced::{
 };
 use lumina_core::ExtensionId;
 use lumina_discord::{
-    Access, Attachment, Change, Message as Chat, Snowflake, State, Timestamp, Token, User,
+    Access, Attachment, Change, Message as Chat, ReactionEmoji, Snowflake, State, Timestamp, Token,
+    User,
     cdn::{self, ImageUrl},
-    gateway::Event as GatewayEvent,
+    gateway::{Event as GatewayEvent, MessageEdit},
     login::Method,
     oauth,
     rest::HISTORY_LIMIT,
@@ -27,6 +29,7 @@ use lumina_theme::{
 use crate::{
     account::{self, Account, How, Next, Progress, SignIn},
     blocking,
+    compose::{self, Act, Composer, Go},
     import::{ImportForm, Request},
     keep::{self, Keeper, Opened, Vault},
     keys::{self, Shortcut, Step},
@@ -216,6 +219,8 @@ pub(crate) struct App {
     earlier_loading: HashSet<ChannelId>,
     /// Why older messages of a channel could not be read.
     earlier_problem: Option<(ChannelId, String)>,
+    /// The message box of the session tier, with the request under way.
+    composer: Composer,
     /// The theme the user chose, which may still be being prepared.
     active: Option<ExtensionId>,
     /// The theme being prepared in the background, if any.
@@ -378,6 +383,29 @@ pub(crate) enum Message {
     PluginsRescan,
     /// A plugin that runs reported something.
     PluginReport(plugin_run::Report),
+    /// The user typed in the message box. What they typed prints as nothing.
+    ComposerEdited(Typed),
+    /// The user pressed to send what is in the message box (or to save an edit).
+    ComposerSubmitted,
+    /// The user gave up on the reply or the edit.
+    ComposerCancelled,
+    /// The user pressed on a message to see what can be done with it.
+    Picked(Snowflake),
+    /// The user chose to answer a message.
+    ReplyChosen(Snowflake),
+    /// The user chose to edit one of their own messages.
+    EditChosen(Snowflake),
+    /// The user chose to delete one of their own messages, and is asked.
+    DeleteAsked(Snowflake),
+    /// The user said yes to deleting it.
+    DeleteConfirmed,
+    /// The user said no.
+    DeleteDeclined,
+    /// The user pressed an emoji, under a message or among the quick ones.
+    ReactionPressed(Snowflake, ReactionEmoji),
+    /// A request that writes came back: it worked (with the message, for a
+    /// message that was sent or edited) or why it did not.
+    Written(Act, Box<Result<Option<Chat>, compose::Failure>>),
     /// A key was pressed that means something.
     Shortcut(Shortcut),
 }
@@ -463,6 +491,7 @@ impl App {
             start_reached: HashSet::new(),
             earlier_loading: HashSet::new(),
             earlier_problem: None,
+            composer: Composer::default(),
             switching: active.clone(),
             active,
             theme_look: look.clone(),
@@ -480,7 +509,13 @@ impl App {
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.dispatch(message);
-        // Whatever just happened may have put a channel on screen whose
+        // Whatever just happened may have changed the channel the message box is
+        // for.
+        let open = self
+            .open_channel_now()
+            .and_then(|open| Snowflake::new(open.0));
+        self.composer.watch(open);
+        // Or put a channel on screen whose
         // messages were never asked for.
         let history = self.history_wanted();
         // Or changed which plugins are to run, or what is on screen for them.
@@ -503,14 +538,8 @@ impl App {
 
     fn dispatch(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Back => {
-                self.link_asked = None;
-                self.shell.back();
-            }
-            Message::Forward => {
-                self.link_asked = None;
-                self.shell.forward();
-            }
+            Message::Back => self.step_through(Shell::back),
+            Message::Forward => self.step_through(Shell::forward),
             Message::CyclePresence => self.shell.cycle_presence(),
             Message::Gateway(event) => self.gateway_event(&event),
             Message::Open(page) => {
@@ -570,6 +599,19 @@ impl App {
                 self.earlier_arrived(run, channel, result);
             }
             Message::OpenDirect(channel) => self.open_direct(channel),
+            Message::ComposerEdited(text) => self.composer.typed(text.as_str().to_owned()),
+            Message::ComposerSubmitted => return self.compose_submitted(),
+            Message::ComposerCancelled => self.composer.cancel(),
+            Message::Picked(message) => self.message_picked(message),
+            Message::ReplyChosen(message) => return self.reply_chosen(message),
+            Message::EditChosen(message) => return self.edit_chosen(message),
+            Message::DeleteAsked(message) => self.delete_asked(message),
+            Message::DeleteConfirmed => return self.delete_confirmed(),
+            Message::DeleteDeclined => self.composer.decline_delete(),
+            Message::ReactionPressed(message, emoji) => {
+                return self.reaction_pressed(message, &emoji);
+            }
+            Message::Written(act, result) => self.written(act, *result),
             Message::PictureArrived(url, result) => self.pictures.arrived(&url, result),
             Message::PicturesToggled(on) => self.pictures_toggled(on),
             Message::LinkClicked(address) => self.link_clicked(address),
@@ -710,6 +752,7 @@ impl App {
         // Ends the connection first: what it still reports is then ignored.
         self.live.stop();
         self.forget_history();
+        self.composer.reset();
         self.pictures.clear();
         let _ = self.data.sign_out();
         self.shell = Shell::new();
@@ -1246,6 +1289,205 @@ impl App {
                 }
             }
             Change::Nothing => {}
+        }
+    }
+
+    /// Whether the user can write to the channel on screen: only the account of
+    /// the session tier, only while its connection to Discord's chat is up, and
+    /// never in the preview or with the official sign-in. Everything that writes
+    /// asks this first.
+    pub(crate) fn can_write(&self) -> bool {
+        self.own.is_signed_in()
+            && self.live.status().is_online()
+            && self.open_channel_now().is_some()
+    }
+
+    /// The message box.
+    pub(crate) const fn composer(&self) -> &Composer {
+        &self.composer
+    }
+
+    /// The channel on screen, as Discord numbers it.
+    fn writing_channel(&self) -> Option<Snowflake> {
+        self.open_channel_now()
+            .and_then(|open| Snowflake::new(open.0))
+    }
+
+    /// The message of the channel on screen with this id, if it is held.
+    pub(crate) fn held_message(&self, message: Snowflake) -> Option<&Chat> {
+        let channel = self.writing_channel()?;
+        self.data
+            .messages(channel)
+            .find(|candidate| candidate.id == message)
+    }
+
+    /// Whether `message` is one of the signed-in account's own that it may edit
+    /// and delete.
+    pub(crate) fn is_yours(&self, message: &Chat) -> bool {
+        compose::is_yours(message, self.data.me().map(|me| me.id))
+    }
+
+    /// The time in microseconds, for the number that tells Discord a message is
+    /// one and the same.
+    fn clock_micros() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| {
+                u64::try_from(since.as_micros()).unwrap_or(u64::MAX)
+            })
+    }
+
+    /// Goes back or forward through the pages seen; a link being asked about is
+    /// forgotten.
+    fn step_through(&mut self, step: fn(&mut Shell)) {
+        self.link_asked = None;
+        step(&mut self.shell);
+    }
+
+    /// The user pressed to send, or to save the edit.
+    fn compose_submitted(&mut self) -> Task<Message> {
+        let go = self.submit_go();
+        self.write_now(go)
+    }
+
+    /// The user said yes to deleting.
+    fn delete_confirmed(&mut self) -> Task<Message> {
+        let go = self.delete_go();
+        self.write_now(go)
+    }
+
+    /// The user pressed an emoji under a message.
+    fn reaction_pressed(&mut self, message: Snowflake, emoji: &ReactionEmoji) -> Task<Message> {
+        let go = self.reaction_go(message, emoji);
+        self.write_now(go)
+    }
+
+    /// The user pressed to send, or to save the edit: the request to make, if
+    /// there is one.
+    fn submit_go(&mut self) -> Option<Go> {
+        if !self.can_write() {
+            return None;
+        }
+        self.composer.submit(Self::clock_micros(), Instant::now())
+    }
+
+    /// The user said yes to deleting: the request to make, if there is one.
+    fn delete_go(&mut self) -> Option<Go> {
+        if !self.can_write() {
+            return None;
+        }
+        self.composer.delete(Instant::now())
+    }
+
+    /// The user pressed on a message: its actions are shown, or hidden.
+    fn message_picked(&mut self, message: Snowflake) {
+        if self.can_write() && self.held_message(message).is_some() {
+            self.composer.select(message);
+        }
+    }
+
+    /// The user chose to answer a message that is on screen: the keyboard goes to
+    /// the box.
+    fn reply_chosen(&mut self, message: Snowflake) -> Task<Message> {
+        if self.can_write() && self.held_message(message).is_some() {
+            self.composer.reply(message);
+        }
+        iced::widget::operation::focus(compose::FIELD)
+    }
+
+    /// The user chose to edit a message: only one of their own. The keyboard goes
+    /// to the box.
+    fn edit_chosen(&mut self, message: Snowflake) -> Task<Message> {
+        let content = self
+            .held_message(message)
+            .filter(|held| self.can_write() && self.is_yours(held))
+            .map(|held| held.content.clone());
+        if let Some(content) = content {
+            self.composer.edit(message, &content);
+        }
+        iced::widget::operation::focus(compose::FIELD)
+    }
+
+    /// The user chose to delete a message: only one of their own, and they are
+    /// asked before it goes.
+    fn delete_asked(&mut self, message: Snowflake) {
+        if self.can_write()
+            && self
+                .held_message(message)
+                .is_some_and(|held| self.is_yours(held))
+        {
+            self.composer.ask_delete(message);
+        }
+    }
+
+    /// The user pressed an emoji under a message: the request to make, if there
+    /// is one. They react with it, or take back the reaction they made.
+    fn reaction_go(&mut self, message: Snowflake, emoji: &ReactionEmoji) -> Option<Go> {
+        if !self.can_write() {
+            return None;
+        }
+        let taken = self
+            .held_message(message)?
+            .reactions
+            .iter()
+            .any(|reaction| reaction.me && reaction.emoji.is_same(emoji));
+        self.composer.react(message, emoji, !taken, Instant::now())
+    }
+
+    /// Makes the request the user asked for, once, if there is one.
+    fn write_now(&mut self, go: Option<Go>) -> Task<Message> {
+        let Some(Go { act, change }) = go else {
+            return Task::none();
+        };
+        let Some(token) = self.own.token().cloned() else {
+            // Nothing is made without the account's token; the box is told so
+            // that it does not wait for an answer that cannot come.
+            let failure = compose::Failure {
+                words: "Lumina is not signed in to your account.".to_owned(),
+                wait: None,
+            };
+            self.composer.finished(act, Err(&failure), Instant::now());
+            return Task::none();
+        };
+        Task::future(own_account::write(token, change))
+            .map(move |result| Message::Written(act, Box::new(result)))
+    }
+
+    /// Takes in what came of a request that writes. What Discord answers is put
+    /// where the gateway would put it, so the window shows it at once; the
+    /// gateway's own report of the same thing finds it there already.
+    fn written(&mut self, act: Act, result: Result<Option<Chat>, compose::Failure>) {
+        let outcome = result.as_ref().map(|_| ());
+        if !self.composer.finished(act, outcome, Instant::now()) {
+            return;
+        }
+        match (act, result) {
+            (Act::Send { .. }, Ok(Some(mut sent))) => {
+                self.name_server_of(&mut sent);
+                self.gateway_event(&GatewayEvent::MessageCreate(Box::new(sent)));
+            }
+            (Act::Edit { .. }, Ok(Some(edited))) => {
+                self.gateway_event(&GatewayEvent::MessageUpdate(Box::new(MessageEdit::of(
+                    &edited,
+                ))));
+            }
+            (Act::Delete { channel, message }, Ok(_)) => {
+                self.gateway_event(&GatewayEvent::MessageDelete {
+                    channel_id: channel,
+                    id: message,
+                });
+            }
+            // A reaction is shown when the gateway reports it; a failure was
+            // already told to the box.
+            _ => {}
+        }
+    }
+
+    /// Discord's answer to a send does not say which server the message is in:
+    /// the one on screen is.
+    fn name_server_of(&self, message: &mut Chat) {
+        if let (None, Page::Server(server)) = (message.guild_id, self.shell.page()) {
+            message.guild_id = Snowflake::new(server.0);
         }
     }
 
@@ -5273,5 +5515,351 @@ danger = "#ff0000"
             .own
             .update(own_account::Update::Verified(Err("no".to_owned())));
         draw(&app); // with a problem
+    }
+
+    // ---- Writing, as the user's own acts -----------------------------------
+
+    /// A message of the account of `own_signed_in_app` (user 42) in channel 11.
+    fn own_message(number: u64, content: &str) -> Chat {
+        serde_json::from_str(&format!(
+            r#"{{"id":"{number}","channel_id":"11","author":{{"id":"42","username":"nelly"}},
+                "content":"{content}","timestamp":"2026-12-06T10:30:00+00:00"}}"#
+        ))
+        .unwrap()
+    }
+
+    fn type_in_the_box(app: &mut App, text: &str) {
+        let _ = app.update(Message::ComposerEdited(Typed::new(text.to_owned())));
+    }
+
+    fn texts_of_channel_11(app: &App) -> Vec<String> {
+        app.data()
+            .messages(Snowflake::new(11).unwrap())
+            .map(|message| message.content.clone())
+            .collect()
+    }
+
+    fn offline_failure(words: &str) -> compose::Failure {
+        compose::Failure {
+            words: words.to_owned(),
+            wait: None,
+        }
+    }
+
+    #[test]
+    fn only_the_account_of_the_session_tier_with_a_connection_can_write() {
+        // The preview is made up: nothing in it is sent anywhere.
+        let (mut preview, _task) = started(built_in_catalog(), Some(id("nocturne")));
+        let first = preview.shell().servers()[0].id;
+        let _ = preview.update(Message::Open(Page::Server(first)));
+        assert!(!preview.can_write());
+        type_in_the_box(&mut preview, "hello");
+        assert!(preview.submit_go().is_none());
+        assert!(!preview.composer().is_busy());
+        drop(crate::view::view(&preview));
+
+        // The official sign-in has no channels and no messages to write to.
+        let official = signed_in_app();
+        assert!(!official.can_write());
+
+        // The session tier before and after its connection is up, and when it
+        // is lost.
+        let mut app = own_signed_in_app();
+        let _ = app.update(Message::Open(server(7)));
+        assert!(!app.can_write(), "not connected yet");
+        drop(crate::view::view(&app));
+        let mut app = own_online_app();
+        assert!(app.can_write());
+        drop(crate::view::view(&app));
+        let run = app.live.run();
+        let _ = app.update(Message::Live(
+            run,
+            live::Report::Waiting(std::time::Duration::from_secs(4)),
+        ));
+        assert!(!app.can_write(), "the connection is down");
+        type_in_the_box(&mut app, "hello");
+        assert!(app.submit_go().is_none());
+        drop(crate::view::view(&app));
+        // On Settings, no channel is on screen.
+        let mut app = own_online_app();
+        let _ = app.update(Message::Open(Page::Settings));
+        assert!(!app.can_write());
+    }
+
+    #[test]
+    fn a_message_is_sent_only_when_the_user_presses_and_is_shown_when_it_is_sent() {
+        let mut app = own_online_app();
+        let run = app.live.run();
+        let _ = app.update(Message::History(run, ChannelId(11), Ok(page(100, 2))));
+        // Typing sends nothing.
+        type_in_the_box(&mut app, "  hello there ");
+        assert!(!app.composer().is_busy());
+        assert_eq!(texts_of_channel_11(&app), ["earlier 100", "earlier 101"]);
+        drop(crate::view::view(&app));
+
+        let _ = app.update(Message::ComposerSubmitted);
+        assert!(app.composer().is_busy());
+        assert!(app.composer().is_locked());
+        // A second press while it is on its way is no second request.
+        assert!(app.submit_go().is_none());
+        drop(crate::view::view(&app));
+
+        let act = compose::Act::Send {
+            channel: Snowflake::new(11).unwrap(),
+        };
+        let _ = app.update(Message::Written(
+            act,
+            Box::new(Ok(Some(own_message(500, "hello there")))),
+        ));
+        assert!(!app.composer().is_busy());
+        assert_eq!(app.composer().text(), "");
+        assert_eq!(
+            texts_of_channel_11(&app),
+            ["earlier 100", "earlier 101", "hello there"]
+        );
+        // The gateway reports the same message a moment later: it is not shown
+        // twice, and it is not news to the one who wrote it.
+        let _ = app.update(Message::Gateway(from_gateway(
+            r#"{"op":0,"s":9,"t":"MESSAGE_CREATE","d":{"id":"500","channel_id":"11",
+                "author":{"id":"42","username":"nelly"},"content":"hello there",
+                "timestamp":"2026-12-06T10:30:00+00:00"}}"#,
+        )));
+        assert_eq!(texts_of_channel_11(&app).len(), 3);
+        assert!(!app.shell().is_unread(ChannelId(11)));
+        drop(crate::view::view(&app));
+    }
+
+    #[test]
+    fn a_message_that_was_not_sent_stays_in_the_box_with_the_reason() {
+        let mut app = own_online_app();
+        type_in_the_box(&mut app, "keep this");
+        let _ = app.update(Message::ComposerSubmitted);
+        let act = compose::Act::Send {
+            channel: Snowflake::new(11).unwrap(),
+        };
+        let _ = app.update(Message::Written(
+            act,
+            Box::new(Err(offline_failure("Lumina could not reach Discord."))),
+        ));
+        assert_eq!(app.composer().text(), "keep this");
+        assert_eq!(
+            app.composer().problem(),
+            Some("Lumina could not reach Discord.")
+        );
+        assert_eq!(texts_of_channel_11(&app), Vec::<String>::new());
+        drop(crate::view::view(&app));
+        // Nothing was tried again by itself: the user presses again.
+        assert!(!app.composer().is_busy());
+        assert!(app.submit_go().is_some());
+    }
+
+    #[test]
+    fn what_the_user_types_never_prints() {
+        let message = Message::ComposerEdited(Typed::new("a private plan".to_owned()));
+        assert!(!format!("{message:?}").contains("private"), "{message:?}");
+        let mut app = own_online_app();
+        let _ = app.update(message);
+        assert!(!format!("{app:?}").contains("private"));
+        let go = app.submit_go().unwrap();
+        assert!(!format!("{go:?}").contains("private"));
+    }
+
+    #[test]
+    fn a_reply_edit_and_delete_are_offered_only_for_what_they_fit() {
+        let mut app = own_online_app();
+        let run = app.live.run();
+        let theirs = history_entry(11, 100, 9);
+        let mine = own_message(101, "my words");
+        let _ = app.update(Message::History(run, ChannelId(11), Ok(vec![theirs, mine])));
+        let (theirs, mine) = (Snowflake::new(100).unwrap(), Snowflake::new(101).unwrap());
+
+        // Pressing a message shows what can be done; pressing again hides it.
+        let _ = app.update(Message::Picked(theirs));
+        assert_eq!(app.composer().selected(), Some(theirs));
+        drop(crate::view::view(&app));
+        let _ = app.update(Message::Picked(theirs));
+        assert_eq!(app.composer().selected(), None);
+        // A message that is not on screen is not selected.
+        let _ = app.update(Message::Picked(Snowflake::new(999).unwrap()));
+        assert_eq!(app.composer().selected(), None);
+
+        // Someone else's message cannot be edited or deleted.
+        let _ = app.update(Message::EditChosen(theirs));
+        assert_eq!(app.composer().purpose(), compose::Purpose::Write);
+        let _ = app.update(Message::DeleteAsked(theirs));
+        assert_eq!(app.composer().deleting(), None);
+        // But it can be answered.
+        let _ = app.update(Message::ReplyChosen(theirs));
+        assert_eq!(app.composer().purpose(), compose::Purpose::Reply(theirs));
+        drop(crate::view::view(&app));
+        let _ = app.update(Message::ComposerCancelled);
+
+        // One's own can be edited, and the box has what it said.
+        let _ = app.update(Message::EditChosen(mine));
+        assert_eq!(app.composer().purpose(), compose::Purpose::Edit(mine));
+        assert_eq!(app.composer().text(), "my words");
+        drop(crate::view::view(&app));
+        let _ = app.update(Message::ComposerCancelled);
+        assert_eq!(app.composer().text(), "");
+
+        // And deleted, after the question.
+        let _ = app.update(Message::DeleteAsked(mine));
+        assert_eq!(app.composer().deleting(), Some(mine));
+        drop(crate::view::view(&app));
+        assert!(app.delete_go().is_some(), "after the yes");
+    }
+
+    #[test]
+    fn nothing_is_deleted_without_the_yes() {
+        let mut app = own_online_app();
+        let run = app.live.run();
+        let _ = app.update(Message::History(
+            run,
+            ChannelId(11),
+            Ok(vec![own_message(101, "mine")]),
+        ));
+        let mine = Snowflake::new(101).unwrap();
+        // The yes of a question nobody asked.
+        assert!(app.delete_go().is_none());
+        let _ = app.update(Message::DeleteConfirmed);
+        assert!(!app.composer().is_busy());
+        // A no ends the question.
+        let _ = app.update(Message::DeleteAsked(mine));
+        let _ = app.update(Message::DeleteDeclined);
+        assert!(app.delete_go().is_none());
+        assert_eq!(texts_of_channel_11(&app), ["mine"]);
+    }
+
+    #[test]
+    fn what_was_edited_and_deleted_is_shown_when_discord_says_it_worked() {
+        let mut app = own_online_app();
+        let run = app.live.run();
+        let _ = app.update(Message::History(
+            run,
+            ChannelId(11),
+            Ok(vec![
+                own_message(101, "old words"),
+                own_message(102, "other"),
+            ]),
+        ));
+        let channel = Snowflake::new(11).unwrap();
+        let mine = Snowflake::new(101).unwrap();
+
+        let _ = app.update(Message::EditChosen(mine));
+        type_in_the_box(&mut app, "new words");
+        let _ = app.update(Message::ComposerSubmitted);
+        assert!(app.composer().is_busy());
+        let mut edited = own_message(101, "new words");
+        edited.edited = Some(Timestamp::from_unix_seconds(1_796_000_000));
+        let act = compose::Act::Edit {
+            channel,
+            message: mine,
+        };
+        let _ = app.update(Message::Written(act, Box::new(Ok(Some(edited)))));
+        assert_eq!(texts_of_channel_11(&app), ["new words", "other"]);
+        assert_eq!(app.composer().purpose(), compose::Purpose::Write);
+        drop(crate::view::view(&app));
+
+        let _ = app.update(Message::DeleteAsked(mine));
+        let _ = app.update(Message::DeleteConfirmed);
+        assert!(app.composer().is_busy());
+        let act = compose::Act::Delete {
+            channel,
+            message: mine,
+        };
+        let _ = app.update(Message::Written(act, Box::new(Ok(None))));
+        assert_eq!(texts_of_channel_11(&app), ["other"]);
+        drop(crate::view::view(&app));
+    }
+
+    #[test]
+    fn a_reaction_is_added_or_taken_back_by_what_the_account_did() {
+        let mut app = own_online_app();
+        let run = app.live.run();
+        let reacted: Chat = serde_json::from_str(
+            r#"{"id":"100","channel_id":"11","author":{"id":"9","username":"bo"},
+                "content":"hi","timestamp":"2026-12-06T10:00:00+00:00",
+                "reactions":[{"emoji":{"name":"👍"},"count":2,"me":true},
+                             {"emoji":{"name":"🎉"},"count":1,"me":false}]}"#,
+        )
+        .unwrap();
+        let _ = app.update(Message::History(run, ChannelId(11), Ok(vec![reacted])));
+        let message = Snowflake::new(100).unwrap();
+        let emoji = |name: &str| ReactionEmoji {
+            id: None,
+            name: Some(name.to_owned()),
+        };
+        // Pressing a reaction of its own takes it back.
+        let go = app.reaction_go(message, &emoji("\u{1f44d}")).unwrap();
+        assert_eq!(go.change.method().as_str(), "DELETE");
+        let _ = app.composer.finished(go.act, Ok(()), Instant::now());
+        // One it did not make, it makes.
+        let go = app.reaction_go(message, &emoji("\u{1f389}")).unwrap();
+        assert_eq!(go.change.method().as_str(), "PUT");
+        let _ = app.composer.finished(go.act, Ok(()), Instant::now());
+        // One nobody made yet, too.
+        let go = app.reaction_go(message, &emoji("\u{1f440}")).unwrap();
+        assert_eq!(go.change.method().as_str(), "PUT");
+        let _ = app.composer.finished(go.act, Ok(()), Instant::now());
+        // A message that is not on screen gets none.
+        assert!(
+            app.reaction_go(Snowflake::new(999).unwrap(), &emoji("\u{1f44d}"))
+                .is_none()
+        );
+        // The chips can be pressed now: the window draws them as buttons.
+        drop(crate::view::view(&app));
+        let _ = app.update(Message::Picked(message));
+        drop(crate::view::view(&app));
+    }
+
+    #[test]
+    fn what_was_typed_waits_in_its_channel_and_nothing_goes_to_another() {
+        let mut app = own_online_app();
+        type_in_the_box(&mut app, "for general");
+        let _ = app.update(Message::OpenChannel(ServerId(7), ChannelId(12)));
+        assert_eq!(app.composer().text(), "");
+        type_in_the_box(&mut app, "for plans");
+        let go = app.submit_go().unwrap();
+        assert_eq!(go.act.channel_number(), 12);
+        let _ = app.composer.finished(go.act, Ok(()), Instant::now());
+        let _ = app.update(Message::OpenChannel(ServerId(7), ChannelId(11)));
+        assert_eq!(app.composer().text(), "for general");
+    }
+
+    #[test]
+    fn an_answer_that_comes_after_signing_out_changes_nothing() {
+        let mut app = own_online_app();
+        type_in_the_box(&mut app, "bye");
+        let _ = app.update(Message::ComposerSubmitted);
+        let act = compose::Act::Send {
+            channel: Snowflake::new(11).unwrap(),
+        };
+        let _ = app.update(Message::OwnSignedOut);
+        assert!(!app.composer().is_busy(), "the box was emptied");
+        let _ = app.update(Message::Written(
+            act,
+            Box::new(Ok(Some(own_message(500, "bye")))),
+        ));
+        assert_eq!(texts_of_channel_11(&app), Vec::<String>::new());
+        assert!(!app.can_write());
+    }
+
+    #[test]
+    fn a_wait_that_discord_asked_for_stops_the_next_press_and_says_how_long() {
+        let mut app = own_online_app();
+        type_in_the_box(&mut app, "again");
+        let _ = app.update(Message::ComposerSubmitted);
+        let act = compose::Act::Send {
+            channel: Snowflake::new(11).unwrap(),
+        };
+        let limited = compose::Failure {
+            words: "Discord asks to wait 30 seconds before anything more is sent.".to_owned(),
+            wait: Some(std::time::Duration::from_secs(30)),
+        };
+        let _ = app.update(Message::Written(act, Box::new(Err(limited))));
+        assert!(app.submit_go().is_none());
+        let words = app.composer().problem().unwrap();
+        assert!(words.contains("more seconds"), "{words}");
+        drop(crate::view::view(&app));
     }
 }

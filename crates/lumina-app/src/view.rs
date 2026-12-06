@@ -8,18 +8,22 @@ use iced::{
     border::Radius,
     font::{self, Weight},
     widget::{
-        Column, button, checkbox, column, container, image, rich_text, row, scrollable, space,
-        span, stack, text, text::IntoFragment, text_input,
+        Column, button, checkbox, column, container, image, mouse_area, rich_text, row, scrollable,
+        space, span, stack, text, text::IntoFragment, text_input,
     },
 };
 use lumina_core::ExtensionId;
-use lumina_discord::{Access, Message as Chat, Snowflake, Timestamp, cdn::ImageUrl, login::Method};
+use lumina_discord::{
+    Access, Message as Chat, ReactionEmoji, Snowflake, Timestamp, cdn::ImageUrl, login::Method,
+    write::MAX_MESSAGE_CHARS,
+};
 use lumina_theme::{InstalledTheme, Scheme};
 
 use crate::{
     account::{self, SignIn},
     app::{App, Earlier, Message, PluginAccent, now},
-    body::{Card, Lookup, body},
+    body::{Card, Chip, Lookup, body},
+    compose::{self, Purpose},
     import::State,
     keys,
     live::Status as ChatStatus,
@@ -677,7 +681,7 @@ fn home_page(app: &App) -> Element<'_, Message> {
             text(
                 "Lumina shows who you are, which servers you are in and, through the \
                  connection to Discord's chat, their channels, your direct messages and \
-                 the messages in them. It only reads: it does not send messages."
+                 the messages in them. It writes only what you ask for, when you press for it."
             )
             .size(14)
             .color(look.muted()),
@@ -780,16 +784,20 @@ fn server_page<'a>(app: &'a App, server: &'a Server) -> Element<'a, Message> {
 }
 
 /// The messages of the channel `open`, under a line that says whose they are, with
-/// the field to write in (which cannot send yet) below.
+/// the field to write in below (which sends only for the account of the session
+/// tier, once its connection is up).
 fn conversation(app: &App, open: Option<ChannelId>) -> Element<'_, Message> {
     let own = is_own(app);
     let look = app.look();
     let channel = open.and_then(channel_id);
 
     let notice = container(
-        text(if own {
-            "Your own account, read only: Lumina shows what Discord sends and does not send \
-             or answer anything."
+        text(if own && app.can_write() {
+            "Your own account: Lumina writes only what you ask for, when you press for it: \
+             a message, a reply, a reaction, an edit or a deletion. It never answers or \
+             sends anything by itself."
+        } else if own {
+            "Your own account, read only until the connection to Discord's chat is up."
         } else {
             "Preview: these messages are made up. Lumina cannot connect to Discord yet."
         })
@@ -837,33 +845,174 @@ fn conversation(app: &App, open: Option<ChannelId>) -> Element<'_, Message> {
     .width(Length::Fill)
     .height(Length::Fill);
 
-    // Sending is not possible without a connection: the field is there so that
-    // the theme can be judged on it, and says why it does nothing.
-    let composer = container(
-        text_input(
-            if own {
-                "Sending messages is not available yet"
-            } else {
-                "Messages cannot be sent in the preview"
-            },
-            "",
-        )
-        .size(14)
-        .padding(Padding::from([10.0, 12.0]))
-        .style(move |_theme, status| look.input(status)),
-    )
-    .padding(Padding::from([8.0, 16.0]));
-
     column![
         notice,
         problem,
         messages,
         link_question(app),
         plugin_panels(app),
-        composer
+        composer_box(app)
     ]
     .spacing(6)
     .into()
+}
+
+/// How many of the 2000 characters Discord takes are left before the count is
+/// shown.
+const COUNT_FROM: usize = MAX_MESSAGE_CHARS - 200;
+
+/// The emoji offered under a message that was pressed.
+const QUICK_REACTIONS: [&str; 5] = [
+    "\u{1f44d}",
+    "\u{2764}\u{fe0f}",
+    "\u{1f602}",
+    "\u{1f389}",
+    "\u{1f440}",
+];
+
+/// What stands under the messages: the box to write in, with what it is for and
+/// what went wrong above it. Where nothing can be sent (the preview, or no
+/// connection yet) it is only there so that the theme can be judged on it, and
+/// says why it does nothing.
+fn composer_box(app: &App) -> Element<'_, Message> {
+    let look = app.look();
+    if !app.can_write() {
+        return container(
+            text_input(
+                if is_own(app) {
+                    "Sending needs the connection to Discord's chat"
+                } else {
+                    "Messages cannot be sent in the preview"
+                },
+                "",
+            )
+            .size(14)
+            .padding(Padding::from([10.0, 12.0]))
+            .style(move |_theme, status| look.input(status)),
+        )
+        .padding(Padding::from([8.0, 16.0]))
+        .into();
+    }
+    let composer = app.composer();
+    let mut lines = column![].spacing(4);
+
+    let purpose = match composer.purpose() {
+        Purpose::Write => None,
+        Purpose::Reply(message) => Some(format!(
+            "Replying to {}",
+            app.held_message(message)
+                .map_or("a message", |held| held.author.display_name())
+        )),
+        Purpose::Edit(_) => Some("Editing your message".to_owned()),
+    };
+    if let Some(purpose) = purpose {
+        lines = lines.push(
+            row![
+                text(purpose).size(12).color(look.muted()),
+                button(text("Cancel").size(12))
+                    .padding(Padding::from([2.0, 8.0]))
+                    .on_press_maybe((!composer.is_locked()).then_some(Message::ComposerCancelled))
+                    .style(move |_theme, status| look.control(Control::Bar, status)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+    }
+    if let Some(problem) = composer.problem() {
+        lines = lines.push(text(problem.to_owned()).size(12).color(look.warning()));
+    }
+
+    let mut field = text_input(
+        match composer.purpose() {
+            Purpose::Write => "Write a message",
+            Purpose::Reply(_) => "Write your reply",
+            Purpose::Edit(_) => "Change your message",
+        },
+        composer.text(),
+    )
+    .id(compose::FIELD)
+    .size(14)
+    .padding(Padding::from([10.0, 12.0]))
+    .style(move |_theme, status| look.input(status));
+    if !composer.is_locked() {
+        field = field
+            .on_input(|text| Message::ComposerEdited(Typed::new(text)))
+            .on_submit(Message::ComposerSubmitted);
+    }
+    let send = button(
+        text(if composer.is_locked() {
+            "Sending\u{2026}"
+        } else if matches!(composer.purpose(), Purpose::Edit(_)) {
+            "Save"
+        } else {
+            "Send"
+        })
+        .size(14),
+    )
+    .padding(Padding::from([9.0, 14.0]))
+    .on_press_maybe((!composer.is_busy()).then_some(Message::ComposerSubmitted))
+    .style(move |_theme, status| look.control(Control::Primary, status));
+    let mut input = row![field].spacing(8).align_y(Alignment::Center);
+    if composer.length() >= COUNT_FROM {
+        input = input.push(
+            text(format!("{} / {MAX_MESSAGE_CHARS}", composer.length()))
+                .size(12)
+                .color(if composer.length() > MAX_MESSAGE_CHARS {
+                    look.warning()
+                } else {
+                    look.muted()
+                }),
+        );
+    }
+    lines = lines.push(input.push(send));
+    container(lines).padding(Padding::from([8.0, 16.0])).into()
+}
+
+/// What can be done with the message that was pressed: answer it, react to it,
+/// and, if it is the account's own, edit or delete it (which asks first).
+fn message_actions<'a>(app: &'a App, message: &'a Chat) -> Element<'a, Message> {
+    let look = app.look();
+    let idle = !app.composer().is_busy();
+    let small = |label: &'static str, press: Message| {
+        button(text(label).size(12))
+            .padding(Padding::from([3.0, 8.0]))
+            .on_press_maybe(idle.then_some(press))
+            .style(move |_theme, status| look.control(Control::Bar, status))
+    };
+    if app.composer().deleting() == Some(message.id) {
+        return row![
+            text("Delete this message? It cannot be undone.").size(12),
+            button(text("Delete").size(12))
+                .padding(Padding::from([3.0, 10.0]))
+                .on_press_maybe(idle.then_some(Message::DeleteConfirmed))
+                .style(move |_theme, status| look.control(Control::Primary, status)),
+            small("Keep it", Message::DeleteDeclined),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into();
+    }
+    let mut actions = row![small("Reply", Message::ReplyChosen(message.id))]
+        .spacing(4)
+        .align_y(Alignment::Center);
+    for emoji in QUICK_REACTIONS {
+        actions = actions.push(small(
+            emoji,
+            Message::ReactionPressed(
+                message.id,
+                ReactionEmoji {
+                    id: None,
+                    name: Some(emoji.to_owned()),
+                },
+            ),
+        ));
+    }
+    if app.is_yours(message) {
+        actions = actions
+            .push(small("Edit", Message::EditChosen(message.id)))
+            .push(small("Delete", Message::DeleteAsked(message.id)));
+    }
+    actions.wrap().into()
 }
 
 /// The question that stands above the message box after a link in a message
@@ -1053,33 +1202,69 @@ fn message_row<'a>(
             body = body.push(card);
         }
     }
+    // Where the account can write, a reaction can be pressed: to react with the
+    // same emoji, or to take its own reaction back.
+    let writable = app.can_write();
     if !shown.reactions.is_empty() {
-        body = body.push(
-            row(shown.reactions.into_iter().map(|chip| {
-                container(text(chip.label).size(12))
-                    .padding(Padding::from([2.0, 8.0]))
-                    .style(move |_| look.chip(chip.mine))
-                    .into()
-            }))
-            .spacing(4)
-            .wrap()
-            .vertical_spacing(4),
-        );
+        body = body.push(reaction_chips(app, message.id, shown.reactions, writable));
+    }
+    let picked = writable && app.composer().selected() == Some(message.id);
+    if picked {
+        body = body.push(message_actions(app, message));
     }
     let content = row![picture, body].spacing(12);
 
-    if me.is_some_and(|me| message.mentions(me)) {
-        container(content)
-            .padding(Padding::from([6.0, 8.0]))
-            .width(Length::Fill)
-            .style(move |_| look.surface(Surface::Mention))
+    let framed = container(content)
+        .padding(Padding::from([6.0, 8.0]))
+        .width(Length::Fill);
+    let framed = if picked {
+        framed.style(move |_| look.surface(Surface::Raised))
+    } else if me.is_some_and(|me| message.mentions(me)) {
+        framed.style(move |_| look.surface(Surface::Mention))
+    } else {
+        framed
+    };
+    if writable {
+        // Pressing anywhere on the message that nothing inside took shows what
+        // can be done with it.
+        mouse_area(framed)
+            .on_press(Message::Picked(message.id))
             .into()
     } else {
-        container(content)
-            .padding(Padding::from([6.0, 8.0]))
-            .width(Length::Fill)
-            .into()
+        framed.into()
     }
+}
+
+/// The reactions under a message, as small pills. Where the account can write
+/// they are buttons: pressing one reacts with the same emoji, or takes the
+/// account's own reaction back.
+fn reaction_chips(
+    app: &App,
+    message: Snowflake,
+    chips: Vec<Chip>,
+    writable: bool,
+) -> Element<'_, Message> {
+    let look = app.look();
+    row(chips.into_iter().map(|chip| {
+        let mine = chip.mine;
+        let label = text(chip.label).size(12);
+        if writable {
+            button(label)
+                .padding(Padding::from([2.0, 8.0]))
+                .on_press(Message::ReactionPressed(message, chip.emoji))
+                .style(move |_theme, status| look.control(Control::Chip { mine }, status))
+                .into()
+        } else {
+            container(label)
+                .padding(Padding::from([2.0, 8.0]))
+                .style(move |_| look.chip(mine))
+                .into()
+        }
+    }))
+    .spacing(4)
+    .wrap()
+    .vertical_spacing(4)
+    .into()
 }
 
 /// The widest a card is drawn.

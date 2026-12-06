@@ -30,12 +30,14 @@ use lumina_discord::login::{
     Challenge, Identifier, InputError, LoginError, Method, Outcome, Password, SecondFactorCode,
 };
 use lumina_discord::rest::RestError;
+use lumina_discord::write::{Method as Verb, Write};
 use lumina_discord::{Guild, Message, Snowflake, Token, User};
 use lumina_net::{HttpError, HttpsClient, SessionError};
 use zeroize::Zeroizing;
 
 use crate::account::Stop;
 use crate::blocking::in_thread;
+use crate::compose::Failure;
 use crate::keep::Keeper;
 
 /// Text the user typed that may be a secret. It prints as nothing, so no
@@ -565,6 +567,7 @@ pub(crate) trait Network {
         channel: Snowflake,
         before: Option<Snowflake>,
     ) -> Result<Vec<Message>, SessionError>;
+    fn write(&self, token: &Token, change: &Write) -> Result<Option<Message>, SessionError>;
 }
 
 impl Network for HttpsClient {
@@ -604,6 +607,10 @@ impl Network for HttpsClient {
         before: Option<Snowflake>,
     ) -> Result<Vec<Message>, SessionError> {
         self.channel_history(token, channel, before)
+    }
+
+    fn write(&self, token: &Token, change: &Write) -> Result<Option<Message>, SessionError> {
+        Self::write(self, token, change)
     }
 }
 
@@ -665,6 +672,10 @@ impl Network for Offline {
     ) -> Result<Vec<Message>, SessionError> {
         Err(Self::down())
     }
+
+    fn write(&self, _: &Token, _: &Write) -> Result<Option<Message>, SessionError> {
+        Err(Self::down())
+    }
 }
 
 /// Sends the request of a step. The job, with what the user typed, is dropped
@@ -712,6 +723,91 @@ pub(crate) fn history(
     async move {
         work.await
             .unwrap_or_else(|| Err("Lumina could not ask for the messages.".to_owned()))
+    }
+}
+
+/// What the user is told when something they asked Discord to write did not
+/// work. The words never hold a credential or anything the server said; a
+/// message that may have arrived says so, so that it is looked for before it is
+/// sent again.
+pub(crate) fn failure(error: &SessionError, verb: Verb) -> Failure {
+    tracing::warn!(%error, ?verb, "a write of the session tier did not work");
+    let (words, wait) = match error {
+        SessionError::Http(HttpError::Network(_)) if verb == Verb::Post => (
+            "Lumina could not reach Discord. The message may have been sent: look at the \
+             channel before sending it again."
+                .to_owned(),
+            None,
+        ),
+        SessionError::Http(HttpError::Network(_)) => (
+            "Lumina could not reach Discord. Check the connection and try again.".to_owned(),
+            None,
+        ),
+        SessionError::Rest(RestError::RateLimited(wait))
+        | SessionError::Login(LoginError::RateLimited(wait)) => (
+            format!(
+                "Discord asks to wait {} seconds before anything more is sent.",
+                wait.as_secs().max(1)
+            ),
+            Some(*wait),
+        ),
+        SessionError::Rest(RestError::Unauthorized) => (
+            "Discord does not accept this sign-in any more. Sign out and sign in again.".to_owned(),
+            None,
+        ),
+        SessionError::Rest(RestError::Server(_)) => (
+            "Discord had a problem. Try again in a moment.".to_owned(),
+            None,
+        ),
+        SessionError::Rest(RestError::Refused(403)) => (
+            "Discord does not let your account do this here.".to_owned(),
+            None,
+        ),
+        SessionError::Rest(RestError::Refused(404)) => (
+            "That message or channel does not exist any more.".to_owned(),
+            None,
+        ),
+        SessionError::Rest(RestError::Refused(400)) => {
+            ("Discord did not accept this.".to_owned(), None)
+        }
+        SessionError::Rest(RestError::Malformed | RestError::TooLarge) => (
+            "Discord answered, but Lumina could not read the answer. Look at the channel to \
+             see whether it worked."
+                .to_owned(),
+            None,
+        ),
+        other => (format!("{other}."), None),
+    };
+    Failure { words, wait }
+}
+
+/// Makes the request, once, and says what came of it.
+fn write_with(
+    network: &impl Network,
+    token: &Token,
+    change: &Write,
+) -> Result<Option<Message>, Failure> {
+    network
+        .write(token, change)
+        .map_err(|error| failure(&error, change.method()))
+}
+
+/// [`write_with`] on a thread of its own. The request is made once: nothing here
+/// tries again.
+pub(crate) fn write(
+    token: Token,
+    change: Write,
+) -> impl Future<Output = Result<Option<Message>, Failure>> {
+    let work = in_thread("lumina-write", move || {
+        write_with(&network(), &token, &change)
+    });
+    async move {
+        work.await.unwrap_or_else(|| {
+            Err(Failure {
+                words: "Lumina could not start the request.".to_owned(),
+                wait: None,
+            })
+        })
     }
 }
 
@@ -1275,6 +1371,7 @@ mod tests {
         account: Mutex<Option<Result<Account, SessionError>>>,
         sign_out: Mutex<Option<Result<(), SessionError>>>,
         history: Mutex<Option<Result<Vec<Message>, SessionError>>>,
+        write: Mutex<Option<Result<Option<Message>, SessionError>>>,
     }
 
     impl Fake {
@@ -1350,6 +1447,15 @@ mod tests {
                 .take()
                 .unwrap_or_else(|| Err(gone()))
         }
+
+        fn write(&self, _: &Token, change: &Write) -> Result<Option<Message>, SessionError> {
+            self.said(&format!("write {}", change.method().as_str()));
+            self.write
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| Err(gone()))
+        }
     }
 
     fn store() -> (Arc<MemoryStore>, Vault) {
@@ -1405,6 +1511,51 @@ mod tests {
         );
         let captcha = words(&SessionError::Login(LoginError::CaptchaRequired));
         assert!(captcha.contains("does not solve captchas"), "{captcha}");
+    }
+
+    fn a_deletion() -> Write {
+        Write::delete(Snowflake::new(1).unwrap(), Snowflake::new(2).unwrap())
+    }
+
+    #[test]
+    fn a_write_is_made_once_and_what_came_of_it_is_handed_on() {
+        let fake = Fake::default();
+        *fake.write.lock().unwrap() = Some(Ok(None));
+        assert_eq!(write_with(&fake, &Token::new("t"), &a_deletion()), Ok(None));
+        // The next one finds nothing prepared: it fails, and it is not tried
+        // again by itself.
+        assert!(write_with(&fake, &Token::new("t"), &a_deletion()).is_err());
+        assert_eq!(fake.log(), ["write DELETE", "write DELETE"]);
+    }
+
+    #[test]
+    fn a_write_that_fails_says_so_in_words_with_nothing_from_the_server() {
+        let down = SessionError::Http(HttpError::Network("secret.example:443 refused".to_owned()));
+        let post = failure(&down, Verb::Post);
+        assert!(post.words.contains("may have been sent"), "{}", post.words);
+        assert!(!post.words.contains("secret.example"), "{}", post.words);
+        let put = failure(&down, Verb::Put);
+        assert!(!put.words.contains("may have been sent"), "{}", put.words);
+
+        let limited = failure(
+            &SessionError::Rest(RestError::RateLimited(std::time::Duration::from_secs(7))),
+            Verb::Post,
+        );
+        assert!(limited.words.contains("7 seconds"), "{}", limited.words);
+        assert_eq!(limited.wait, Some(std::time::Duration::from_secs(7)));
+
+        for (error, expected) in [
+            (RestError::Unauthorized, "Sign out and sign in again"),
+            (RestError::Server(502), "Try again in a moment"),
+            (RestError::Refused(403), "does not let your account"),
+            (RestError::Refused(404), "does not exist any more"),
+            (RestError::Refused(400), "did not accept"),
+            (RestError::Malformed, "whether it worked"),
+        ] {
+            let said = failure(&SessionError::Rest(error), Verb::Patch);
+            assert!(said.words.contains(expected), "{error:?}: {}", said.words);
+            assert_eq!(said.wait, None);
+        }
     }
 
     #[test]

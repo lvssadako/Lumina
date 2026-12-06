@@ -18,8 +18,8 @@
 //! uses only if it stays readable on the theme) and the text of the messages on
 //! screen if it was allowed to read them. It does **not** offer sending
 //! messages, notifications or the network: those answer "not available"
-//! (`-3`). This client only reads (ADR 0003), and a plugin never
-//! reaches a credential, because there is no function for one.
+//! (`-3`). Only the user writes, in the window (ADR 0003), never a plugin, and a
+//! plugin never reaches a credential, because there is no function for one.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},

@@ -9,7 +9,7 @@ Humans: see [CONTRIBUTING.md](CONTRIBUTING.md); the rules there apply to you too
 Its identity is wallpaper-driven themes (palette extracted from an image, blur
 and glass effects) plus a safe plugin system. It is **pre-alpha**: the file
 formats, a few safety types, a window shell on made-up data, the official
-tier's sign-in, the session tier's sign-in and its read-only chat connection (never
+tier's sign-in, the session tier's sign-in, its chat connection and its writes, each only on the user's press (never
 run against Discord) and a plugin runtime (the window runs the plugins the user turns on, for a subset of what the runtime offers) exist.
 Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
 [docs/ROADMAP.md](docs/ROADMAP.md) before starting anything non-trivial.
@@ -74,7 +74,8 @@ crates/lumina-app       binary `lumina`; the only crate that knows iced: window 
                         remembered in Settings (`session`), the sign-in
                         with the account's credentials (`own_account`) and
                         the chat connection that follows it (`live`: the
-                        gateway on a thread of its own, read only), what a
+                        gateway on a thread of its own), `compose` (the message
+                        box: one request at a time, no retry, no queue), what a
                         message shows (`body`: mentions and emoji as words;
                         `markdown`: bold, italic, code, spoilers, quotes,
                         lists, links, all bounded; `pictures`: decoded
