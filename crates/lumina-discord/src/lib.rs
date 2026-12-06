@@ -11,6 +11,9 @@
 //! - [`Token`]: a credential that cannot be logged by accident.
 //! - [`Access`], [`Consent`] and [`NOTICE`]: the two tiers, the notice the user
 //!   must read before the riskier one, and the record that they accepted it.
+//! - [`gateway`]: the gateway protocol as a state machine ([`Link`]) over plain
+//!   text messages, with no socket and no clock, so it is tested offline.
+//! - [`Snowflake`]: an id that has been checked to be a number.
 //!
 //! # Planned scope
 //!
@@ -27,7 +30,13 @@
 //! - Keep the crate UI-free so it can be tested without a window.
 
 mod access;
+pub mod gateway;
+mod snowflake;
 mod token;
 
 pub use access::{Access, Consent, ConsentError, NOTICE, NOTICE_VERSION, Notice};
+pub use gateway::{
+    Action, GatewayUrl, GatewayUrlError, Intents, Link, LinkError, Outbound, Retry, Stop,
+};
+pub use snowflake::{Snowflake, SnowflakeError};
 pub use token::Token;

@@ -1,0 +1,436 @@
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::Value;
+use thiserror::Error;
+
+use super::url::GatewayUrl;
+use crate::snowflake::Snowflake;
+
+/// The most bytes of one gateway message Lumina reads. A big server's
+/// description of itself is a few megabytes; anything past this is not Discord.
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// The longest heartbeat interval accepted. Discord uses about 41 seconds; a
+/// much longer one would hide a dead connection.
+const MAX_HEARTBEAT: Duration = Duration::from_mins(10);
+
+/// A message from the gateway, understood.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Incoming {
+    /// Something happened (opcode 0). `sequence` is the number to send back in
+    /// heartbeats and when resuming.
+    Dispatch {
+        /// The running count of events on this session.
+        sequence: u64,
+        /// What happened.
+        event: Event,
+    },
+    /// Discord wants a heartbeat now (opcode 1).
+    Heartbeat,
+    /// Discord asks the client to reconnect and resume (opcode 7).
+    Reconnect,
+    /// The session is gone (opcode 9). `resumable` says whether it can still be
+    /// resumed.
+    InvalidSession {
+        /// Whether resuming may work.
+        resumable: bool,
+    },
+    /// The first message of a connection (opcode 10).
+    Hello {
+        /// How often to send a heartbeat.
+        heartbeat_interval: Duration,
+    },
+    /// The answer to a heartbeat (opcode 11).
+    HeartbeatAck,
+    /// An opcode this version does not know. Ignored, so that new opcodes do
+    /// not break an old client.
+    Unknown(u8),
+}
+
+/// What happened, for the events Lumina understands so far.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// The connection is authenticated and the session starts.
+    Ready(Box<Ready>),
+    /// A resumed session has caught up.
+    Resumed,
+    /// Any other event, by name. Lumina ignores events it has no use for yet.
+    Other(String),
+}
+
+/// The account a connection is signed in as.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct CurrentUser {
+    /// The account's id.
+    pub id: Snowflake,
+    /// The login name.
+    pub username: String,
+    /// The name shown to others, if the account set one.
+    #[serde(default)]
+    pub global_name: Option<String>,
+    /// The hash of the avatar image, if there is one.
+    #[serde(default)]
+    pub avatar: Option<String>,
+    /// Whether the account is a bot.
+    #[serde(default)]
+    pub bot: bool,
+}
+
+/// The ready message: the account, the session to resume later and the servers
+/// that will follow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ready {
+    /// The account this connection is signed in as.
+    pub user: CurrentUser,
+    /// The id of the session, needed to resume it.
+    pub session_id: String,
+    /// Where to resume, when Discord gave an address that passed the checks of
+    /// [`GatewayUrl`].
+    pub resume_url: Option<GatewayUrl>,
+    /// The servers the account is in; each is described by a later event.
+    pub guilds: Vec<Snowflake>,
+}
+
+/// Why a message could not be understood.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum FrameError {
+    /// Bigger than [`MAX_FRAME_BYTES`].
+    #[error("a gateway message of {0} bytes is larger than the {MAX_FRAME_BYTES} allowed")]
+    TooLarge(usize),
+    /// Not the JSON the gateway uses.
+    #[error("a gateway message is not valid: {0}")]
+    Malformed(String),
+    /// A field the opcode needs is missing.
+    #[error("a gateway message lacks `{0}`")]
+    Missing(&'static str),
+    /// A heartbeat interval of zero or of more than ten minutes.
+    #[error("a heartbeat interval of {0} ms is not usable")]
+    BadInterval(u64),
+}
+
+#[derive(Deserialize)]
+struct Raw {
+    op: u8,
+    #[serde(default)]
+    d: Value,
+    #[serde(default)]
+    s: Option<u64>,
+    #[serde(default)]
+    t: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawReady {
+    user: CurrentUser,
+    session_id: String,
+    #[serde(default)]
+    resume_gateway_url: Option<String>,
+    #[serde(default)]
+    guilds: Vec<RawGuild>,
+}
+
+#[derive(Deserialize)]
+struct RawGuild {
+    id: Snowflake,
+}
+
+#[derive(Deserialize)]
+struct RawHello {
+    heartbeat_interval: u64,
+}
+
+fn malformed(error: &serde_json::Error) -> FrameError {
+    FrameError::Malformed(error.to_string())
+}
+
+/// Reads one text message from the gateway.
+///
+/// # Errors
+///
+/// [`FrameError`] if the message is too big, is not JSON of the expected shape,
+/// or lacks a field its opcode needs.
+pub fn parse(text: &str) -> Result<Incoming, FrameError> {
+    if text.len() > MAX_FRAME_BYTES {
+        return Err(FrameError::TooLarge(text.len()));
+    }
+    let raw: Raw = serde_json::from_str(text).map_err(|error| malformed(&error))?;
+    match raw.op {
+        0 => {
+            let sequence = raw.s.ok_or(FrameError::Missing("s"))?;
+            let name = raw.t.ok_or(FrameError::Missing("t"))?;
+            let event = match name.as_str() {
+                "READY" => {
+                    let ready: RawReady =
+                        serde_json::from_value(raw.d).map_err(|error| malformed(&error))?;
+                    Event::Ready(Box::new(ready.into()))
+                }
+                "RESUMED" => Event::Resumed,
+                _ => Event::Other(name),
+            };
+            Ok(Incoming::Dispatch { sequence, event })
+        }
+        1 => Ok(Incoming::Heartbeat),
+        7 => Ok(Incoming::Reconnect),
+        9 => Ok(Incoming::InvalidSession {
+            resumable: raw.d.as_bool().unwrap_or(false),
+        }),
+        10 => {
+            let hello: RawHello =
+                serde_json::from_value(raw.d).map_err(|error| malformed(&error))?;
+            let interval = Duration::from_millis(hello.heartbeat_interval);
+            if interval.is_zero() || interval > MAX_HEARTBEAT {
+                return Err(FrameError::BadInterval(hello.heartbeat_interval));
+            }
+            Ok(Incoming::Hello {
+                heartbeat_interval: interval,
+            })
+        }
+        11 => Ok(Incoming::HeartbeatAck),
+        other => Ok(Incoming::Unknown(other)),
+    }
+}
+
+impl From<RawReady> for Ready {
+    fn from(raw: RawReady) -> Self {
+        let resume_url = raw
+            .resume_gateway_url
+            .as_deref()
+            .and_then(|address| match GatewayUrl::parse(address) {
+                Ok(url) => Some(url),
+                Err(error) => {
+                    tracing::warn!(%error, "ignoring a resume address that is not a Discord gateway");
+                    None
+                }
+            });
+        Self {
+            user: raw.user,
+            session_id: raw.session_id,
+            resume_url,
+            guilds: raw.guilds.into_iter().map(|guild| guild.id).collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const READY: &str = r#"{
+        "op": 0, "s": 1, "t": "READY",
+        "d": {
+            "v": 10,
+            "user": {"id": "80351110224678912", "username": "lumina-bot", "bot": true,
+                     "avatar": null, "discriminator": "0", "verified": true},
+            "guilds": [{"id": "41771983423143937", "unavailable": true},
+                       {"id": "41771983423143938", "unavailable": true}],
+            "session_id": "abc123",
+            "resume_gateway_url": "wss://gateway-us-east1-b.discord.gg",
+            "application": {"id": "80351110224678913", "flags": 0}
+        }
+    }"#;
+
+    fn ready() -> Ready {
+        match parse(READY).unwrap() {
+            Incoming::Dispatch {
+                event: Event::Ready(ready),
+                ..
+            } => *ready,
+            other => panic!("not ready: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hello_gives_the_heartbeat_interval() {
+        assert_eq!(
+            parse(r#"{"op":10,"d":{"heartbeat_interval":41250},"s":null,"t":null}"#),
+            Ok(Incoming::Hello {
+                heartbeat_interval: Duration::from_millis(41_250)
+            })
+        );
+    }
+
+    #[test]
+    fn a_useless_heartbeat_interval_is_refused() {
+        for (millis, text) in [
+            (0_u64, "0"),
+            (600_001, "600001"),
+            (u64::MAX, "18446744073709551615"),
+        ] {
+            assert_eq!(
+                parse(&format!(
+                    r#"{{"op":10,"d":{{"heartbeat_interval":{text}}}}}"#
+                )),
+                Err(FrameError::BadInterval(millis))
+            );
+        }
+        assert!(parse(r#"{"op":10,"d":{"heartbeat_interval":600000}}"#).is_ok());
+        assert!(parse(r#"{"op":10,"d":{"heartbeat_interval":1}}"#).is_ok());
+    }
+
+    #[test]
+    fn hello_without_an_interval_is_malformed() {
+        for text in [
+            r#"{"op":10,"d":{}}"#,
+            r#"{"op":10,"d":null}"#,
+            r#"{"op":10}"#,
+            r#"{"op":10,"d":{"heartbeat_interval":"41250"}}"#,
+            r#"{"op":10,"d":{"heartbeat_interval":-5}}"#,
+        ] {
+            assert!(
+                matches!(parse(text), Err(FrameError::Malformed(_))),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn ready_carries_the_account_the_session_and_the_servers() {
+        let ready = ready();
+        assert_eq!(ready.user.username, "lumina-bot");
+        assert_eq!(ready.user.id.get(), 80_351_110_224_678_912);
+        assert!(ready.user.bot);
+        assert_eq!(ready.user.avatar, None);
+        assert_eq!(ready.session_id, "abc123");
+        assert_eq!(
+            ready.resume_url.as_ref().map(GatewayUrl::host),
+            Some("gateway-us-east1-b.discord.gg")
+        );
+        assert_eq!(
+            ready.guilds.iter().map(|id| id.get()).collect::<Vec<_>>(),
+            [41_771_983_423_143_937, 41_771_983_423_143_938]
+        );
+        assert!(matches!(
+            parse(READY),
+            Ok(Incoming::Dispatch { sequence: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn a_resume_address_outside_discord_is_dropped_not_followed() {
+        let text = READY.replace("gateway-us-east1-b.discord.gg", "evil.example.com");
+        match parse(&text).unwrap() {
+            Incoming::Dispatch {
+                event: Event::Ready(ready),
+                ..
+            } => assert_eq!(ready.resume_url, None),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn ready_without_a_session_or_user_is_malformed() {
+        for field in ["session_id", "user"] {
+            let text = READY.replace(&format!("\"{field}\""), "\"other\"");
+            assert!(
+                matches!(parse(&text), Err(FrameError::Malformed(_))),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn ready_with_a_bad_id_is_malformed() {
+        let text = READY.replace("41771983423143937", "not-a-number");
+        assert!(matches!(parse(&text), Err(FrameError::Malformed(_))));
+    }
+
+    #[test]
+    fn resumed_and_unknown_events_are_told_apart() {
+        assert_eq!(
+            parse(r#"{"op":0,"s":9,"t":"RESUMED","d":{}}"#),
+            Ok(Incoming::Dispatch {
+                sequence: 9,
+                event: Event::Resumed
+            })
+        );
+        assert_eq!(
+            parse(r#"{"op":0,"s":10,"t":"TYPING_START","d":{"x":1}}"#),
+            Ok(Incoming::Dispatch {
+                sequence: 10,
+                event: Event::Other("TYPING_START".to_owned())
+            })
+        );
+    }
+
+    #[test]
+    fn an_event_needs_a_sequence_and_a_name() {
+        assert_eq!(
+            parse(r#"{"op":0,"t":"RESUMED","d":{}}"#),
+            Err(FrameError::Missing("s"))
+        );
+        assert_eq!(
+            parse(r#"{"op":0,"s":1,"d":{}}"#),
+            Err(FrameError::Missing("t"))
+        );
+        assert_eq!(
+            parse(r#"{"op":0,"s":null,"t":"RESUMED","d":{}}"#),
+            Err(FrameError::Missing("s"))
+        );
+    }
+
+    #[test]
+    fn the_small_opcodes() {
+        assert_eq!(parse(r#"{"op":1,"d":null}"#), Ok(Incoming::Heartbeat));
+        assert_eq!(parse(r#"{"op":7,"d":null}"#), Ok(Incoming::Reconnect));
+        assert_eq!(parse(r#"{"op":11}"#), Ok(Incoming::HeartbeatAck));
+        assert_eq!(parse(r#"{"op":99,"d":1}"#), Ok(Incoming::Unknown(99)));
+    }
+
+    #[test]
+    fn an_invalid_session_says_whether_it_can_be_resumed() {
+        assert_eq!(
+            parse(r#"{"op":9,"d":true}"#),
+            Ok(Incoming::InvalidSession { resumable: true })
+        );
+        assert_eq!(
+            parse(r#"{"op":9,"d":false}"#),
+            Ok(Incoming::InvalidSession { resumable: false })
+        );
+        // When in doubt, start over rather than resume.
+        assert_eq!(
+            parse(r#"{"op":9}"#),
+            Ok(Incoming::InvalidSession { resumable: false })
+        );
+        assert_eq!(
+            parse(r#"{"op":9,"d":"yes"}"#),
+            Ok(Incoming::InvalidSession { resumable: false })
+        );
+    }
+
+    #[test]
+    fn messages_that_are_not_gateway_json_are_errors_not_panics() {
+        for text in [
+            "",
+            "{",
+            "[]",
+            "null",
+            "42",
+            r#"{"d":1}"#,
+            r#"{"op":"0"}"#,
+            r#"{"op":300}"#,
+            r#"{"op":-1}"#,
+        ] {
+            assert!(
+                matches!(parse(text), Err(FrameError::Malformed(_))),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_huge_message_is_refused_before_it_is_parsed() {
+        let text = format!(r#"{{"op":11,"pad":"{}"}}"#, "x".repeat(MAX_FRAME_BYTES));
+        assert_eq!(parse(&text), Err(FrameError::TooLarge(text.len())));
+    }
+
+    #[test]
+    fn deeply_nested_json_is_an_error_not_a_stack_overflow() {
+        let text = format!(
+            r#"{{"op":0,"s":1,"t":"X","d":{}{}}}"#,
+            "[".repeat(100_000),
+            "]".repeat(100_000)
+        );
+        assert!(matches!(parse(&text), Err(FrameError::Malformed(_))));
+    }
+}

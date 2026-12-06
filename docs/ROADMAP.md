@@ -73,11 +73,13 @@ cannot sign in yet (see M4), and the window says so instead of pretending.
 Follows [ADR 0003](adr/0003-discord-access-model.md): the official tier first,
 the session tier only behind its opt-in.
 
-- [ ] Access tiers and the consent record, with the notice text and its version
-      (`lumina-discord`)
+- [x] Access tiers and the consent record, with the notice text and its version
+      (`lumina-discord`: `Access`, `Consent`, `NOTICE`)
+- [x] The gateway protocol as a state machine without I/O: hello, identify,
+      heartbeats, resume, close codes (`lumina-discord::Link`)
 - [ ] Sign-in and secure credential storage in the OS credential store
       (official tier first)
-- [ ] Gateway connection with heartbeat, resume and reconnect
+- [ ] Gateway connection: the WebSocket that drives `Link`, with backoff
 - [ ] Servers, channels and direct messages
 - [ ] Message list with virtualised scrolling, markdown, embeds and attachments
 

@@ -38,7 +38,9 @@ crates/lumina-theme     theme.toml format, Color (WCAG contrast), validation,
                         theme folder loader, wallpaper decoding, palette extraction,
                         `Backdrop` (blurred, dimmed wallpaper pixels)
 crates/lumina-plugin    plugin.toml format, Permission model
-crates/lumina-discord   Discord layer; today only the redacting `Token`
+crates/lumina-discord   Discord layer, no network code yet: redacting `Token`, access tiers
+                        and consent (`Access`, `Consent`, `NOTICE`), `Snowflake`, and
+                        the gateway protocol as an I/O-free state machine (`gateway`)
 crates/lumina-app       binary `lumina`; the only crate that knows iced: window state
                         (`app`, `shell`, made-up `sample` conversation), styles from a
                         palette (`look`), drawing
