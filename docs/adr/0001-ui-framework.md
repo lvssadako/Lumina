@@ -67,7 +67,7 @@ check **early** in the first milestones, each with a way out:
 | Risk | Check | If it fails |
 | --- | --- | --- |
 | No built-in blur | Pre-blur the wallpaper on the CPU once per theme and image size (`lumina-app`), then draw it dimmed under translucent panels | Write a custom `wgpu` shader widget |
-| Virtualised message list with mixed content | Build the list in M4 with the 10,000-message test from the spike plan | Custom widget, or a new ADR |
+| Virtualised message list with mixed content | Measured, see below: a bounded window of rows, not a virtualised widget. Re-measure with real rows in M4 | Custom widget, or a new ADR |
 | Text input with IME and colour emoji | Test on Windows, macOS and Linux before M4 | Report upstream, or a new ADR |
 | Accessibility (screen readers) | Test during the M3 accessibility pass | Track upstream support, or a new ADR |
 
@@ -83,8 +83,33 @@ macOS were only compiled and linted, not run:
   under translucent panels. It looks right with both renderers; the software one
   starts on a machine with no GPU driver. Nothing moves yet, so animated blur is
   untested.
-- **Long message list, IME and colour emoji.** Not checked: there is no message
-  list or composer yet (M4).
+- **Long message list.** Measured headlessly (2026-12-06, release build, tiny-skia
+  renderer, one thread of a cloud machine; source in
+  [`0001-message-list-benchmark.rs`](0001-message-list-benchmark.rs)). A
+  scrollable column of message rows (avatar, name, time, 3 to 60 words that wrap)
+  that iced has to lay out in full whenever the view is rebuilt:
+
+  | Rows | First layout | Rebuild on the kept widget tree | One scroll step, with rebuild | Rasterise |
+  | ---: | ---: | ---: | ---: | ---: |
+  | 100 | 112 ms | 0.1 ms | 0.4 ms | 15 ms |
+  | 1,000 | 119 ms | 2 ms | 4 ms | 10 ms |
+  | 5,000 | 577 ms | 8 ms | 17 ms | 8 ms |
+  | 10,000 | 811 ms | 21 ms | 46 ms | 8 ms |
+  | 20,000 | 1.6 s | 68 ms | 114 ms | 8 ms |
+  | 50,000 | 4.8 s | 128 ms | 345 ms | 8 ms |
+
+  Drawing and rasterising only touch what is on screen, so they stay flat. The
+  cost is in building the rows and laying them out, and it grows with the number
+  of rows, not with what is visible. iced 0.14 has no virtualised list. Up to
+  about 2,000 rows a step fits in one 60 Hz frame (16 ms); at 5,000 it does not
+  once the view is rebuilt on every scroll step, and the first layout of a big
+  list is a visible stall. Real messages with embeds and markdown will cost more
+  than these rows. **Conclusion:** no new ADR is needed, but the M4 message list
+  must keep a window of messages (a few hundred to about 1,000 rows) instead of
+  everything that was ever loaded, load older pages when the user scrolls to the
+  top and drop the far end, and must not rebuild the list on every scroll step.
+  The GPU renderer was not measured; layout is the same CPU work for both.
+- **IME and colour emoji.** Not checked: there is no composer yet (M4).
 - **Accessibility.** This one does not pass. iced 0.14 has no accessibility tree
   (no AccessKit), so screen readers see nothing, and its buttons cannot take
   keyboard focus. Text fields can (Tab, with a visible focus ring). The

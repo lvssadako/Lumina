@@ -141,8 +141,9 @@ In order, see [docs/ROADMAP.md](docs/ROADMAP.md) for the full list:
    be faked as if it worked.
    Still open: screen-reader support and focus rings on buttons (iced 0.14 has
    neither; see ADR 0001, "What was found").
-2. Check the remaining risks listed in ADR 0001 early (long message list, IME and
-   emoji input, accessibility) on Windows, macOS and Linux.
+2. Check the remaining risks listed in ADR 0001 early (IME and emoji input,
+   accessibility) on Windows, macOS and Linux. The long message list is measured
+   (see "What was found"): keep a bounded window of rows.
 3. M4, Discord, follows [ADR 0003](docs/adr/0003-discord-access-model.md): the
    official tier first, the session tier only behind its labelled opt-in. Stop
    and ask on the points the ADR leaves open. Anything that runs plugins still

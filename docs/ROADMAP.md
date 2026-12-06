@@ -86,7 +86,10 @@ the session tier only behind its opt-in.
 - [ ] Gateway connection: the WebSocket that drives `Link`, with backoff
 - [x] REST rate-limit bookkeeping without I/O (`RateLimiter`)
 - [ ] Servers, channels and direct messages
-- [ ] Message list with virtualised scrolling, markdown, embeds and attachments
+- [ ] Message list that keeps a bounded window of rows (a few hundred to about
+      1,000), pages older messages in and drops the far end, and does not rebuild
+      on every scroll step ([ADR 0001](adr/0001-ui-framework.md), "What was
+      found"); markdown, embeds and attachments
 
 ## M5: Messaging
 
