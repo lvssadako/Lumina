@@ -250,10 +250,15 @@ wallpaper and the change appears without restarting. If the saved file cannot be
 loaded, the last good version stays on screen and a warning explains why, on the
 Settings page and in the title bar of every other page, until it is fixed. If
 you change the theme's `id`, Lumina follows the folder and remembers the new id.
-An id that belongs to a built-in theme is refused and reported, as ever. Adding
-or deleting whole theme folders is noticed the next time the application
-looks for themes (for instance after you import a wallpaper), not by this
-watcher.
+An id that belongs to a built-in theme is refused and reported, as ever.
+
+While Settings is open, or a theme of yours is in use, Lumina also looks at the
+whole themes folder once a second (one listing, and one `stat` of each
+`theme.toml`, for at most 1000 folders). A theme you add, delete or edit by hand
+appears in or leaves the list without restarting. A theme in use that is deleted,
+or saved with a typo, is **not** replaced by another one: it keeps its last good
+look on screen while the warning above is shown, even though it is not in the
+list while it cannot be loaded.
 
 The themes that ship with Lumina are embedded in the binary
 (`lumina_theme::builtin_themes()`), so they work wherever it is installed. They

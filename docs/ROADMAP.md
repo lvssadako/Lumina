@@ -33,8 +33,7 @@ decisions are made; nothing here is a promise.
 - [x] Switching theme live in the UI, with the wallpaper blurred and dimmed once
       per theme and size (`Backdrop`, `lumina-app`)
 - [x] Applying edits to the theme in use in the UI, once a second
-      (`ThemeReloader`); picking up new or deleted theme folders on its own is
-      not done yet
+      (`ThemeReloader`), and noticing theme folders added or removed by hand
 - [x] Freely licensed (CC0 or public domain) community wallpapers for the
       default wallpaper-driven themes, embedded with their credits
       (`BuiltInTheme`)

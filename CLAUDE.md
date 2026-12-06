@@ -132,8 +132,7 @@ In order, see [docs/ROADMAP.md](docs/ROADMAP.md) for the full list:
    preview data that the window labels as such: the Discord connection must not
    be faked as if it worked ([ADR 0003](docs/adr/0003-discord-access-model.md)).
    Still open: screen-reader support and focus rings on buttons (iced 0.14 has
-   neither; see ADR 0001, "What was found") and noticing theme folders that are
-   added or removed while the application runs.
+   neither; see ADR 0001, "What was found").
 2. Check the remaining risks listed in ADR 0001 early (long message list, IME and
    emoji input, accessibility) on Windows, macOS and Linux.
 3. Everything that talks to Discord or runs plugins still needs ADR 0003 or

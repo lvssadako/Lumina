@@ -1,6 +1,6 @@
 //! Finding the themes the user can choose from.
 
-use std::path::Path;
+use std::{ffi::OsString, fs, path::Path, time::SystemTime};
 
 use lumina_theme::{ThemeCatalog, builtin_themes, scan_themes};
 
@@ -19,6 +19,40 @@ pub(crate) fn load_catalog(user_dir: Option<&Path>) -> ThemeCatalog {
     });
     let user = user_dir.map_or_default(scan_themes);
     ThemeCatalog::new(built_in, user)
+}
+
+/// The most theme folders that are looked at when checking for changes.
+const MAX_WATCHED_FOLDERS: usize = 1000;
+
+/// What the themes folder looked like at one moment: each theme folder's name
+/// with the modification time and size of its `theme.toml`, sorted by name.
+/// Two states that differ mean a theme was added, removed or edited.
+pub(crate) type FolderState = Vec<(OsString, Option<(SystemTime, u64)>)>;
+
+/// Looks at the themes folder, cheaply: one listing and one `stat` per theme.
+///
+/// A folder that is missing or unreadable is the same as an empty one. Folders
+/// whose names start with a dot (where an import is put together) and anything
+/// that is not a folder are left out, as they are when scanning. Past
+/// [`MAX_WATCHED_FOLDERS`] folders the rest are not looked at.
+pub(crate) fn folder_state(dir: Option<&Path>) -> FolderState {
+    let Some(entries) = dir.and_then(|dir| fs::read_dir(dir).ok()) else {
+        return Vec::new();
+    };
+    let mut state: FolderState = entries
+        .filter_map(Result::ok)
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .take(MAX_WATCHED_FOLDERS)
+        .map(|entry| {
+            let manifest = fs::metadata(entry.path().join(lumina_theme::THEME_FILE_NAME))
+                .ok()
+                .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+            (entry.file_name(), manifest)
+        })
+        .collect();
+    state.sort();
+    state
 }
 
 /// Writes what was found to the log.
@@ -114,5 +148,86 @@ danger = "#ff0000"
         // Logging must cope with all of it.
         log_catalog(&catalog, Some(&dir));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    mod folder_state {
+        use super::super::*;
+        use crate::test_util::TempDir;
+
+        fn names(state: &FolderState) -> Vec<String> {
+            state
+                .iter()
+                .map(|(name, _)| name.to_string_lossy().into_owned())
+                .collect()
+        }
+
+        #[test]
+        fn a_missing_folder_or_none_is_empty() {
+            let tmp = TempDir::new();
+            assert_eq!(folder_state(None), []);
+            assert_eq!(folder_state(Some(&tmp.path().join("nope"))), []);
+            assert_eq!(folder_state(Some(tmp.path())), []);
+        }
+
+        #[test]
+        fn it_lists_theme_folders_by_name_with_their_manifest() {
+            let tmp = TempDir::new();
+            tmp.write("zeta/theme.toml", "a");
+            tmp.write("alpha/theme.toml", "bb");
+            tmp.write("empty/readme.txt", "no manifest");
+            std::fs::create_dir_all(tmp.path().join("bare")).unwrap();
+            // Not themes: files, and hidden staging folders.
+            tmp.write("stray-file.toml", "x");
+            tmp.write(".lumina-importing-x/theme.toml", "x");
+
+            let state = folder_state(Some(tmp.path()));
+
+            assert_eq!(names(&state), ["alpha", "bare", "empty", "zeta"]);
+            let manifest = |name: &str| {
+                state
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, manifest)| *manifest)
+                    .unwrap()
+            };
+            assert_eq!(manifest("alpha").map(|(_, len)| len), Some(2));
+            assert_eq!(manifest("zeta").map(|(_, len)| len), Some(1));
+            assert_eq!(manifest("empty"), None, "a folder without a manifest");
+            assert_eq!(manifest("bare"), None);
+        }
+
+        #[test]
+        fn adding_editing_and_removing_a_theme_each_change_the_state() {
+            let tmp = TempDir::new();
+            tmp.write("one/theme.toml", "1");
+            let start = folder_state(Some(tmp.path()));
+            assert_eq!(
+                start,
+                folder_state(Some(tmp.path())),
+                "stable when nothing happens"
+            );
+
+            tmp.write("two/theme.toml", "2");
+            let added = folder_state(Some(tmp.path()));
+            assert_ne!(added, start);
+
+            tmp.write("one/theme.toml", "edited, and longer");
+            let edited = folder_state(Some(tmp.path()));
+            assert_ne!(edited, added);
+
+            std::fs::remove_dir_all(tmp.path().join("two")).unwrap();
+            let removed = folder_state(Some(tmp.path()));
+            assert_ne!(removed, edited);
+            assert_eq!(names(&removed), ["one"]);
+        }
+
+        #[test]
+        fn only_so_many_folders_are_looked_at() {
+            let tmp = TempDir::new();
+            for n in 0..MAX_WATCHED_FOLDERS + 5 {
+                std::fs::create_dir_all(tmp.path().join(format!("theme-{n}"))).unwrap();
+            }
+            assert_eq!(folder_state(Some(tmp.path())).len(), MAX_WATCHED_FOLDERS);
+        }
     }
 }
