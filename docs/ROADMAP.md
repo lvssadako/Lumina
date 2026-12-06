@@ -171,6 +171,11 @@ the session tier only behind its opt-in.
       bounded cache; Settings, "Pictures" turns it off
       (`lumina-net::PictureClient`, `lumina-app::pictures`). **Never run
       against Discord.**
+- [x] Replies: a line above the message says whom it replies to and what that
+      said (the first line, shortened), or that the message is not available.
+      Only what Discord sends with the reply is read: no chain of replies is
+      followed and nothing is fetched (`lumina-discord::Reply`,
+      `lumina-app::body`)
 - [x] Link cards (what Discord calls embeds) drawn as cards: provider, author,
       title (a link that asks first), description with its markup, fields,
       footer and the colour of the edge, every part bounded and read loosely so

@@ -40,6 +40,34 @@ pub(crate) struct Body {
     pub(crate) extras: Vec<String>,
     /// The cards Discord made from links, with what they say.
     pub(crate) cards: Vec<Card>,
+    /// A line for a reply, to be drawn above it: whom it replies to and what
+    /// that said, or that the message is not available.
+    pub(crate) reply: Option<String>,
+}
+
+/// The most characters of the message replied to that are shown.
+const MAX_REPLY_CHARS: usize = 90;
+
+/// The line above a reply, if `message` is one.
+fn reply_line(message: &Message, lookup: &Lookup<'_>) -> Option<String> {
+    let Some(reply) = &message.reply else {
+        // A reply to a message that was deleted, or that Discord did not send.
+        return (message.kind == 19)
+            .then(|| "Replying to a message that is not available".to_owned());
+    };
+    let name = reply.author.display_name();
+    let said = readable(&reply.content, &message.mentions, lookup);
+    // What a reply shows is the first line that says something, short.
+    let first = said.lines().map(str::trim).find(|line| !line.is_empty());
+    Some(match first {
+        Some(line) if line.chars().count() > MAX_REPLY_CHARS => {
+            let kept: String = line.chars().take(MAX_REPLY_CHARS - 1).collect();
+            format!("Replying to {name}: {kept}\u{2026}")
+        }
+        Some(line) => format!("Replying to {name}: {line}"),
+        None if reply.has_files => format!("Replying to {name}: (a file)"),
+        None => format!("Replying to {name}"),
+    })
 }
 
 /// A card Discord made from a link, ready to draw: its texts written as words.
@@ -97,6 +125,7 @@ pub(crate) fn body(message: &Message, lookup: &Lookup<'_>) -> Body {
             edited: false,
             extras: Vec::new(),
             cards: Vec::new(),
+            reply: None,
         };
     }
     let mut extras: Vec<String> = message
@@ -135,6 +164,7 @@ pub(crate) fn body(message: &Message, lookup: &Lookup<'_>) -> Body {
         edited: message.edited.is_some(),
         extras,
         cards,
+        reply: reply_line(message, lookup),
     }
 }
 
@@ -277,6 +307,7 @@ mod tests {
                 edited: false,
                 extras: Vec::new(),
                 cards: Vec::new(),
+                reply: None,
             }
         );
     }
@@ -355,6 +386,58 @@ mod tests {
             assert_eq!(card.link, None, "{card:?}");
         }
         assert_eq!(shown.extras, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_reply_says_whom_it_replies_to_and_what_that_said() {
+        let reply_to = |kind: u8, original: &str| {
+            body_of(&message(|text| {
+                text.replace(r#""type":0"#, &format!(r#""type":{kind}"#))
+                    .replace(
+                        r#""embeds":[]"#,
+                        &format!(r#""embeds":[],"referenced_message":{original}"#),
+                    )
+            }))
+            .reply
+        };
+        let by = |content: &str, files: &str| {
+            format!(
+                r#"{{"author":{{"id":"5","username":"cy","global_name":"Cy"}},
+                    "content":{content:?},"attachments":{files}}}"#
+            )
+        };
+        assert_eq!(
+            reply_to(19, &by("the original", "[]")).as_deref(),
+            Some("Replying to Cy: the original")
+        );
+        // Mentions are words; only the first line that says something is used.
+        assert_eq!(
+            reply_to(19, &by("\n\n  <#77> first \nsecond", "[]")).as_deref(),
+            Some("Replying to Cy: #general first")
+        );
+        let long = "w".repeat(MAX_REPLY_CHARS * 2);
+        let shown = reply_to(19, &by(&long, "[]")).unwrap();
+        assert_eq!(
+            shown.chars().count(),
+            "Replying to Cy: ".len() + MAX_REPLY_CHARS
+        );
+        assert!(shown.ends_with('\u{2026}'));
+        assert_eq!(
+            reply_to(19, &by("", r#"[{"filename":"a"}]"#)).as_deref(),
+            Some("Replying to Cy: (a file)")
+        );
+        assert_eq!(
+            reply_to(19, &by("  ", "[]")).as_deref(),
+            Some("Replying to Cy")
+        );
+        // Gone: said for a reply, nothing for anything else.
+        assert_eq!(
+            reply_to(19, "null").as_deref(),
+            Some("Replying to a message that is not available")
+        );
+        assert_eq!(reply_to(0, "null"), None);
+        // Not a reply, and no line.
+        assert_eq!(body_of(&message(|text| text)).reply, None);
     }
 
     #[test]

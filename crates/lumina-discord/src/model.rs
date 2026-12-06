@@ -248,6 +248,55 @@ pub struct Message {
     /// The cards Discord made from links in it. At most [`MAX_SHOWN`] are kept.
     #[serde(default, deserialize_with = "bounded")]
     pub embeds: Vec<Embed>,
+    /// The message it replies to, if it is a reply and Discord says which. A
+    /// reply to a message that is gone (kind 19 without this) has none.
+    #[serde(default, rename = "referenced_message", deserialize_with = "reply_to")]
+    pub reply: Option<Reply>,
+}
+
+/// The message another one replies to: only what a line above the reply needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reply {
+    /// Who wrote it.
+    pub author: User,
+    /// What it said, at most 200 characters. May be empty.
+    pub content: String,
+    /// Whether it had files attached.
+    pub has_files: bool,
+}
+
+/// The message a reply points to, if Discord sent it and it can be read. Its own
+/// reply and anything else in it are not read, so that a chain of replies is
+/// not followed.
+fn reply_to<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Reply>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Files {
+        List(Vec<serde::de::IgnoredAny>),
+        Other(serde::de::IgnoredAny),
+    }
+    #[derive(Deserialize)]
+    struct Raw {
+        author: User,
+        #[serde(default, deserialize_with = "short_text")]
+        content: Option<String>,
+        #[serde(default)]
+        attachments: Option<Files>,
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Quoted {
+        Message(Raw),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Option::<Quoted>::deserialize(deserializer)? {
+        Some(Quoted::Message(raw)) => Some(Reply {
+            author: raw.author,
+            content: raw.content.unwrap_or_default(),
+            has_files: matches!(raw.attachments, Some(Files::List(files)) if !files.is_empty()),
+        }),
+        _ => None,
+    })
 }
 
 /// The most attachments and embeds of one message that are kept: Discord allows
@@ -1441,6 +1490,56 @@ mod tests {
     fn an_attachment_needs_a_name() {
         let text = MESSAGE.replace(r#""attachments":[]"#, r#""attachments":[{"size":1}]"#);
         assert!(serde_json::from_str::<Message>(&text).is_err());
+    }
+
+    #[test]
+    fn a_reply_says_what_it_replies_to() {
+        let reply = |json: &str| {
+            let text = MESSAGE.replace(r#""type":0"#, r#""type":19"#).replace(
+                r#""embeds":[]"#,
+                &format!(r#""embeds":[],"referenced_message":{json}"#),
+            );
+            serde_json::from_str::<Message>(&text).map(|message| message.reply)
+        };
+        let seen = reply(
+            r#"{"id":"9","author":{"id":"5","username":"cy","global_name":"Cy"},
+                "content":"original","attachments":[{"filename":"a"}],
+                "referenced_message":{"id":"8","author":{"id":"6","username":"x"}}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(seen.author.display_name(), "Cy");
+        assert_eq!(seen.content, "original");
+        assert!(seen.has_files);
+        let plain = reply(r#"{"author":{"id":"5","username":"cy"},"content":"hi"}"#)
+            .unwrap()
+            .unwrap();
+        assert!(!plain.has_files);
+        // A message that is gone, or that cannot be read, is no reply: the
+        // message itself is still read.
+        for json in [
+            "null",
+            "1",
+            r#""text""#,
+            r#"{"content":"no author"}"#,
+            r#"{"author":5,"content":"odd author"}"#,
+            r#"{"author":{"id":"0","username":"zero id"}}"#,
+        ] {
+            assert_eq!(reply(json).unwrap(), None, "{json}");
+        }
+        let long = format!(
+            r#"{{"author":{{"id":"5","username":"cy"}},"content":"{}","attachments":"odd"}}"#,
+            "y".repeat(MAX_LABEL_CHARS * 3)
+        );
+        let cut = reply(&long).unwrap().unwrap();
+        assert_eq!(cut.content.chars().count(), MAX_LABEL_CHARS);
+        assert!(!cut.has_files);
+    }
+
+    #[test]
+    fn a_message_that_is_not_a_reply_has_none() {
+        let message: Message = serde_json::from_str(MESSAGE).unwrap();
+        assert_eq!(message.reply, None);
     }
 
     #[test]

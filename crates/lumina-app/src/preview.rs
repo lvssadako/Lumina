@@ -11,7 +11,7 @@
 #[cfg(test)]
 use lumina_discord::State;
 use lumina_discord::{
-    Channel, ChannelKind, Embed, Guild, Message, Snowflake, Timestamp, User,
+    Channel, ChannelKind, Embed, Guild, Message, Reply, Snowflake, Timestamp, User,
     gateway::{Event, Ready},
 };
 
@@ -91,6 +91,8 @@ struct Line {
     mentions_you: bool,
     /// The card Discord would have made from the link in it, if there is one.
     card: Option<Card>,
+    /// Who and what it replies to, if it is a reply.
+    reply: Option<(&'static str, &'static str)>,
 }
 
 /// A made-up link card.
@@ -115,10 +117,17 @@ const fn line(
         text,
         mentions_you,
         card: None,
+        reply: None,
     }
 }
 
 impl Line {
+    /// The same line as a reply to what `author` said.
+    const fn replying_to(mut self, author: &'static str, text: &'static str) -> Self {
+        self.reply = Some((author, text));
+        self
+    }
+
     /// The same line with a card under it.
     const fn with_card(mut self, card: Card) -> Self {
         self.card = Some(card);
@@ -180,7 +189,10 @@ const SHOWCASE: [Line; 5] = [
         "Finished my first theme: deep blues with a warm accent.",
         false,
     ),
-    line("Tobias", 1496, "Nice. How did you pick the accent?", false),
+    line("Tobias", 1496, "Nice. How did you pick the accent?", false).replying_to(
+        "Ana",
+        "Finished my first theme: deep blues with a warm accent.",
+    ),
     line(
         "Ana",
         1494,
@@ -343,11 +355,14 @@ pub(crate) fn events(now: Timestamp) -> Vec<Event> {
         for room in &ROOMS {
             for (count, line) in lines(room.number).iter().enumerate() {
                 let number = server * 1_000_000 + room.number * 1_000 + count as u64 + 1;
-                let (author, author_number) = PEOPLE
-                    .iter()
-                    .copied()
-                    .find(|(name, _)| *name == line.author)
-                    .unwrap_or(("Mira", 1001));
+                let person = |name: &str| {
+                    PEOPLE
+                        .iter()
+                        .copied()
+                        .find(|(known, _)| *known == name)
+                        .unwrap_or(("Mira", 1001))
+                };
+                let (author, author_number) = person(line.author);
                 events.push(Event::MessageCreate(Box::new(Message {
                     id: id(number),
                     channel_id: id(channel_number(server, room.number)),
@@ -363,8 +378,16 @@ pub(crate) fn events(now: Timestamp) -> Vec<Event> {
                         Vec::new()
                     },
                     mention_everyone: false,
-                    kind: 0,
+                    kind: if line.reply.is_some() { 19 } else { 0 },
                     edited: None,
+                    reply: line.reply.map(|(name, text)| {
+                        let (name, number) = person(name);
+                        Reply {
+                            author: user(name, number),
+                            content: text.to_owned(),
+                            has_files: false,
+                        }
+                    }),
                     attachments: Vec::new(),
                     embeds: line
                         .card
@@ -535,6 +558,12 @@ mod tests {
                 message.content
             );
         }
+        // A reply, to see how one looks: to someone who said it.
+        assert!(
+            all.iter()
+                .any(|m| m.kind == 19 && m.reply.as_ref().is_some_and(|r| !r.content.is_empty())),
+            "a reply"
+        );
         // A link card, to see how one looks: it has words, and a title that
         // leads to a web address.
         let cards: Vec<&lumina_discord::Embed> =

@@ -968,7 +968,11 @@ fn message_row<'a>(
     if shown.edited {
         who = who.push(text("(edited)").size(11).color(look.muted()));
     }
-    let mut body = column![who].spacing(2).width(Length::Fill);
+    let mut body = column![].spacing(2).width(Length::Fill);
+    if let Some(line) = shown.reply {
+        body = body.push(text(line).size(12).color(look.muted()));
+    }
+    body = body.push(who);
     if shown.note {
         // What the system wrote is told apart from what people say.
         body = body.push(text(shown.text).size(13).color(look.muted()));
