@@ -17,7 +17,11 @@ Discord Inc.
 | **Official** (the default) | You sign in with Discord's own login page in your browser (`OAuth2`), and Lumina asks for two permissions only: to know who you are (`identify`) and which servers you are in (`guilds`). | The normal risk of authorising an application. |
 | **Session** (opt-in) | Signs in as you, with the same kind of connection Discord's own apps use, so Lumina can behave like a full chat client. | **Real.** See the notice below. |
 
-A fresh install is always on the official tier. The official tier cannot show
+A fresh install is always on the official tier. After you sign in, Lumina keeps
+the sign-in (not your password, which it never sees) in your operating system's
+credential store so that you do not have to sign in at every start. Settings,
+Account has a "Keep me signed in" box (on by default): turning it off removes
+what was kept at once, and signing out removes it too. The official tier cannot show
 your chat the way Discord's own app does: with those two permissions Lumina
 sees your name and your list of servers, not their channels or messages,
 because Discord does not give those to an application over `OAuth2`. What it

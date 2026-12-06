@@ -97,9 +97,14 @@ the session tier only behind its opt-in.
       the account and the servers: no channels or messages with this tier.
       Disabled, with the reason, while the application is not registered
       (`lumina-app::account`)
-- [ ] The credential store backed by the operating system's, so the refresh
-      token survives a restart and the user does not sign in at every start
-      (today the token lives in memory only)
+- [x] The credential store backed by the operating system's (Credential
+      Manager, Keychain, Secret Service), so the refresh token survives a
+      restart and the user does not sign in at every start. The user can turn
+      it off in Settings ("Keep me signed in", on by default), which removes
+      what was kept; signing out removes it too. Every refresh token Discord
+      grants is kept at once, because each is good once. Tested with fakes and
+      the `keyring-core` mock; **not yet run against the real Windows, macOS or
+      Linux stores** (`lumina-app::{os_store, keep}`)
 - [x] Gateway connection: the loop that drives `Link` over a socket, with
       capped backoff (`lumina-discord::connection`), and the WebSocket transport
       (`lumina-net`), tested on the loopback address. Not yet run against

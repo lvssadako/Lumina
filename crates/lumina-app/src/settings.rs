@@ -1,7 +1,8 @@
 //! The choices that survive a restart.
 //!
-//! Today that is the theme the user picked. The file is `settings.toml` in the
-//! folder [`paths::user_config_dir`](crate::paths::user_config_dir) finds.
+//! The theme the user picked, and two choices about the Discord sign-in: whether
+//! to keep it between runs, and whether one is kept. The file is `settings.toml`
+//! in the folder [`paths::user_config_dir`](crate::paths::user_config_dir) finds.
 //!
 //! Like every file Lumina reads, it is **untrusted input**: it is size-limited,
 //! strictly parsed (`deny_unknown_fields`), versioned (`schema`) and the theme
@@ -10,7 +11,8 @@
 //! by the defaults: it must never stop the application from starting.
 //!
 //! Nothing secret belongs here. Credentials go to the operating system's
-//! credential store, never to a plain file.
+//! credential store, never to a plain file: the note that one is kept is only a
+//! yes or no, so that Lumina does not go and ask the store when it is not.
 
 use std::{
     fs,
@@ -70,6 +72,14 @@ pub(crate) struct Settings {
     /// The theme chosen in Settings, by id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     theme: Option<ExtensionId>,
+    /// `Some(false)` if the user asked not to be kept signed in. Absent means
+    /// the default, which is to keep the sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_signed_in: Option<bool>,
+    /// `Some(true)` while a sign-in is kept in the credential store. Absent
+    /// means none is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    saved_sign_in: Option<bool>,
 }
 
 impl Default for Settings {
@@ -77,6 +87,8 @@ impl Default for Settings {
         Self {
             schema: SCHEMA,
             theme: None,
+            keep_signed_in: None,
+            saved_sign_in: None,
         }
     }
 }
@@ -93,6 +105,37 @@ impl Settings {
             return false;
         }
         self.theme = Some(theme.clone());
+        true
+    }
+
+    /// Whether a sign-in is to be kept between runs. Yes unless the user said no.
+    pub(crate) fn keep_signed_in(&self) -> bool {
+        self.keep_signed_in.unwrap_or(true)
+    }
+
+    /// Remembers the choice of [`keep_signed_in`](Self::keep_signed_in).
+    /// Returns `false` if it did not change.
+    pub(crate) fn set_keep_signed_in(&mut self, keep: bool) -> bool {
+        if self.keep_signed_in() == keep {
+            return false;
+        }
+        self.keep_signed_in = (!keep).then_some(false);
+        true
+    }
+
+    /// Whether a sign-in was kept in the credential store, as far as Lumina
+    /// knows.
+    pub(crate) fn has_saved_sign_in(&self) -> bool {
+        self.saved_sign_in.unwrap_or(false)
+    }
+
+    /// Notes whether a sign-in is kept. Returns `false` if that is what was
+    /// already noted.
+    pub(crate) fn set_saved_sign_in(&mut self, saved: bool) -> bool {
+        if self.has_saved_sign_in() == saved {
+            return false;
+        }
+        self.saved_sign_in = saved.then_some(true);
         true
     }
 
@@ -197,6 +240,53 @@ mod tests {
         let settings = Settings::load(&tmp.path().join("settings.toml")).unwrap();
         assert_eq!(settings, Settings::default());
         assert_eq!(settings.theme(), None);
+    }
+
+    #[test]
+    fn a_sign_in_is_kept_unless_the_user_says_otherwise_and_none_is_saved_at_first() {
+        let settings = Settings::default();
+        assert!(settings.keep_signed_in());
+        assert!(!settings.has_saved_sign_in());
+    }
+
+    #[test]
+    fn the_sign_in_choices_change_report_it_and_survive_a_restart() {
+        let tmp = TempDir::new();
+        let path = tmp.path().join("settings.toml");
+        let mut settings = Settings::default();
+        assert!(!settings.set_keep_signed_in(true), "already so");
+        assert!(settings.set_keep_signed_in(false));
+        assert!(!settings.set_keep_signed_in(false));
+        assert!(settings.set_saved_sign_in(true));
+        assert!(!settings.set_saved_sign_in(true));
+        settings.save(&path).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "schema = 1\nkeep_signed_in = false\nsaved_sign_in = true\n"
+        );
+
+        let mut loaded = Settings::load(&path).unwrap();
+        assert!(!loaded.keep_signed_in());
+        assert!(loaded.has_saved_sign_in());
+        // Going back to the defaults leaves the file as small as it was.
+        assert!(loaded.set_keep_signed_in(true));
+        assert!(loaded.set_saved_sign_in(false));
+        assert_eq!(loaded, Settings::default());
+    }
+
+    #[test]
+    fn the_sign_in_choices_are_only_yes_or_no() {
+        let tmp = TempDir::new();
+        let path = file(&tmp, "schema = 1\nkeep_signed_in = \"maybe\"\n");
+        assert!(matches!(
+            Settings::load(&path),
+            Err(SettingsError::Invalid { .. })
+        ));
+        let path = file(&tmp, "schema = 1\nsaved_sign_in = 1\n");
+        assert!(matches!(
+            Settings::load(&path),
+            Err(SettingsError::Invalid { .. })
+        ));
     }
 
     #[test]

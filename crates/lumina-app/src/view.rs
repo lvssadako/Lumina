@@ -7,7 +7,9 @@ use iced::{
     Alignment, Background, Border, ContentFit, Element, Font, Length, Padding,
     border::Radius,
     font::Weight,
-    widget::{button, column, container, image, row, scrollable, space, stack, text, text_input},
+    widget::{
+        button, checkbox, column, container, image, row, scrollable, space, stack, text, text_input,
+    },
 };
 use lumina_discord::{Access, Message as Chat, Snowflake, Timestamp};
 use lumina_theme::{InstalledTheme, Scheme};
@@ -748,6 +750,33 @@ fn servers_label(count: usize) -> String {
     }
 }
 
+/// "Keep me signed in", and what is known about whether that works.
+fn keep_controls(app: &App) -> Element<'_, Message> {
+    let look = app.look();
+    let problem = app.vault_problem();
+    let toggle = checkbox(app.keep_signed_in() && problem.is_none())
+        .label("Keep me signed in on this computer")
+        .on_toggle_maybe(problem.is_none().then_some(Message::KeepToggled));
+    let mut controls = column![toggle].spacing(4);
+    controls = controls.push(
+        text(match problem {
+            Some(why) => format!(
+                "Lumina cannot keep you signed in here ({why}), so you will sign in again \
+                 each time it starts."
+            ),
+            None => "The sign-in is kept in your system's credential store, never in a \
+                     file. Turning this off removes it."
+                .to_owned(),
+        })
+        .size(12)
+        .color(look.muted()),
+    );
+    if let Some(trouble) = app.keep_problem() {
+        controls = controls.push(text(trouble).size(12).color(look.warning()));
+    }
+    controls.into()
+}
+
 /// Signing in to Discord, and out.
 fn account_section(app: &App) -> Element<'_, Message> {
     let look = app.look();
@@ -769,10 +798,19 @@ fn account_section(app: &App) -> Element<'_, Message> {
                 .push(muted(format!(
                     "You are in {}. Lumina signed in with Discord's official APIs, which \
                      show who you are and which servers you are in, and nothing inside \
-                     them: no channels, no messages. Lumina does not remember the sign-in, \
-                     so you will sign in again the next time it starts.",
+                     them: no channels, no messages.",
                     servers_label(app.shell().servers().len())
                 )))
+                .push(muted(
+                    if app.has_saved_sign_in() {
+                        "You stay signed in on this computer until you sign out."
+                    } else {
+                        "Lumina is not keeping this sign-in: you will sign in again the \
+                         next time it starts."
+                    }
+                    .to_owned(),
+                ))
+                .push(keep_controls(app))
                 .push(action(
                     "Sign out",
                     Some(Message::SignOutPressed),
@@ -801,6 +839,9 @@ fn account_section(app: &App) -> Element<'_, Message> {
         SignIn::Working => {
             section = section.push(text("Signing in…").size(15));
         }
+        SignIn::Restoring => {
+            section = section.push(text("Signing you back in…").size(15));
+        }
         SignIn::Stopping => {
             section = section.push(text("Cancelling…").size(15));
         }
@@ -819,6 +860,9 @@ fn account_section(app: &App) -> Element<'_, Message> {
             ));
             if let SignIn::Failed(problem) = sign_in {
                 section = section.push(text(problem).size(13).color(look.danger()));
+            }
+            if account::available() {
+                section = section.push(keep_controls(app));
             }
             section = section.push(action(
                 "Sign in with Discord",

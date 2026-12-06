@@ -9,9 +9,12 @@
 
 mod account;
 mod app;
+mod blocking;
 mod import;
+mod keep;
 mod keys;
 mod look;
+mod os_store;
 mod paths;
 mod preview;
 mod settings;

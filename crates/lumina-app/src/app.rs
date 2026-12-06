@@ -11,16 +11,16 @@ use iced::{
 };
 use lumina_core::ExtensionId;
 use lumina_discord::{
-    Access, Change, CredentialStore, MemoryStore, Snowflake, State, Timestamp, Token,
-    gateway::Event as GatewayEvent, oauth,
+    Change, Snowflake, State, Timestamp, Token, gateway::Event as GatewayEvent, oauth,
 };
 use lumina_theme::{
     Backdrop, Color, Effects, InstalledTheme, Palette, Reload, Scheme, ThemeCatalog, ThemeReloader,
 };
 
 use crate::{
-    account::{self, Account, Next, Progress, SignIn},
+    account::{self, Account, How, Next, Progress, SignIn},
     import::{ImportForm, Request},
+    keep::{self, Keeper, Opened, Vault},
     keys::{self, Shortcut, Step},
     look::Look,
     paths, preview,
@@ -149,10 +149,14 @@ pub(crate) struct App {
     shell: Shell,
     /// Whether the user is signed in to Discord, and the sign-in under way.
     sign_in: SignIn,
-    /// Where the token that ends the grant waits until the user signs out. In
-    /// memory only: it is lost when Lumina closes, and the user signs in again.
-    /// (The operating system's credential store is not built yet.)
-    credentials: MemoryStore,
+    /// The operating system's credential store, once opened: `None` while it
+    /// is being opened, `Err` with words if the system has none.
+    vault: Option<Opened>,
+    /// The token that ends the grant, kept in memory until the user signs out.
+    grant: Option<Token>,
+    /// Why the sign-in could not be kept for next time, or why a kept one could
+    /// not be removed.
+    keep_problem: Option<String>,
     /// The theme the user chose, which may still be being prepared.
     active: Option<ExtensionId>,
     /// The theme being prepared in the background, if any.
@@ -211,9 +215,16 @@ pub(crate) enum Message {
     CopyAddress,
     /// The user asked to sign out.
     SignOutPressed,
-    /// Discord was asked to end the grant of a sign-in: `Err` has the words to
-    /// tell the user.
+    /// Discord was asked to end the grant of a sign-in and the kept token was
+    /// removed: `Err` has the words to tell the user.
     Revoked(Result<(), String>),
+    /// The credential store of the system was opened, or could not be.
+    VaultOpened(Opened),
+    /// The user chose whether to stay signed in on this computer.
+    KeepToggled(bool),
+    /// The kept sign-in was removed because the user chose not to keep it:
+    /// `Err` has the words to tell the user.
+    Forgotten(Result<(), String>),
     /// A key was pressed that means something.
     Shortcut(Shortcut),
 }
@@ -249,7 +260,10 @@ impl App {
         app.settings = settings;
         app.settings_file = settings_file;
         app.watch_active();
-        (app, task)
+        // Opening the store can take a while; a kept sign-in is restored when
+        // it is open.
+        let opening = Task::future(async { Message::VaultOpened(keep::open().await) });
+        (app, Task::batch([task, opening]))
     }
 
     /// The state for `catalog`, starting on `active`, with no servers yet.
@@ -270,7 +284,9 @@ impl App {
             data: State::default(),
             shell: Shell::new(),
             sign_in: SignIn::default(),
-            credentials: MemoryStore::default(),
+            vault: None,
+            grant: None,
+            keep_problem: None,
             switching: active.clone(),
             active,
             look,
@@ -304,7 +320,7 @@ impl App {
             Message::ImportSubmitted => return self.start_import(),
             Message::Imported(result) => return self.finish_import(result),
             Message::CheckFiles => return self.check_files(),
-            Message::SignInPressed => return self.start_sign_in(oauth::client_id()),
+            Message::SignInPressed => return self.sign_in_pressed(oauth::client_id()),
             Message::SignInCancelled => self.sign_in.cancel(),
             Message::SignInProgress(progress) => return self.sign_in_progress(progress),
             Message::CopyAddress => {
@@ -314,6 +330,9 @@ impl App {
             }
             Message::SignOutPressed => return self.sign_out(),
             Message::Revoked(result) => self.revoked(result),
+            Message::VaultOpened(opened) => return self.vault_opened(opened, oauth::client_id()),
+            Message::KeepToggled(keep) => return self.keep_toggled(keep),
+            Message::Forgotten(result) => self.forgotten(result),
             Message::Shortcut(shortcut) => return self.run_shortcut(shortcut),
             Message::FileDropped(file) => {
                 let _ = self.shell.open(Page::Settings);
@@ -345,9 +364,25 @@ impl App {
         preview::mark_unread(&mut self.shell);
     }
 
+    /// What to do with the tokens a sign-in grants.
+    fn keeper(&self) -> Keeper {
+        Keeper::new(self.keeper_vault(), self.settings.keep_signed_in())
+    }
+
+    /// The user pressed "Sign in": with the kept sign-in if there is one, else
+    /// in the browser.
+    fn sign_in_pressed(&mut self, client: Option<Snowflake>) -> Task<Message> {
+        let how = if self.settings.keep_signed_in() && self.settings.has_saved_sign_in() {
+            How::FromSaved
+        } else {
+            How::InBrowser
+        };
+        self.start_sign_in(client, how)
+    }
+
     /// Starts signing in as the application `client` registered with Discord,
     /// if there is one.
-    fn start_sign_in(&mut self, client: Option<Snowflake>) -> Task<Message> {
+    fn start_sign_in(&mut self, client: Option<Snowflake>, how: How) -> Task<Message> {
         let Some(client) = client else {
             self.sign_in.fail(
                 "Signing in is not available yet: the application that Discord needs for it \
@@ -355,26 +390,80 @@ impl App {
             );
             return Task::none();
         };
-        let Some(cancel) = self.sign_in.begin() else {
+        let cancel = match how {
+            How::InBrowser => self.sign_in.begin(),
+            How::FromSaved => self
+                .sign_in
+                .begin_restore()
+                .then(lumina_discord::connection::Cancel::new),
+        };
+        let Some(cancel) = cancel else {
             return Task::none();
         };
+        self.keep_problem = None;
+        let keeper = self.keeper();
         // The thread starts when the stream is first read, which is when the
         // window runs this task.
         Task::run(
-            stream::once(async move { account::start(client, cancel) }).flatten(),
+            stream::once(async move { account::start(client, cancel, how, keeper) }).flatten(),
             Message::SignInProgress,
         )
     }
 
+    /// The credential store is open (or there is none): if the last run kept a
+    /// sign-in, signs in with it.
+    fn vault_opened(&mut self, opened: Opened, client: Option<Snowflake>) -> Task<Message> {
+        let usable = opened.0.is_ok();
+        self.vault = Some(opened);
+        let restorable =
+            self.settings.keep_signed_in() && self.settings.has_saved_sign_in() && usable;
+        if restorable && client.is_some() {
+            self.start_sign_in(client, How::FromSaved)
+        } else {
+            Task::none()
+        }
+    }
+
+    /// The user chose whether to stay signed in. Choosing not to removes what
+    /// was kept at once; choosing to stay takes effect at the next sign-in.
+    fn keep_toggled(&mut self, keep: bool) -> Task<Message> {
+        if self.settings.set_keep_signed_in(keep) {
+            self.save_settings("the choice to stay signed in");
+        }
+        if keep {
+            return Task::none();
+        }
+        if self.settings.set_saved_sign_in(false) {
+            self.save_settings("that no sign-in is kept");
+        }
+        let keeper = self.keeper();
+        Task::future(async move { Message::Forgotten(account::forget_saved(keeper).await) })
+    }
+
+    /// Takes in how removing the kept sign-in went.
+    fn forgotten(&mut self, result: Result<(), String>) {
+        self.keep_problem = result.err();
+    }
+
     /// Takes in what the sign-in under way reported.
     fn sign_in_progress(&mut self, progress: Progress) -> Task<Message> {
+        match &progress {
+            Progress::NotKept(words) => self.keep_problem = Some(words.clone()),
+            // A kept sign-in that is gone or no longer good is not kept.
+            Progress::Finished(Err(account::Stop::Expired | account::Stop::NothingSaved))
+                if self.settings.set_saved_sign_in(false) =>
+            {
+                self.save_settings("that no sign-in is kept");
+            }
+            _ => {}
+        }
         match self.sign_in.progress(progress) {
             Next::Nothing => Task::none(),
             Next::SignIn(account) => {
                 self.signed_in(*account);
                 Task::none()
             }
-            Next::Revoke(token) => revoke_in_background(token),
+            Next::Revoke(token) => self.end_grant(token),
         }
     }
 
@@ -385,13 +474,15 @@ impl App {
             guilds,
             revocable,
         } = account;
-        if let Err(error) = self.credentials.save(Access::Official, &revocable) {
-            tracing::warn!(%error, "could not keep the sign-in until it ends");
-        }
         tracing::info!(
             servers = guilds.len(),
             "signed in with Discord's official APIs"
         );
+        self.grant = Some(revocable);
+        let kept = self.keeper().keeps() && self.keep_problem.is_none();
+        if self.settings.set_saved_sign_in(kept) {
+            self.save_settings("whether a sign-in is kept");
+        }
         // Nothing of the preview may stay: the places it had do not exist.
         self.shell = Shell::new();
         let _ = self.data.sign_in(user, guilds);
@@ -402,31 +493,48 @@ impl App {
     /// Signs out: forgets the account, goes back to the preview, and asks
     /// Discord to end the grant.
     fn sign_out(&mut self) -> Task<Message> {
-        self.forget_account()
-            .map_or_else(Task::none, revoke_in_background)
+        let Some(token) = self.forget_account() else {
+            return Task::none();
+        };
+        self.end_grant(token)
+    }
+
+    /// Removes the kept sign-in and asks Discord to end the grant behind
+    /// `token`, without blocking the interface.
+    fn end_grant(&mut self, token: Token) -> Task<Message> {
+        if self.settings.set_saved_sign_in(false) {
+            self.save_settings("that no sign-in is kept");
+        }
+        let Some(client) = oauth::client_id() else {
+            return Task::none();
+        };
+        // Forgetting does not depend on the wish to stay signed in: nothing
+        // may stay behind after signing out.
+        let keeper = self.keeper();
+        Task::future(
+            async move { Message::Revoked(account::sign_out(client, token, keeper).await) },
+        )
+    }
+
+    fn keeper_vault(&self) -> Option<Vault> {
+        self.vault
+            .as_ref()
+            .and_then(|opened| opened.0.as_ref().ok())
+            .cloned()
     }
 
     /// Forgets the account and brings the preview back. Gives the token that
-    /// ends the grant, if there is one; `None` if the user was not signed in.
+    /// ends the grant; `None` if the user was not signed in.
     fn forget_account(&mut self) -> Option<Token> {
         if !self.sign_in.sign_out() {
             return None;
         }
-        let token = match self.credentials.load(Access::Official) {
-            Ok(token) => token,
-            Err(error) => {
-                tracing::warn!(%error, "could not read the sign-in to end it");
-                None
-            }
-        };
-        if let Err(error) = self.credentials.forget(Access::Official) {
-            tracing::warn!(%error, "could not forget the sign-in");
-        }
+        self.keep_problem = None;
         let _ = self.data.sign_out();
         self.shell = Shell::new();
         self.start_preview(now());
         let _ = self.shell.open(Page::Settings);
-        token
+        self.grant.take()
     }
 
     /// Takes in how asking Discord to end a grant went.
@@ -643,14 +751,20 @@ impl App {
     /// The file is a few bytes, so this is written right away rather than from
     /// a task: two quick choices must not be saved in the wrong order.
     fn remember_theme(&mut self, id: &ExtensionId) {
-        if !self.settings.set_theme(id) {
-            return;
+        if self.settings.set_theme(id) {
+            self.save_settings("the theme");
         }
+    }
+
+    /// Writes the settings, if there is a place for them. `what` says what
+    /// changed, for the log if it cannot be written: the choice works for this
+    /// run either way.
+    fn save_settings(&self, what: &str) {
         let Some(path) = &self.settings_file else {
             return;
         };
         if let Err(error) = self.settings.save(path) {
-            tracing::warn!(%error, "could not remember the theme for next time");
+            tracing::warn!(%error, "could not remember {what} for next time");
         }
     }
 
@@ -691,6 +805,30 @@ impl App {
     /// Whether the user is signed in to Discord, and the sign-in under way.
     pub(crate) const fn sign_in(&self) -> &SignIn {
         &self.sign_in
+    }
+
+    /// Whether the user wants to stay signed in on this computer.
+    pub(crate) fn keep_signed_in(&self) -> bool {
+        self.settings.keep_signed_in()
+    }
+
+    /// Whether a sign-in is kept in the credential store, as far as is known.
+    pub(crate) fn has_saved_sign_in(&self) -> bool {
+        self.settings.has_saved_sign_in()
+    }
+
+    /// Why the sign-in cannot be kept between runs, if the system has no
+    /// credential store. `None` while it is being opened, too.
+    pub(crate) fn vault_problem(&self) -> Option<&str> {
+        match &self.vault {
+            Some(Opened(Err(words))) => Some(words),
+            _ => None,
+        }
+    }
+
+    /// Why the last attempt to keep or remove the sign-in failed.
+    pub(crate) fn keep_problem(&self) -> Option<&str> {
+        self.keep_problem.as_deref()
     }
 
     /// Whether what the window shows is the user's own account and not the
@@ -755,14 +893,6 @@ fn input_event(event: Event, status: event::Status) -> Option<Message> {
     }
 }
 
-/// Asks Discord to end the grant behind `token` without blocking the interface.
-fn revoke_in_background(token: Token) -> Task<Message> {
-    let Some(client) = oauth::client_id() else {
-        return Task::none();
-    };
-    Task::future(async move { Message::Revoked(account::revoke(client, token).await) })
-}
-
 /// Imports a wallpaper as a theme without blocking the interface.
 fn import_in_background(request: Request) -> Task<Message> {
     Task::future(async move { Message::Imported(request.run()) })
@@ -775,9 +905,12 @@ fn prepare_in_background(installed: &InstalledTheme) -> Task<Message> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use lumina_theme::{ThemeScan, builtin_themes, scan_themes};
 
     use super::*;
+    use crate::keep::tests::Flaky;
     use crate::test_util::TempDir;
 
     fn id(text: &str) -> ExtensionId {
@@ -1618,7 +1751,7 @@ danger = "#ff0000"
         let server = app.shell().servers()[0].id;
         let _ = app.update(Message::Open(Page::Server(server)));
         let _ = app.update(Message::Open(Page::Settings));
-        let _ = app.start_sign_in(client());
+        let _ = app.start_sign_in(client(), How::InBrowser);
         let _ = app.update(Message::SignInProgress(Progress::Finished(Ok(account(
             42,
             &[7, 8],
@@ -1633,7 +1766,7 @@ danger = "#ff0000"
     #[test]
     fn signing_in_without_a_registered_application_says_so_and_changes_nothing() {
         let mut app = app();
-        let _ = app.start_sign_in(None);
+        let _ = app.start_sign_in(None, How::InBrowser);
         assert!(
             matches!(app.sign_in(), SignIn::Failed(text) if text.contains("not been registered")),
             "{:?}",
@@ -1646,18 +1779,18 @@ danger = "#ff0000"
     #[test]
     fn starting_a_sign_in_waits_for_the_browser_and_only_one_at_a_time() {
         let mut app = app();
-        let _ = app.start_sign_in(client());
+        let _ = app.start_sign_in(client(), How::InBrowser);
         assert!(matches!(app.sign_in(), SignIn::Waiting { .. }));
         // The preview stays until the account arrives.
         assert_eq!(shown_name(&app), Some("Preview User"));
 
         // A second press neither starts another nor drops the first.
-        let _ = app.start_sign_in(client());
+        let _ = app.start_sign_in(client(), How::InBrowser);
         assert!(matches!(app.sign_in(), SignIn::Waiting { .. }));
 
         let _ = app.update(Message::SignInCancelled);
         assert!(matches!(app.sign_in(), SignIn::Stopping));
-        let _ = app.start_sign_in(client());
+        let _ = app.start_sign_in(client(), How::InBrowser);
         assert!(
             matches!(app.sign_in(), SignIn::Stopping),
             "not while the first is closing"
@@ -1699,14 +1832,16 @@ danger = "#ff0000"
         assert_eq!(shell.page(), Page::Home);
         assert!(!shell.can_go_back());
         // The token that ends the grant is kept, for signing out.
-        let kept = app.credentials.load(Access::Official).unwrap().unwrap();
-        assert_eq!(kept.expose(), "the-refresh-secret");
+        assert_eq!(
+            app.grant.as_ref().map(Token::expose),
+            Some("the-refresh-secret")
+        );
     }
 
     #[test]
     fn the_account_of_a_user_with_no_servers_is_fine() {
         let mut app = app();
-        let _ = app.start_sign_in(client());
+        let _ = app.start_sign_in(client(), How::InBrowser);
         let _ = app.update(Message::SignInProgress(Progress::Finished(Ok(account(
             42,
             &[],
@@ -1728,8 +1863,8 @@ danger = "#ff0000"
         assert!(app.shell().servers().len() > 2, "the preview is back");
         assert!(app.shell().servers().iter().any(|server| server.unread));
         assert_eq!(app.shell().page(), Page::Settings);
-        // Nothing is left to read the token from.
-        assert!(app.credentials.load(Access::Official).unwrap().is_none());
+        // Nothing is left to end the grant with.
+        assert!(app.grant.is_none());
         assert!(app.forget_account().is_none(), "only once");
     }
 
@@ -1745,7 +1880,7 @@ danger = "#ff0000"
     #[test]
     fn a_grant_that_arrives_after_cancelling_is_not_used() {
         let mut app = app();
-        let _ = app.start_sign_in(client());
+        let _ = app.start_sign_in(client(), How::InBrowser);
         let _ = app.update(Message::SignInCancelled);
         let _ = app.update(Message::SignInProgress(Progress::Finished(Ok(account(
             42,
@@ -1753,7 +1888,7 @@ danger = "#ff0000"
         )))));
         assert!(!app.is_signed_in());
         assert_eq!(shown_name(&app), Some("Preview User"));
-        assert!(app.credentials.load(Access::Official).unwrap().is_none());
+        assert!(app.grant.is_none());
     }
 
     #[test]
@@ -1765,20 +1900,20 @@ danger = "#ff0000"
         )))));
         assert!(!app.is_signed_in());
         assert_eq!(shown_name(&app), Some("Preview User"));
-        assert!(app.credentials.load(Access::Official).unwrap().is_none());
+        assert!(app.grant.is_none());
     }
 
     #[test]
     fn a_failed_sign_in_leaves_the_preview_and_says_why() {
         let mut app = app();
-        let _ = app.start_sign_in(client());
+        let _ = app.start_sign_in(client(), How::InBrowser);
         let _ = app.update(Message::SignInProgress(Progress::Finished(Err(
             account::Stop::Failed("because".to_owned()),
         ))));
         assert!(matches!(app.sign_in(), SignIn::Failed(text) if text == "because"));
         assert_eq!(shown_name(&app), Some("Preview User"));
         // And it can be tried again.
-        let _ = app.start_sign_in(client());
+        let _ = app.start_sign_in(client(), How::InBrowser);
         assert!(matches!(app.sign_in(), SignIn::Waiting { .. }));
     }
 
@@ -1805,7 +1940,7 @@ danger = "#ff0000"
 
     fn app_with_waiting_sign_in() -> App {
         let mut app = app();
-        let _ = app.start_sign_in(client());
+        let _ = app.start_sign_in(client(), How::InBrowser);
         app
     }
 
@@ -1814,9 +1949,9 @@ danger = "#ff0000"
         let mut app = app();
         let draw = |app: &App| drop(crate::view::view(app));
         draw(&app);
-        let _ = app.start_sign_in(None);
+        let _ = app.start_sign_in(None, How::InBrowser);
         draw(&app);
-        let _ = app.start_sign_in(client());
+        let _ = app.start_sign_in(client(), How::InBrowser);
         draw(&app);
         let _ = app.update(Message::SignInProgress(Progress::Address(
             "https://example.test/".to_owned(),
@@ -1836,6 +1971,255 @@ danger = "#ff0000"
         draw(&app);
         let _ = app.forget_account();
         draw(&app);
+
+        // The credential store: missing, working, and what went wrong with it.
+        let _ = app.update(Message::VaultOpened(Opened(Err("no bus".to_owned()))));
+        draw(&app);
+        let _ = app.update(Message::VaultOpened(Opened(Ok(
+            Arc::new(Flaky::default()) as Vault
+        ))));
+        let _ = app.update(Message::SignInProgress(Progress::NotKept(
+            "denied".to_owned(),
+        )));
+        draw(&app);
+        let _ = app.update(Message::KeepToggled(false));
+        draw(&app);
+        let _ = app.start_sign_in(client(), How::FromSaved);
+        draw(&app);
+    }
+
+    // Staying signed in.
+
+    /// Gives `app` a credential store that works, and the store itself.
+    fn with_vault(app: &mut App) -> Arc<Flaky> {
+        let store = Arc::new(Flaky::default());
+        app.vault = Some(Opened(Ok(Arc::clone(&store) as Vault)));
+        store
+    }
+
+    fn finish_sign_in(app: &mut App) {
+        let _ = app.update(Message::SignInProgress(Progress::Finished(Ok(account(
+            42,
+            &[7],
+        )))));
+    }
+
+    #[test]
+    fn a_sign_in_is_remembered_as_kept_when_there_is_a_store_and_the_user_wants_it() {
+        let mut app = app();
+        let _store = with_vault(&mut app);
+        let _ = app.start_sign_in(client(), How::InBrowser);
+        finish_sign_in(&mut app);
+        assert!(app.has_saved_sign_in());
+    }
+
+    #[test]
+    fn a_sign_in_is_not_remembered_as_kept_without_the_wish_a_store_or_when_keeping_failed() {
+        // The user does not want to stay signed in.
+        let mut app = app();
+        let _store = with_vault(&mut app);
+        let _ = app.update(Message::KeepToggled(false));
+        let _ = app.start_sign_in(client(), How::InBrowser);
+        finish_sign_in(&mut app);
+        assert!(!app.has_saved_sign_in());
+
+        // The system has no credential store.
+        let mut app = self::app();
+        app.vault = Some(Opened(Err("no secret service".to_owned())));
+        let _ = app.start_sign_in(client(), How::InBrowser);
+        finish_sign_in(&mut app);
+        assert!(!app.has_saved_sign_in());
+
+        // The store is still being opened.
+        let mut app = self::app();
+        let _ = app.start_sign_in(client(), How::InBrowser);
+        finish_sign_in(&mut app);
+        assert!(!app.has_saved_sign_in());
+
+        // The store said no to the token.
+        let mut app = self::app();
+        let _store = with_vault(&mut app);
+        let _ = app.start_sign_in(client(), How::InBrowser);
+        let _ = app.update(Message::SignInProgress(Progress::NotKept(
+            "denied".to_owned(),
+        )));
+        finish_sign_in(&mut app);
+        assert!(!app.has_saved_sign_in());
+        assert_eq!(app.keep_problem(), Some("denied"));
+    }
+
+    #[test]
+    fn a_new_attempt_forgets_the_last_problem_with_keeping() {
+        let mut app = app();
+        let _ = app.update(Message::SignInProgress(Progress::NotKept("x".to_owned())));
+        assert_eq!(app.keep_problem(), Some("x"));
+        let _ = app.start_sign_in(client(), How::InBrowser);
+        assert_eq!(app.keep_problem(), None);
+
+        let _ = app.update(Message::Forgotten(Err("stuck".to_owned())));
+        assert_eq!(app.keep_problem(), Some("stuck"));
+        let _ = app.update(Message::Forgotten(Ok(())));
+        assert_eq!(app.keep_problem(), None);
+    }
+
+    #[test]
+    fn a_kept_sign_in_is_restored_when_the_store_opens() {
+        let mut app = app();
+        app.settings.set_saved_sign_in(true);
+        let store = Arc::new(Flaky::default());
+        let opened = Opened(Ok(store as Vault));
+        let _ = app.vault_opened(opened, client());
+        assert!(matches!(app.sign_in(), SignIn::Restoring));
+        assert_eq!(app.vault_problem(), None);
+    }
+
+    #[test]
+    fn nothing_is_restored_without_a_kept_sign_in_a_store_the_wish_or_an_application() {
+        let usable = || Opened(Ok(Arc::new(Flaky::default()) as Vault));
+
+        // Nothing was kept: the store is not even asked.
+        let mut app = app();
+        let _ = app.vault_opened(usable(), client());
+        assert!(matches!(app.sign_in(), SignIn::Idle));
+
+        // The store is not there.
+        let mut app = self::app();
+        app.settings.set_saved_sign_in(true);
+        let _ = app.vault_opened(Opened(Err("no bus".to_owned())), client());
+        assert!(matches!(app.sign_in(), SignIn::Idle));
+        assert_eq!(app.vault_problem(), Some("no bus"));
+
+        // The user does not want it.
+        let mut app = self::app();
+        app.settings.set_saved_sign_in(true);
+        app.settings.set_keep_signed_in(false);
+        let _ = app.vault_opened(usable(), client());
+        assert!(matches!(app.sign_in(), SignIn::Idle));
+
+        // The application is not registered.
+        let mut app = self::app();
+        app.settings.set_saved_sign_in(true);
+        let _ = app.vault_opened(usable(), None);
+        assert!(matches!(app.sign_in(), SignIn::Idle));
+    }
+
+    #[test]
+    fn pressing_sign_in_uses_the_kept_sign_in_if_there_is_one_and_the_browser_if_not() {
+        let mut app = app();
+        let _ = app.sign_in_pressed(client());
+        assert!(matches!(app.sign_in(), SignIn::Waiting { .. }));
+
+        let mut app = self::app();
+        app.settings.set_saved_sign_in(true);
+        let _ = app.sign_in_pressed(client());
+        assert!(matches!(app.sign_in(), SignIn::Restoring));
+
+        // Not if the user no longer wants it kept.
+        let mut app = self::app();
+        app.settings.set_saved_sign_in(true);
+        app.settings.set_keep_signed_in(false);
+        let _ = app.sign_in_pressed(client());
+        assert!(matches!(app.sign_in(), SignIn::Waiting { .. }));
+    }
+
+    #[test]
+    fn a_kept_sign_in_that_is_gone_or_no_longer_good_is_forgotten_and_said() {
+        let mut app = app();
+        app.settings.set_saved_sign_in(true);
+        let _ = app.start_sign_in(client(), How::FromSaved);
+        let _ = app.update(Message::SignInProgress(Progress::Finished(Err(
+            account::Stop::Expired,
+        ))));
+        assert!(!app.has_saved_sign_in());
+        assert!(matches!(app.sign_in(), SignIn::Failed(text) if text == account::EXPIRED));
+
+        let mut app = self::app();
+        app.settings.set_saved_sign_in(true);
+        let _ = app.start_sign_in(client(), How::FromSaved);
+        let _ = app.update(Message::SignInProgress(Progress::Finished(Err(
+            account::Stop::NothingSaved,
+        ))));
+        assert!(!app.has_saved_sign_in());
+        assert!(matches!(app.sign_in(), SignIn::Idle));
+    }
+
+    #[test]
+    fn a_kept_sign_in_that_could_not_be_tried_stays_kept() {
+        let mut app = app();
+        app.settings.set_saved_sign_in(true);
+        let _ = app.start_sign_in(client(), How::FromSaved);
+        let _ = app.update(Message::SignInProgress(Progress::Finished(Err(
+            account::Stop::Failed("down".to_owned()),
+        ))));
+        assert!(app.has_saved_sign_in(), "the next try may work");
+    }
+
+    #[test]
+    fn a_restored_sign_in_shows_the_account_and_stays_kept() {
+        let mut app = app();
+        let _store = with_vault(&mut app);
+        app.settings.set_saved_sign_in(true);
+        let _ = app.start_sign_in(client(), How::FromSaved);
+        finish_sign_in(&mut app);
+        assert!(app.is_signed_in());
+        assert_eq!(shown_name(&app), Some("Ada"));
+        assert!(app.has_saved_sign_in());
+    }
+
+    #[test]
+    fn choosing_not_to_stay_signed_in_forgets_what_was_kept_and_is_remembered() {
+        let tmp = TempDir::new();
+        let file = tmp.path().join("settings.toml");
+        let mut app = app();
+        app.settings_file = Some(file.clone());
+        app.settings.set_saved_sign_in(true);
+        let _ = app.update(Message::KeepToggled(false));
+        assert!(!app.keep_signed_in());
+        assert!(!app.has_saved_sign_in());
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(written.contains("keep_signed_in = false"), "{written}");
+        assert!(!written.contains("saved_sign_in"), "{written}");
+
+        // And back: nothing is kept until the next sign-in.
+        let _ = app.update(Message::KeepToggled(true));
+        assert!(app.keep_signed_in());
+        assert!(!app.has_saved_sign_in());
+        assert!(
+            !std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("keep_signed_in")
+        );
+    }
+
+    #[test]
+    fn signing_out_forgets_that_a_sign_in_was_kept() {
+        let mut app = signed_in_app();
+        app.settings.set_saved_sign_in(true);
+        let _ = app.update(Message::SignOutPressed);
+        assert!(!app.has_saved_sign_in());
+        assert!(!app.is_signed_in());
+    }
+
+    #[test]
+    fn the_store_is_a_problem_only_once_it_is_known_to_be_missing() {
+        let mut app = app();
+        assert_eq!(app.vault_problem(), None, "still being opened");
+        let _ = app.update(Message::VaultOpened(Opened(Err("no bus".to_owned()))));
+        assert_eq!(app.vault_problem(), Some("no bus"));
+        let _ = app.update(Message::VaultOpened(Opened(Ok(
+            Arc::new(Flaky::default()) as Vault
+        ))));
+        assert_eq!(app.vault_problem(), None);
+    }
+
+    #[test]
+    fn the_keeper_follows_the_choice_and_the_store() {
+        let mut app = app();
+        assert!(!app.keeper().keeps(), "no store yet");
+        let _store = with_vault(&mut app);
+        assert!(app.keeper().keeps());
+        let _ = app.update(Message::KeepToggled(false));
+        assert!(!app.keeper().keeps());
     }
 
     #[test]

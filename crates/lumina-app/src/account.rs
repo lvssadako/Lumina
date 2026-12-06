@@ -4,28 +4,37 @@
 //! this module is what sits between them and the window:
 //!
 //! - [`Flow`], the order of the steps: open Discord's page, wait for the
-//!   browser to come back, trade the code for tokens, ask who the user is. The
-//!   network is behind two small traits ([`Listener`], [`Discord`]), so the
-//!   order, and what happens when a step fails, are tested with fakes.
+//!   browser to come back, trade the code for tokens, ask who the user is; or,
+//!   for a user who stayed signed in, trade the token kept by the last run for
+//!   new ones. The network is behind two small traits ([`Listener`],
+//!   [`Discord`]), so the order, and what happens when a step fails, are tested
+//!   with fakes.
 //! - [`start`], which runs a [`Flow`] on a thread of its own and reports back
-//!   as a stream of [`Progress`], so the window never waits on the network.
+//!   as a stream of [`Progress`], so the window never waits on the network or on
+//!   the credential store. The tokens Discord grants are given to the
+//!   [`Keeper`] on that thread, the moment they arrive, and never reach the
+//!   window.
 //! - [`SignIn`], what the window knows about it and may do next.
 //! - [`Stop`], the words for why a sign-in did not happen.
 //!
 //! Nothing here keeps a credential longer than it has to: the access token is
 //! used for the account request and dropped; the one token that can end the
-//! grant is handed to the caller in the [`Account`].
+//! grant is handed to the caller in the [`Account`], and the refresh token goes
+//! to the credential store only if the user asked to stay signed in.
 
 use std::future::Future;
 use std::thread;
 use std::time::Duration;
 
-use iced::futures::{Stream, StreamExt as _, channel::mpsc, channel::oneshot, stream};
+use iced::futures::{Stream, StreamExt as _, channel::mpsc, stream};
 use lumina_discord::connection::Cancel;
-use lumina_discord::oauth::{self, CallbackError, Login, Tokens};
+use lumina_discord::oauth::{self, CallbackError, Login, TokenError, Tokens};
 use lumina_discord::rest::RestError;
 use lumina_discord::{Guild, Snowflake, Token, User};
 use lumina_net::{CallbackServer, HttpError, HttpsClient, SignInError, WaitError};
+
+use crate::blocking::in_thread;
+use crate::keep::Keeper;
 
 /// How long the browser has to come back from Discord's page.
 pub(crate) const TIMEOUT: Duration = Duration::from_mins(5);
@@ -60,6 +69,9 @@ pub(crate) trait Discord {
     /// Trades the code the browser brought back for tokens.
     fn exchange(&self, login: &Login, code: &Token) -> Result<Tokens, SignInError>;
 
+    /// Trades the refresh token kept by an earlier run for new tokens.
+    fn refresh(&self, client: Snowflake, refresh: &Token) -> Result<Tokens, SignInError>;
+
     /// Who the user is and which servers they are in.
     fn account(&self, access: &Token) -> Result<(User, Vec<Guild>), SignInError>;
 
@@ -70,6 +82,10 @@ pub(crate) trait Discord {
 impl Discord for HttpsClient {
     fn exchange(&self, login: &Login, code: &Token) -> Result<Tokens, SignInError> {
         Self::exchange(self, login, code)
+    }
+
+    fn refresh(&self, client: Snowflake, refresh: &Token) -> Result<Tokens, SignInError> {
+        Self::refresh(self, client, refresh)
     }
 
     fn account(&self, access: &Token) -> Result<(User, Vec<Guild>), SignInError> {
@@ -96,6 +112,11 @@ pub(crate) struct Account {
 pub(crate) enum Stop {
     /// The user cancelled. Not a problem, so nothing to show.
     Cancelled,
+    /// A sign-in was to be restored and none is kept. Not a problem either.
+    NothingSaved,
+    /// The kept sign-in is no longer good: it expired, or the user removed
+    /// Lumina in Discord. Whatever was kept is gone.
+    Expired,
     /// Something went wrong; the text says what and is meant to be read by the
     /// user. It never holds a credential.
     Failed(String),
@@ -120,6 +141,23 @@ impl Stop {
             WaitError::Io(why) => Self::failed(format!(
                 "Lumina could not listen for the browser on this computer: {why}."
             )),
+        }
+    }
+
+    /// Why a kept sign-in could not be restored. Only Discord saying no ends
+    /// it; a network problem leaves it for the next try.
+    fn restoring(error: &SignInError) -> Self {
+        match error {
+            SignInError::Token(TokenError::Refused(_))
+            | SignInError::Rest(RestError::Unauthorized | RestError::Refused(400 | 401 | 403)) => {
+                Self::Expired
+            }
+            other => match Self::asking(other) {
+                Self::Failed(text) => Self::Failed(format!(
+                    "{text} Your saved sign-in is kept, so you can try again."
+                )),
+                stop => stop,
+            },
         }
     }
 
@@ -149,6 +187,11 @@ pub(crate) enum Progress {
     Address(String),
     /// The browser came back; the tokens are being asked for.
     Returned,
+    /// Discord granted this refresh token. Meant for the thread's [`Keeper`]
+    /// and turned into [`Progress::NotKept`] or nothing before it goes further.
+    Granted(Token),
+    /// The sign-in worked but could not be kept for next time, in these words.
+    NotKept(String),
     /// It is over.
     Finished(Result<Account, Stop>),
     /// The stream ended. Always the last item: if the sign-in is still shown as
@@ -157,32 +200,31 @@ pub(crate) enum Progress {
 }
 
 /// The order of the steps, with the pieces they use.
-pub(crate) struct Flow<'a, L, D> {
+pub(crate) struct Flow<'a, D> {
     pub client: Snowflake,
-    pub listener: &'a L,
     pub discord: &'a D,
     pub cancel: &'a Cancel,
     pub timeout: Duration,
 }
 
-impl<L: Listener, D: Discord> Flow<'_, L, D> {
+impl<D: Discord> Flow<'_, D> {
     /// Runs the sign-in. `random` must come from the operating system's random
     /// source. `open` is given the address to show the user, `say` is told how
     /// far it got.
-    pub(crate) fn run(
+    pub(crate) fn run<L: Listener>(
         &self,
+        listener: &L,
         random: [u8; 48],
         open: impl FnOnce(&str),
         mut say: impl FnMut(Progress),
     ) -> Result<Account, Stop> {
-        let login = Login::new(self.client, self.listener.port(), random)
+        let login = Login::new(self.client, listener.port(), random)
             .map_err(|error| Stop::failed(format!("The sign-in could not start: {error}.")))?;
         let address = login.url();
         say(Progress::Address(address.clone()));
         open(&address);
 
-        let code = self
-            .listener
+        let code = listener
             .wait(&login, self.timeout, self.cancel)
             .map_err(Stop::waiting)?;
         say(Progress::Returned);
@@ -191,6 +233,32 @@ impl<L: Listener, D: Discord> Flow<'_, L, D> {
             .discord
             .exchange(&login, &code)
             .map_err(|error| Stop::asking(&error))?;
+        self.finish(tokens, &mut say)
+    }
+
+    /// Signs in again with the refresh token `saved`, which Discord accepts
+    /// once: the tokens it gives back are reported at once, before anything
+    /// else is asked of them.
+    pub(crate) fn restore(
+        &self,
+        saved: &Token,
+        mut say: impl FnMut(Progress),
+    ) -> Result<Account, Stop> {
+        let tokens = self
+            .discord
+            .refresh(self.client, saved)
+            .map_err(|error| Stop::restoring(&error))?;
+        self.finish(tokens, &mut say)
+    }
+
+    /// The last step of both: reports the refresh token and asks who the user
+    /// is.
+    fn finish(&self, tokens: Tokens, say: &mut impl FnMut(Progress)) -> Result<Account, Stop> {
+        // Before the account is asked for: if that fails the refresh token must
+        // not be lost, for the one it replaces is no longer good.
+        if let Some(refresh) = &tokens.refresh {
+            say(Progress::Granted(refresh.clone()));
+        }
         let (user, guilds) = self
             .discord
             .account(&tokens.access)
@@ -203,6 +271,44 @@ impl<L: Listener, D: Discord> Flow<'_, L, D> {
     }
 }
 
+/// `say`, but for the tokens Discord grants, which are given to `keeper` and
+/// go no further: the window learns only whether they could be kept.
+fn handing_tokens_to<'a>(
+    keeper: &'a Keeper,
+    mut say: impl FnMut(Progress) + 'a,
+) -> impl FnMut(Progress) + 'a {
+    move |progress| match progress {
+        Progress::Granted(token) => {
+            if let Some(words) = keeper.granted(&token) {
+                say(Progress::NotKept(words));
+            }
+        }
+        other => say(other),
+    }
+}
+
+/// Restores the sign-in kept by an earlier run: reads it, trades it for new
+/// tokens and asks who the user is. A kept sign-in that Discord no longer
+/// accepts is removed.
+pub(crate) fn restore_saved<D: Discord>(
+    flow: &Flow<'_, D>,
+    keeper: &Keeper,
+    say: impl FnMut(Progress),
+) -> Result<Account, Stop> {
+    let saved = match keeper.saved() {
+        Ok(Some(token)) => token,
+        Ok(None) => return Err(Stop::NothingSaved),
+        Err(words) => return Err(Stop::Failed(words)),
+    };
+    let result = flow.restore(&saved, handing_tokens_to(keeper, say));
+    if matches!(result, Err(Stop::Expired)) {
+        // Nothing more to do if that fails too: the dead token is overwritten
+        // by the next sign-in, and the store said why in the log.
+        let _ = keeper.forget();
+    }
+    result
+}
+
 /// Opens `address` in the user's browser. If that is not possible the address
 /// is on screen anyway, so the failure is only logged (without the address,
 /// which holds the sign-in's `state`).
@@ -212,23 +318,42 @@ fn open_in_browser(address: &str) {
     }
 }
 
+/// How a sign-in begins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum How {
+    /// Through Discord's page in the browser.
+    InBrowser,
+    /// With the token an earlier run kept.
+    FromSaved,
+}
+
 /// Starts a sign-in as `client` on a thread of its own and reports on it.
 ///
 /// Nothing happens until the stream is polled, and the last item is always
 /// [`Progress::Ended`].
-pub(crate) fn start(client: Snowflake, cancel: Cancel) -> impl Stream<Item = Progress> + Send {
-    stream::once(async move { run_in_thread(client, cancel) })
+pub(crate) fn start(
+    client: Snowflake,
+    cancel: Cancel,
+    how: How,
+    keeper: Keeper,
+) -> impl Stream<Item = Progress> + Send {
+    stream::once(async move { run_in_thread(client, cancel, how, keeper) })
         .flatten()
         .chain(stream::once(async { Progress::Ended }))
 }
 
-fn run_in_thread(client: Snowflake, cancel: Cancel) -> impl Stream<Item = Progress> + Send {
+fn run_in_thread(
+    client: Snowflake,
+    cancel: Cancel,
+    how: How,
+    keeper: Keeper,
+) -> impl Stream<Item = Progress> + Send {
     let (sender, receiver) = mpsc::unbounded();
     let early = sender.clone();
     let spawned = thread::Builder::new()
         .name("lumina-sign-in".to_owned())
         .spawn(move || {
-            let result = run_for_real(client, &cancel, |progress| {
+            let result = run_for_real(client, &cancel, how, &keeper, |progress| {
                 // Nobody listening any more means the window is gone.
                 let _ = sender.unbounded_send(progress);
             });
@@ -246,41 +371,74 @@ fn run_in_thread(client: Snowflake, cancel: Cancel) -> impl Stream<Item = Progre
 fn run_for_real(
     client: Snowflake,
     cancel: &Cancel,
+    how: How,
+    keeper: &Keeper,
     say: impl FnMut(Progress),
 ) -> Result<Account, Stop> {
-    let listener = CallbackServer::bind()
-        .map_err(|error| Stop::failed(format!("The sign-in could not start: {error}.")))?;
-    let random = lumina_net::random_bytes::<48>().map_err(|error| {
-        Stop::failed(format!(
-            "The sign-in could not start, no secure random numbers: {error}."
-        ))
-    })?;
-    Flow {
+    let discord = HttpsClient::new();
+    let flow = Flow {
         client,
-        listener: &listener,
-        discord: &HttpsClient::new(),
+        discord: &discord,
         cancel,
         timeout: TIMEOUT,
+    };
+    match how {
+        How::InBrowser => {
+            let listener = CallbackServer::bind()
+                .map_err(|error| Stop::failed(format!("The sign-in could not start: {error}.")))?;
+            let random = lumina_net::random_bytes::<48>().map_err(|error| {
+                Stop::failed(format!(
+                    "The sign-in could not start, no secure random numbers: {error}."
+                ))
+            })?;
+            flow.run(
+                &listener,
+                random,
+                open_in_browser,
+                handing_tokens_to(keeper, say),
+            )
+        }
+        How::FromSaved => restore_saved(&flow, keeper, say),
     }
-    .run(random, open_in_browser, say)
 }
 
-/// Tells Discord that the grant behind `token` is over, off the interface
-/// thread. `Err` has words for the user.
-pub(crate) fn revoke(client: Snowflake, token: Token) -> impl Future<Output = Result<(), String>> {
-    let (sender, receiver) = oneshot::channel();
-    let spawned = thread::Builder::new()
-        .name("lumina-sign-out".to_owned())
-        .spawn(move || {
-            let _ = sender.send(revoke_with(&HttpsClient::new(), client, &token));
-        });
-    if let Err(error) = spawned {
-        tracing::warn!(%error, "cannot start the sign-out thread");
-    }
+/// Signs out: removes the kept sign-in and tells Discord to end the grant behind
+/// `token`, off the interface thread. `Err` has words for the user.
+pub(crate) fn sign_out(
+    client: Snowflake,
+    token: Token,
+    keeper: Keeper,
+) -> impl Future<Output = Result<(), String>> {
+    let work = in_thread("lumina-sign-out", move || {
+        sign_out_with(&HttpsClient::new(), &keeper, client, &token)
+    });
+    async move { work.await.unwrap_or_else(|| Err(REVOKE_FAILED.to_owned())) }
+}
+
+/// Removes the kept sign-in, off the interface thread. `Err` has words for the
+/// user.
+pub(crate) fn forget_saved(keeper: Keeper) -> impl Future<Output = Result<(), String>> {
+    let work = in_thread("lumina-forget", move || keeper.forget());
     async move {
-        receiver
-            .await
-            .unwrap_or_else(|_| Err(REVOKE_FAILED.to_owned()))
+        work.await.unwrap_or_else(|| {
+            Err("Lumina could not remove the saved sign-in from the credential store.".to_owned())
+        })
+    }
+}
+
+/// The local copy goes first: it is Lumina's to remove whatever Discord says.
+fn sign_out_with(
+    discord: &impl Discord,
+    keeper: &Keeper,
+    client: Snowflake,
+    token: &Token,
+) -> Result<(), String> {
+    let forgotten = keeper.forget();
+    let revoked = revoke_with(discord, client, token);
+    match (forgotten, revoked) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(words), Ok(())) | (Ok(()), Err(words)) => Err(words),
+        (Err(local), Err(remote)) => Err(format!("{local} {remote}")),
     }
 }
 
@@ -290,6 +448,10 @@ fn revoke_with(discord: &impl Discord, client: Snowflake, token: &Token) -> Resu
         REVOKE_FAILED.to_owned()
     })
 }
+
+/// What the user is told when the kept sign-in is no longer good.
+pub(crate) const EXPIRED: &str = "Your saved sign-in is no longer valid: it may have expired, \
+     or you removed Lumina in Discord. Sign in again.";
 
 /// What the user is told when Discord could not be asked to end the grant.
 pub(crate) const REVOKE_FAILED: &str = "You are signed out of Lumina, but Discord could not be \
@@ -310,6 +472,8 @@ pub(crate) enum SignIn {
     },
     /// The browser came back and the tokens are being asked for.
     Working,
+    /// The sign-in kept by the last run is being restored.
+    Restoring,
     /// The user cancelled and the thread is closing the listener.
     Stopping,
     /// The last try failed, in these words. Another can be started.
@@ -332,7 +496,10 @@ pub(crate) enum Next {
 impl SignIn {
     /// Whether a sign-in is under way.
     pub(crate) fn is_busy(&self) -> bool {
-        matches!(self, Self::Waiting { .. } | Self::Working | Self::Stopping)
+        matches!(
+            self,
+            Self::Waiting { .. } | Self::Working | Self::Restoring | Self::Stopping
+        )
     }
 
     /// Whether the user is signed in.
@@ -357,6 +524,16 @@ impl SignIn {
             cancel: cancel.clone(),
         };
         Some(cancel)
+    }
+
+    /// Notes that the sign-in kept by the last run is being restored. `false`
+    /// if one cannot start now.
+    pub(crate) fn begin_restore(&mut self) -> bool {
+        let can = self.can_start();
+        if can {
+            *self = Self::Restoring;
+        }
+        can
     }
 
     /// Notes that no sign-in can be started, in these words.
@@ -398,7 +575,7 @@ impl SignIn {
                 Next::Nothing
             }
             Progress::Finished(Ok(account)) => {
-                if matches!(self, Self::Waiting { .. } | Self::Working) {
+                if matches!(self, Self::Waiting { .. } | Self::Working | Self::Restoring) {
                     *self = Self::SignedIn;
                     Next::SignIn(Box::new(account))
                 } else {
@@ -414,11 +591,18 @@ impl SignIn {
                 if self.is_busy() {
                     *self = match stop {
                         Stop::Failed(text) if !matches!(self, Self::Stopping) => Self::Failed(text),
-                        Stop::Cancelled | Stop::Failed(_) => Self::Idle,
+                        Stop::Expired if !matches!(self, Self::Stopping) => {
+                            Self::Failed(EXPIRED.to_owned())
+                        }
+                        Stop::Cancelled | Stop::NothingSaved | Stop::Failed(_) | Stop::Expired => {
+                            Self::Idle
+                        }
                     };
                 }
                 Next::Nothing
             }
+            // The keeper's business, not the state's.
+            Progress::Granted(_) | Progress::NotKept(_) => Next::Nothing,
             Progress::Ended => {
                 if matches!(self, Self::Stopping) {
                     *self = Self::Idle;
@@ -442,9 +626,12 @@ impl SignIn {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
+
+    use lumina_discord::{Access, CredentialStore, StoreError};
 
     use super::*;
+    use crate::keep::{Vault, tests::Flaky};
 
     fn id(number: u64) -> Snowflake {
         Snowflake::new(number).unwrap()
@@ -526,6 +713,7 @@ mod tests {
     /// Discord, as scripted.
     struct FakeDiscord {
         exchange: Mutex<Option<Result<Tokens, SignInError>>>,
+        refresh: Mutex<Option<Result<Tokens, SignInError>>>,
         account: Mutex<Option<AccountAnswer>>,
         calls: Mutex<Vec<String>>,
         revoke_fails: bool,
@@ -535,10 +723,17 @@ mod tests {
         fn new(exchange: Result<Tokens, SignInError>, account: AccountAnswer) -> Self {
             Self {
                 exchange: Mutex::new(Some(exchange)),
+                refresh: Mutex::new(None),
                 account: Mutex::new(Some(account)),
                 calls: Mutex::new(Vec::new()),
                 revoke_fails: false,
             }
+        }
+
+        /// Discord answers a refresh with `answer`.
+        fn refreshing(self, answer: Result<Tokens, SignInError>) -> Self {
+            *self.refresh.lock().unwrap() = Some(answer);
+            self
         }
 
         fn calls(&self) -> Vec<String> {
@@ -561,6 +756,14 @@ mod tests {
                 .unwrap()
                 .push(format!("exchange {}", code.expose()));
             self.exchange.lock().unwrap().take().expect("asked once")
+        }
+
+        fn refresh(&self, _client: Snowflake, refresh: &Token) -> Result<Tokens, SignInError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("refresh {}", refresh.expose()));
+            self.refresh.lock().unwrap().take().expect("asked once")
         }
 
         fn account(&self, access: &Token) -> Result<(User, Vec<Guild>), SignInError> {
@@ -597,18 +800,19 @@ mod tests {
         let mut opened = Vec::new();
         let result = Flow {
             client: id(1_234),
-            listener: &listener,
             discord: &discord,
             cancel,
             timeout: Duration::from_secs(9),
         }
         .run(
+            &listener,
             [7; 48],
             |address| opened.push(address.to_owned()),
             |progress| {
                 said.push(match progress {
                     Progress::Address(_) => "address".to_owned(),
                     Progress::Returned => "returned".to_owned(),
+                    Progress::Granted(token) => format!("granted {}", token.expose()),
                     other => format!("{other:?}"),
                 });
             },
@@ -638,7 +842,11 @@ mod tests {
         let account = run.result.unwrap();
         assert_eq!(account.user.display_name(), "Ada");
         assert_eq!(account.guilds.len(), 2);
-        assert_eq!(run.said, ["address", "returned"]);
+        // The refresh token is reported before the account is asked for.
+        assert_eq!(
+            run.said,
+            ["address", "returned", "granted the-refresh-secret"]
+        );
         assert_eq!(
             run.discord.calls(),
             ["exchange the-code", "account the-access-secret"]
@@ -1039,5 +1247,417 @@ mod tests {
         let mut failed = SignIn::Failed("x".to_owned());
         assert!(!failed.sign_out());
         assert!(matches!(failed, SignIn::Failed(_)), "left alone");
+    }
+
+    // Staying signed in.
+
+    fn vault(store: &Arc<Flaky>) -> Vault {
+        Arc::clone(store) as Vault
+    }
+
+    fn keeper(store: &Arc<Flaky>) -> Keeper {
+        Keeper::new(Some(vault(store)), true)
+    }
+
+    fn kept(store: &Flaky) -> Option<String> {
+        store
+            .load(Access::Official)
+            .unwrap()
+            .map(|token| token.expose().to_owned())
+    }
+
+    fn tokens_for(access: &str, refresh: &str) -> Tokens {
+        Tokens {
+            access: Token::new(access),
+            refresh: Some(Token::new(refresh)),
+            expires_in: Duration::from_hours(168),
+        }
+    }
+
+    /// Restores with what `discord` says, as the thread does, and notes what the
+    /// window would hear.
+    fn restoring(
+        store: &Arc<Flaky>,
+        discord: &FakeDiscord,
+    ) -> (Result<Account, Stop>, Vec<String>) {
+        let mut heard = Vec::new();
+        let cancel = Cancel::new();
+        let flow = Flow {
+            client: id(1_234),
+            discord,
+            cancel: &cancel,
+            timeout: TIMEOUT,
+        };
+        let result = restore_saved(&flow, &keeper(store), |progress| {
+            heard.push(match progress {
+                Progress::NotKept(words) => format!("not kept: {words}"),
+                other => format!("{other:?}"),
+            });
+        });
+        (result, heard)
+    }
+
+    fn saved_in(store: &Flaky, token: &str) {
+        store.save(Access::Official, &Token::new(token)).unwrap();
+    }
+
+    fn discord_for_restore(refresh: Result<Tokens, SignInError>) -> FakeDiscord {
+        FakeDiscord::new(
+            Err(HttpError::TooLarge.into()),
+            Ok((user(), vec![guild(7)])),
+        )
+        .refreshing(refresh)
+    }
+
+    #[test]
+    fn a_kept_sign_in_is_restored_and_replaced_by_the_new_token_before_anything_else() {
+        let store = Arc::new(Flaky::default());
+        saved_in(&store, "the-old-refresh");
+        let discord = discord_for_restore(Ok(tokens_for("new-access", "the-new-refresh")));
+        let (result, heard) = restoring(&store, &discord);
+
+        let account = result.unwrap();
+        assert_eq!(account.user.display_name(), "Ada");
+        assert_eq!(account.revocable.expose(), "the-new-refresh");
+        assert_eq!(
+            discord.calls(),
+            ["refresh the-old-refresh", "account new-access"]
+        );
+        assert_eq!(kept(&store).as_deref(), Some("the-new-refresh"));
+        assert!(heard.is_empty(), "the window hears nothing: {heard:?}");
+    }
+
+    #[test]
+    fn the_new_token_is_kept_even_if_the_account_cannot_be_asked_for() {
+        let store = Arc::new(Flaky::default());
+        saved_in(&store, "the-old-refresh");
+        let discord = FakeDiscord::new(
+            Err(HttpError::TooLarge.into()),
+            Err(HttpError::Network("down".to_owned()).into()),
+        )
+        .refreshing(Ok(tokens_for("new-access", "the-new-refresh")));
+        let (result, _) = restoring(&store, &discord);
+        assert!(matches!(result, Err(Stop::Failed(_))));
+        // The old token is spent; losing the new one would mean signing in
+        // again for nothing.
+        assert_eq!(kept(&store).as_deref(), Some("the-new-refresh"));
+    }
+
+    #[test]
+    fn with_nothing_kept_nothing_is_asked_of_discord() {
+        let store = Arc::new(Flaky::default());
+        let discord = discord_for_restore(Err(HttpError::TooLarge.into()));
+        let (result, _) = restoring(&store, &discord);
+        assert_eq!(result.unwrap_err(), Stop::NothingSaved);
+        discord.assert_untouched();
+    }
+
+    #[test]
+    fn a_sign_in_discord_no_longer_accepts_is_forgotten() {
+        for refusal in [
+            SignInError::Token(TokenError::Refused("invalid_grant".to_owned())),
+            SignInError::Rest(RestError::Refused(400)),
+            SignInError::Rest(RestError::Refused(401)),
+            SignInError::Rest(RestError::Unauthorized),
+        ] {
+            let store = Arc::new(Flaky::default());
+            saved_in(&store, "the-old-refresh");
+            let discord = discord_for_restore(Err(refusal));
+            let (result, _) = restoring(&store, &discord);
+            assert_eq!(result.unwrap_err(), Stop::Expired);
+            assert_eq!(kept(&store), None, "the dead token is removed");
+            assert_eq!(discord.calls(), ["refresh the-old-refresh"]);
+        }
+    }
+
+    #[test]
+    fn a_network_problem_keeps_the_sign_in_for_the_next_try() {
+        for problem in [
+            SignInError::Http(HttpError::Network("down".to_owned())),
+            SignInError::Rest(RestError::Server(503)),
+            SignInError::Rest(RestError::RateLimited(Duration::from_secs(3))),
+        ] {
+            let store = Arc::new(Flaky::default());
+            saved_in(&store, "the-old-refresh");
+            let discord = discord_for_restore(Err(problem));
+            let (result, _) = restoring(&store, &discord);
+            let Err(Stop::Failed(text)) = result else {
+                panic!("expected a failure");
+            };
+            assert!(text.contains("kept"), "{text}");
+            assert_eq!(kept(&store).as_deref(), Some("the-old-refresh"));
+        }
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_is_a_failure_and_discord_is_not_asked() {
+        let store = Arc::new(Flaky::failing(StoreError::Unavailable("no bus".to_owned())));
+        let discord = discord_for_restore(Err(HttpError::TooLarge.into()));
+        let (result, _) = restoring(&store, &discord);
+        let Err(Stop::Failed(text)) = result else {
+            panic!("expected a failure");
+        };
+        assert!(text.contains("no bus"), "{text}");
+        discord.assert_untouched();
+    }
+
+    #[test]
+    fn a_new_token_that_cannot_be_kept_is_reported_to_the_window() {
+        // Reading works, writing does not.
+        struct ReadOnly(Flaky);
+        impl CredentialStore for ReadOnly {
+            fn load(&self, access: Access) -> Result<Option<Token>, StoreError> {
+                self.0.load(access)
+            }
+            fn save(&self, _: Access, _: &Token) -> Result<(), StoreError> {
+                Err(StoreError::Refused("read only".to_owned()))
+            }
+            fn forget(&self, access: Access) -> Result<(), StoreError> {
+                self.0.forget(access)
+            }
+        }
+        let inner = Flaky::default();
+        saved_in(&inner, "the-old-refresh");
+        let keeper = Keeper::new(Some(Arc::new(ReadOnly(inner))), true);
+        let discord = discord_for_restore(Ok(tokens_for("new-access", "the-new-refresh")));
+        let cancel = Cancel::new();
+        let flow = Flow {
+            client: id(1_234),
+            discord: &discord,
+            cancel: &cancel,
+            timeout: TIMEOUT,
+        };
+        let mut heard = Vec::new();
+        let result = restore_saved(&flow, &keeper, |progress| heard.push(progress));
+        assert!(result.is_ok(), "the user is signed in all the same");
+        let [Progress::NotKept(words)] = heard.as_slice() else {
+            panic!("expected one report: {heard:?}");
+        };
+        assert!(words.contains("read only"), "{words}");
+        assert!(!words.contains("the-new-refresh"), "{words}");
+    }
+
+    #[test]
+    fn granted_tokens_never_reach_the_window() {
+        let store = Arc::new(Flaky::default());
+        let keeper = keeper(&store);
+        let mut heard = Vec::new();
+        {
+            let mut say = handing_tokens_to(&keeper, |progress| heard.push(progress));
+            say(Progress::Address("a".to_owned()));
+            say(Progress::Granted(Token::new("the-refresh-secret")));
+            say(Progress::Returned);
+        }
+        assert_eq!(heard.len(), 2, "{heard:?}");
+        assert!(!format!("{heard:?}").contains("Granted"));
+        assert_eq!(kept(&store).as_deref(), Some("the-refresh-secret"));
+    }
+
+    #[test]
+    fn a_fresh_sign_in_keeps_its_token_when_asked_and_drops_the_old_one_when_not() {
+        for (keep, expected) in [(true, Some("the-refresh-secret")), (false, None)] {
+            let store = Arc::new(Flaky::default());
+            saved_in(&store, "from-an-earlier-run");
+            let keeper = Keeper::new(Some(vault(&store)), keep);
+            let run = {
+                let discord = FakeDiscord::new(
+                    Ok(tokens(Some("the-refresh-secret"))),
+                    Ok((user(), vec![guild(7)])),
+                );
+                let listener = FakeListener::new(Ok(Token::new("the-code")));
+                let cancel = Cancel::new();
+                Flow {
+                    client: id(1_234),
+                    discord: &discord,
+                    cancel: &cancel,
+                    timeout: TIMEOUT,
+                }
+                .run(
+                    &listener,
+                    [7; 48],
+                    |_| {},
+                    handing_tokens_to(&keeper, |_| {}),
+                )
+            };
+            assert!(run.is_ok());
+            assert_eq!(kept(&store).as_deref(), expected, "keep = {keep}");
+        }
+    }
+
+    #[test]
+    fn a_sign_in_without_a_refresh_token_has_nothing_to_keep() {
+        let store = Arc::new(Flaky::default());
+        let keeper = keeper(&store);
+        let run = run(
+            FakeListener::new(Ok(Token::new("the-code"))),
+            FakeDiscord::new(Ok(tokens(None)), Ok((user(), vec![guild(7)]))),
+            &Cancel::new(),
+        );
+        assert_eq!(run.said, ["address", "returned"]);
+        assert_eq!(kept(&store), None);
+        drop(keeper);
+    }
+
+    #[test]
+    fn signing_out_forgets_the_kept_token_even_when_discord_cannot_be_reached() {
+        let store = Arc::new(Flaky::default());
+        saved_in(&store, "the-refresh-secret");
+        let mut discord = FakeDiscord::new(
+            Err(HttpError::TooLarge.into()),
+            Err(HttpError::TooLarge.into()),
+        );
+        discord.revoke_fails = true;
+        let result = sign_out_with(
+            &discord,
+            &keeper(&store),
+            id(1_234),
+            &Token::new("the-refresh-secret"),
+        );
+        assert_eq!(result, Err(REVOKE_FAILED.to_owned()));
+        assert_eq!(kept(&store), None, "the local copy is gone");
+        assert_eq!(discord.calls(), ["revoke the-refresh-secret"]);
+    }
+
+    #[test]
+    fn signing_out_that_works_says_nothing() {
+        let store = Arc::new(Flaky::default());
+        saved_in(&store, "the-refresh-secret");
+        let discord = FakeDiscord::new(
+            Err(HttpError::TooLarge.into()),
+            Err(HttpError::TooLarge.into()),
+        );
+        assert_eq!(
+            sign_out_with(&discord, &keeper(&store), id(1_234), &Token::new("t")),
+            Ok(())
+        );
+        assert_eq!(kept(&store), None);
+    }
+
+    #[test]
+    fn a_store_that_cannot_forget_is_told_to_the_user_with_or_without_discord() {
+        let store = Arc::new(Flaky::failing(StoreError::Refused("denied".to_owned())));
+        let discord = FakeDiscord::new(
+            Err(HttpError::TooLarge.into()),
+            Err(HttpError::TooLarge.into()),
+        );
+        let words =
+            sign_out_with(&discord, &keeper(&store), id(1_234), &Token::new("t")).unwrap_err();
+        assert!(words.contains("denied"), "{words}");
+        assert!(!words.contains(REVOKE_FAILED), "Discord did revoke it");
+
+        let mut discord = FakeDiscord::new(
+            Err(HttpError::TooLarge.into()),
+            Err(HttpError::TooLarge.into()),
+        );
+        discord.revoke_fails = true;
+        let words =
+            sign_out_with(&discord, &keeper(&store), id(1_234), &Token::new("t")).unwrap_err();
+        assert!(
+            words.contains("denied") && words.contains(REVOKE_FAILED),
+            "{words}"
+        );
+    }
+
+    #[test]
+    fn without_a_store_signing_out_only_asks_discord() {
+        let discord = FakeDiscord::new(
+            Err(HttpError::TooLarge.into()),
+            Err(HttpError::TooLarge.into()),
+        );
+        let keeper = Keeper::new(None, true);
+        assert_eq!(
+            sign_out_with(&discord, &keeper, id(1_234), &Token::new("t")),
+            Ok(())
+        );
+        assert_eq!(discord.calls(), ["revoke t"]);
+    }
+
+    #[test]
+    fn only_discords_refusal_ends_a_kept_sign_in() {
+        assert_eq!(
+            Stop::restoring(&SignInError::Token(TokenError::Refused("x".to_owned()))),
+            Stop::Expired
+        );
+        assert_eq!(
+            Stop::restoring(&RestError::Unauthorized.into()),
+            Stop::Expired
+        );
+        assert_eq!(
+            Stop::restoring(&RestError::Refused(403).into()),
+            Stop::Expired
+        );
+        assert!(matches!(
+            Stop::restoring(&RestError::Refused(404).into()),
+            Stop::Failed(_)
+        ));
+        assert!(matches!(
+            Stop::restoring(&TokenError::Malformed.into()),
+            Stop::Failed(_)
+        ));
+        assert!(matches!(
+            Stop::restoring(&RestError::Malformed.into()),
+            Stop::Failed(_)
+        ));
+    }
+
+    // The state, restoring.
+
+    #[test]
+    fn restoring_can_start_from_rest_and_from_a_failure_only() {
+        let mut state = SignIn::default();
+        assert!(state.begin_restore());
+        assert!(matches!(state, SignIn::Restoring));
+        assert!(state.is_busy());
+        assert!(!state.begin_restore(), "one at a time");
+        assert!(state.begin().is_none());
+
+        let mut failed = SignIn::Failed("x".to_owned());
+        assert!(failed.begin_restore());
+        for mut state in [SignIn::Working, SignIn::Stopping, SignIn::SignedIn] {
+            assert!(!state.begin_restore());
+        }
+    }
+
+    #[test]
+    fn a_restored_sign_in_ends_signed_in() {
+        let mut state = SignIn::Restoring;
+        let Next::SignIn(account) = state.progress(Progress::Finished(Ok(account()))) else {
+            panic!("expected the account");
+        };
+        assert_eq!(account.user.id, id(42));
+        assert!(state.is_signed_in());
+    }
+
+    #[test]
+    fn nothing_kept_is_not_a_failure_but_an_expired_sign_in_is_said() {
+        let mut state = SignIn::Restoring;
+        let _ = state.progress(Progress::Finished(Err(Stop::NothingSaved)));
+        assert!(matches!(state, SignIn::Idle));
+
+        let mut state = SignIn::Restoring;
+        let _ = state.progress(Progress::Finished(Err(Stop::Expired)));
+        assert!(matches!(&state, SignIn::Failed(text) if text == EXPIRED));
+        assert!(state.can_start(), "and the user can sign in again");
+
+        let mut state = SignIn::Restoring;
+        let _ = state.progress(Progress::Finished(Err(Stop::Failed("down".to_owned()))));
+        assert!(matches!(&state, SignIn::Failed(text) if text == "down"));
+    }
+
+    #[test]
+    fn a_restoring_thread_that_dies_leaves_a_failure() {
+        let mut state = SignIn::Restoring;
+        let _ = state.progress(Progress::Ended);
+        assert!(matches!(state, SignIn::Failed(_)));
+    }
+
+    #[test]
+    fn what_only_the_keeper_hears_changes_nothing_in_the_state() {
+        for mut state in [SignIn::Restoring, SignIn::SignedIn, SignIn::Idle] {
+            let before = format!("{state:?}");
+            let _ = state.progress(Progress::Granted(Token::new("t")));
+            let _ = state.progress(Progress::NotKept("words".to_owned()));
+            assert_eq!(format!("{state:?}"), before);
+        }
     }
 }

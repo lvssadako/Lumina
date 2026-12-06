@@ -36,6 +36,13 @@ iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-s
 open = { version = "5", default-features = false, features = ["shellexecute-on-windows"] }
 # Operating-system randomness for sign-in (`lumina-net`).
 getrandom = "0.4"
+# The operating system's credential store (`lumina-app`): the common interface,
+# and one store per system. `rt-async-io-crypto-rust` keeps the Linux one (the
+# Secret Service, over D-Bus) free of OpenSSL and of a second async runtime.
+keyring-core = "1"
+zbus-secret-service-keyring-store = { version = "1", default-features = false, features = ["rt-async-io-crypto-rust"] }
+windows-native-keyring-store = "1"
+apple-native-keyring-store = { version = "1", default-features = false, features = ["keychain"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 semver = { version = "1", features = ["serde"] }
 # SHA-256 for the PKCE challenge of the official-tier sign-in.
