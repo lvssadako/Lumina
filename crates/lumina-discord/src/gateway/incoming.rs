@@ -5,7 +5,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use super::url::GatewayUrl;
-use crate::model::{Channel, Embed, Guild, Message, ReactionEmoji, Timestamp, User};
+use crate::model::{Channel, ChannelKind, Embed, Guild, Message, ReactionEmoji, Timestamp, User};
 use crate::snowflake::Snowflake;
 
 /// The most bytes of one gateway message Lumina reads. A big server's
@@ -120,6 +120,33 @@ pub enum Event {
     /// direct messages are of use to Lumina; the event is [`Event::Other`] for
     /// anything else, and for a channel that is not understood.
     ChannelCreate(Box<Channel>),
+    /// A thread was created or changed. A thread that is now archived counts
+    /// as gone.
+    ThreadChanged {
+        /// The server it is in.
+        guild_id: Snowflake,
+        /// The thread.
+        thread: Box<Channel>,
+    },
+    /// A thread was deleted.
+    ThreadDeleted {
+        /// The server it was in.
+        guild_id: Snowflake,
+        /// The thread.
+        id: Snowflake,
+    },
+    /// Discord says which threads are active, for some channels of a server or
+    /// for all of it.
+    ThreadsSynced {
+        /// The server.
+        guild_id: Snowflake,
+        /// The channels the list is about; `None` is all of them. At most
+        /// [`MAX_SYNCED_PARENTS`] are kept.
+        parents: Option<Vec<Snowflake>>,
+        /// The active threads, newest first, at most
+        /// [`MAX_THREADS`](crate::model::MAX_THREADS).
+        threads: Vec<Channel>,
+    },
     /// Any other event, by name. Lumina ignores events it has no use for yet.
     Other(String),
 }
@@ -146,6 +173,9 @@ pub struct MessageEdit {
 
 /// The most messages one bulk deletion is taken to name.
 pub const MAX_BULK: usize = 1_000;
+
+/// The most channels kept from a list of the threads of some channels.
+pub const MAX_SYNCED_PARENTS: usize = 1_000;
 
 /// The ready message: the account, the session to resume later and the servers
 /// that will follow.
@@ -252,6 +282,31 @@ struct RawReactionsGone {
     emoji: Option<ReactionEmoji>,
 }
 
+/// A thread that was created or changed: a channel with the server it is in.
+#[derive(Deserialize)]
+struct RawThread {
+    guild_id: Snowflake,
+    #[serde(flatten)]
+    thread: Channel,
+}
+
+/// A thread that was deleted.
+#[derive(Deserialize)]
+struct RawThreadGone {
+    id: Snowflake,
+    guild_id: Snowflake,
+}
+
+/// The active threads of some channels of a server, or all of it.
+#[derive(Deserialize)]
+struct RawThreadSync {
+    guild_id: Snowflake,
+    #[serde(default)]
+    channel_ids: Option<Vec<Snowflake>>,
+    #[serde(default, deserialize_with = "crate::model::thread_list")]
+    threads: Vec<Channel>,
+}
+
 #[derive(Deserialize)]
 struct RawDeleteBulk {
     ids: Vec<Snowflake>,
@@ -306,6 +361,39 @@ pub fn parse(text: &str) -> Result<Incoming, FrameError> {
     }
 }
 
+/// A thread event. Threads are a list to show: one that is not understood, or
+/// is not a thread, is not an error.
+fn thread_event(name: String, data: Value) -> Event {
+    match name.as_str() {
+        "THREAD_CREATE" | "THREAD_UPDATE" => match serde_json::from_value::<RawThread>(data) {
+            Ok(RawThread { guild_id, thread }) if thread.kind == ChannelKind::Thread => {
+                Event::ThreadChanged {
+                    guild_id,
+                    thread: Box::new(thread),
+                }
+            }
+            _ => Event::Other(name),
+        },
+        "THREAD_DELETE" => match serde_json::from_value::<RawThreadGone>(data) {
+            Ok(RawThreadGone { id, guild_id }) => Event::ThreadDeleted { guild_id, id },
+            Err(_) => Event::Other(name),
+        },
+        _ => match serde_json::from_value::<RawThreadSync>(data) {
+            Ok(mut sync) => {
+                if let Some(parents) = &mut sync.channel_ids {
+                    parents.truncate(MAX_SYNCED_PARENTS);
+                }
+                Event::ThreadsSynced {
+                    guild_id: sync.guild_id,
+                    parents: sync.channel_ids,
+                    threads: sync.threads,
+                }
+            }
+            Err(_) => Event::Other(name),
+        },
+    }
+}
+
 /// Reads the data of the dispatch `name`. An event Lumina has no use for, or one
 /// about something it may not hold, is [`Event::Other`] rather than an error.
 fn dispatch_event(name: String, data: Value) -> Result<Event, FrameError> {
@@ -333,6 +421,9 @@ fn dispatch_event(name: String, data: Value) -> Result<Event, FrameError> {
             }
             Err(_) => Event::Other(name),
         },
+        "THREAD_CREATE" | "THREAD_UPDATE" | "THREAD_DELETE" | "THREAD_LIST_SYNC" => {
+            thread_event(name, data)
+        }
         "MESSAGE_DELETE" => match serde_json::from_value::<RawDelete>(data) {
             Ok(RawDelete { id, channel_id }) => Event::MessageDelete { channel_id, id },
             Err(_) => Event::Other(name),
@@ -1032,5 +1123,103 @@ mod tests {
             "]".repeat(100_000)
         );
         assert!(matches!(parse(&text), Err(FrameError::Malformed(_))));
+    }
+
+    #[test]
+    fn threads_are_read_as_events() {
+        let made = r#"{"id":"31","guild_id":"1","type":11,"name":"talk","parent_id":"20",
+                       "owner_id":"5","member_count":2,"newly_created":true,
+                       "thread_metadata":{"archived":false,"locked":false}}"#;
+        for name in ["THREAD_CREATE", "THREAD_UPDATE"] {
+            let Event::ThreadChanged { guild_id, thread } = dispatch(name, made) else {
+                panic!("{name}");
+            };
+            assert_eq!(guild_id.get(), 1);
+            assert_eq!(
+                (thread.id.get(), thread.name.as_deref()),
+                (31, Some("talk"))
+            );
+            assert_eq!(thread.parent_id.map(Snowflake::get), Some(20));
+            assert!(!thread.archived);
+        }
+        let put_away = r#"{"id":"31","guild_id":"1","type":11,"parent_id":"20",
+                           "thread_metadata":{"archived":true}}"#;
+        let Event::ThreadChanged { thread, .. } = dispatch("THREAD_UPDATE", put_away) else {
+            panic!("archived");
+        };
+        assert!(thread.archived);
+        assert_eq!(
+            dispatch(
+                "THREAD_DELETE",
+                r#"{"id":"31","guild_id":"1","parent_id":"20","type":11}"#
+            ),
+            Event::ThreadDeleted {
+                guild_id: Snowflake::new(1).unwrap(),
+                id: Snowflake::new(31).unwrap()
+            }
+        );
+    }
+
+    #[test]
+    fn a_thread_list_names_its_channels_or_all_of_them() {
+        let Event::ThreadsSynced {
+            guild_id,
+            parents,
+            threads,
+        } = dispatch(
+            "THREAD_LIST_SYNC",
+            r#"{"guild_id":"1","channel_ids":["20","21"],"members":[{"id":"31"}],
+                "threads":[{"id":"31","type":11,"parent_id":"20"}, 5,
+                           {"id":"32","type":11,"parent_id":"21",
+                            "thread_metadata":{"archived":true}}]}"#,
+        )
+        else {
+            panic!("sync");
+        };
+        assert_eq!(guild_id.get(), 1);
+        assert_eq!(parents.unwrap().len(), 2);
+        assert_eq!(
+            threads.len(),
+            1,
+            "an odd entry and an archived thread are left out"
+        );
+        let Event::ThreadsSynced {
+            parents, threads, ..
+        } = dispatch("THREAD_LIST_SYNC", r#"{"guild_id":"1","threads":[]}"#)
+        else {
+            panic!("sync of all");
+        };
+        assert_eq!((parents, threads.len()), (None, 0));
+        // The channels named are bounded however many Discord names.
+        let many = (1..=MAX_SYNCED_PARENTS + 20)
+            .map(|n| format!(r#""{n}""#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let Event::ThreadsSynced { parents, .. } = dispatch(
+            "THREAD_LIST_SYNC",
+            &format!(r#"{{"guild_id":"1","channel_ids":[{many}]}}"#),
+        ) else {
+            panic!("many");
+        };
+        assert_eq!(parents.unwrap().len(), MAX_SYNCED_PARENTS);
+    }
+
+    #[test]
+    fn odd_thread_events_are_not_errors() {
+        for (name, data) in [
+            ("THREAD_CREATE", r#"{"id":"31","type":11}"#),
+            ("THREAD_CREATE", r#"{"id":"31","guild_id":"1","type":0}"#),
+            ("THREAD_UPDATE", r#"{"guild_id":"1","type":11}"#),
+            ("THREAD_UPDATE", r"[1]"),
+            ("THREAD_DELETE", r#"{"id":"31"}"#),
+            ("THREAD_LIST_SYNC", r#"{"threads":[]}"#),
+            ("THREAD_LIST_SYNC", r#""x""#),
+        ] {
+            assert_eq!(
+                dispatch(name, data),
+                Event::Other(name.to_owned()),
+                "{name} {data}"
+            );
+        }
     }
 }

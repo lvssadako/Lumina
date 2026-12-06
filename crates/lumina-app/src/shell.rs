@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use lumina_discord::{ChannelKind, State};
+use lumina_discord::{Channel, ChannelKind, Guild, State};
 
 use crate::keys::Step;
 
@@ -60,11 +60,17 @@ impl Server {
     }
 }
 
-/// A text channel, as the sidebar lists it.
+/// The most threads the sidebar lists under one channel; a line says how many
+/// more there are.
+pub(crate) const MAX_THREADS_LISTED: usize = 8;
+
+/// A text channel, or a thread, as the sidebar lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ChannelEntry {
     pub id: ChannelId,
     pub name: String,
+    /// A thread, listed under the channel it belongs to.
+    pub thread: bool,
 }
 
 /// A direct message or group conversation, as the Home sidebar lists it.
@@ -80,6 +86,11 @@ pub(crate) enum Entry {
     /// A category, which groups the channels under it.
     Heading(String),
     Channel(ChannelEntry),
+    /// A forum, which has no messages of its own: its posts follow it as
+    /// threads.
+    Forum(String),
+    /// How many threads of the channel above are not listed.
+    More(usize),
 }
 
 /// How the user shows up to others.
@@ -276,14 +287,21 @@ impl Shell {
                         entries.push(Entry::Channel(ChannelEntry {
                             id: ChannelId(channel.id.get()),
                             name,
+                            thread: false,
                         }));
+                        Self::push_threads(&mut entries, guild, channel);
+                    } else if channel.kind == ChannelKind::Forum
+                        && guild.threads_of(channel.id).next().is_some()
+                    {
+                        entries.push(Entry::Forum(name));
+                        Self::push_threads(&mut entries, guild, channel);
                     }
                 }
                 // A category with no channel we can show is left out.
                 let mut shown = Vec::with_capacity(entries.len());
                 while let Some(entry) = entries.pop() {
                     let empty_heading = matches!(entry, Entry::Heading(_))
-                        && !matches!(shown.last(), Some(Entry::Channel(_)));
+                        && !matches!(shown.last(), Some(Entry::Channel(_) | Entry::Forum(_)));
                     if !empty_heading {
                         shown.push(entry);
                     }
@@ -317,6 +335,23 @@ impl Shell {
             })
         });
         self.refresh_flags();
+    }
+
+    /// Lists the active threads under `channel`, newest first, as many as
+    /// [`MAX_THREADS_LISTED`] and a line for the rest.
+    fn push_threads(entries: &mut Vec<Entry>, guild: &Guild, channel: &Channel) {
+        let mut threads = guild.threads_of(channel.id);
+        for thread in threads.by_ref().take(MAX_THREADS_LISTED) {
+            entries.push(Entry::Channel(ChannelEntry {
+                id: ChannelId(thread.id.get()),
+                name: thread.name.clone().unwrap_or_default(),
+                thread: true,
+            }));
+        }
+        let more = threads.count();
+        if more > 0 {
+            entries.push(Entry::More(more));
+        }
     }
 
     fn direct_entries(data: &State) -> Vec<DirectEntry> {
@@ -476,7 +511,15 @@ impl Shell {
     fn channel_entries(&self, server: ServerId) -> impl Iterator<Item = &ChannelEntry> {
         self.entries(server).iter().filter_map(|entry| match entry {
             Entry::Channel(channel) => Some(channel),
-            Entry::Heading(_) => None,
+            Entry::Heading(_) | Entry::Forum(_) | Entry::More(_) => None,
+        })
+    }
+
+    /// Whether the channel open in `server` is a thread.
+    pub(crate) fn channel_is_thread(&self, server: ServerId) -> bool {
+        self.channel(server).is_some_and(|open| {
+            self.channel_entries(server)
+                .any(|channel| channel.id == open && channel.thread)
         })
     }
 
@@ -922,18 +965,26 @@ mod tests {
             .iter()
             .map(|entry| match entry {
                 Entry::Heading(name) => format!("# {name}"),
+                Entry::Channel(channel) if channel.thread => format!("  {}", channel.name),
                 Entry::Channel(channel) => channel.name.clone(),
+                Entry::Forum(name) => format!("{name} (forum)"),
+                Entry::More(count) => format!("  +{count}"),
             })
             .collect();
         // The voice channel is not listed, and nothing is left under "Hangout"
-        // but the one text channel in it.
+        // but the one text channel in it. The forum and the thread under
+        // "general" are, with the posts of the forum.
         assert_eq!(
             names,
             [
                 "# Community",
                 "general",
+                "  welcome and introductions",
                 "showcase",
                 "questions",
+                "ideas (forum)",
+                "  Share your wallpaper setups",
+                "  Dark mode for the member list?",
                 "# Hangout",
                 "off-topic"
             ]
@@ -961,9 +1012,168 @@ mod tests {
                 Entry::Heading("Full".to_owned()),
                 Entry::Channel(ChannelEntry {
                     id: ChannelId(504),
-                    name: "talk".to_owned()
+                    name: "talk".to_owned(),
+                    thread: false,
                 })
             ]
+        );
+    }
+
+    /// Applies a gateway message to the state and brings the shell in line.
+    fn feed(state: &mut State, shell: &mut Shell, name: &str, data: &str) {
+        let text = format!(r#"{{"op":0,"s":9,"t":"{name}","d":{data}}}"#);
+        let Ok(lumina_discord::gateway::Incoming::Dispatch { event, .. }) =
+            lumina_discord::gateway::parse(&text)
+        else {
+            panic!("not an event");
+        };
+        state.apply(&event);
+        shell.sync(state);
+    }
+
+    /// What the sidebar of `server` says, one line per entry.
+    fn lines_of(shell: &Shell, server: u64) -> Vec<String> {
+        shell
+            .entries(ServerId(server))
+            .iter()
+            .map(|entry| match entry {
+                Entry::Heading(name) => format!("# {name}"),
+                Entry::Channel(channel) if channel.thread => format!("  {}", channel.name),
+                Entry::Channel(channel) => channel.name.clone(),
+                Entry::Forum(name) => format!("{name} (forum)"),
+                Entry::More(count) => format!("  +{count}"),
+            })
+            .collect()
+    }
+
+    const THREADED: &str = r#"{"id":"9060","name":"Threaded",
+        "channels":[{"id":"9601","type":4,"name":"Talk"},
+                    {"id":"9602","type":0,"name":"chat","parent_id":"9601"},
+                    {"id":"9603","type":15,"name":"ideas","parent_id":"9601"},
+                    {"id":"9604","type":15,"name":"quiet-forum","parent_id":"9601"},
+                    {"id":"9605","type":4,"name":"Only a forum"},
+                    {"id":"9606","type":15,"name":"posts","parent_id":"9605"},
+                    {"id":"9607","type":4,"name":"Only an empty forum"},
+                    {"id":"9608","type":15,"name":"nothing","parent_id":"9607"}],
+        "threads":[{"id":"9701","type":11,"name":"plans","parent_id":"9602"},
+                   {"id":"9702","type":11,"name":"a post","parent_id":"9603"},
+                   {"id":"9703","type":11,"name":"under a hidden channel","parent_id":"9999"},
+                   {"id":"9704","type":11,"name":"another post","parent_id":"9606"}]}"#;
+
+    #[test]
+    fn threads_are_listed_under_their_channel_and_a_forum_only_when_it_has_posts() {
+        let (mut state, mut shell) = session();
+        feed(&mut state, &mut shell, "GUILD_CREATE", THREADED);
+        assert_eq!(
+            lines_of(&shell, 9060),
+            [
+                "# Talk",
+                "chat",
+                "  plans",
+                "ideas (forum)",
+                "  a post",
+                "# Only a forum",
+                "posts (forum)",
+                "  another post",
+            ]
+        );
+        // A thread under a channel that is not listed is not listed.
+        assert!(!channels_of(&shell, ServerId(9060)).contains(&ChannelId(9703)));
+    }
+
+    #[test]
+    fn a_channel_lists_a_few_threads_and_counts_the_rest() {
+        let (mut state, mut shell) = session();
+        let many: Vec<String> = (1..=MAX_THREADS_LISTED + 3)
+            .map(|n| {
+                format!(
+                    r#"{{"id":"{}","type":11,"name":"t{n}","parent_id":"9072"}}"#,
+                    9800 + n
+                )
+            })
+            .collect();
+        let guild = format!(
+            r#"{{"id":"9070","name":"Busy","channels":[{{"id":"9072","type":0,"name":"chat"}}],
+                "threads":[{}]}}"#,
+            many.join(",")
+        );
+        feed(&mut state, &mut shell, "GUILD_CREATE", &guild);
+        let lines = lines_of(&shell, 9070);
+        assert_eq!(lines.len(), 1 + MAX_THREADS_LISTED + 1);
+        assert_eq!(
+            lines[1],
+            format!("  t{}", MAX_THREADS_LISTED + 3),
+            "the newest first"
+        );
+        assert_eq!(lines.last().map(String::as_str), Some("  +3"));
+        // One more is "1 more thread": the line only counts.
+        feed(
+            &mut state,
+            &mut shell,
+            "THREAD_DELETE",
+            &format!(
+                r#"{{"id":"{}","guild_id":"9070"}}"#,
+                9800 + MAX_THREADS_LISTED + 3
+            ),
+        );
+        assert_eq!(
+            lines_of(&shell, 9070).last().map(String::as_str),
+            Some("  +2")
+        );
+    }
+
+    #[test]
+    fn a_thread_can_be_opened_and_is_forgotten_when_it_is_put_away() {
+        let (mut state, mut shell) = session();
+        feed(&mut state, &mut shell, "GUILD_CREATE", THREADED);
+        let server = ServerId(9060);
+        shell.select_channel(server, ChannelId(9701)).unwrap();
+        assert_eq!(shell.channel(server), Some(ChannelId(9701)));
+        assert_eq!(shell.channel_name(server), Some("plans"));
+        assert!(shell.channel_is_thread(server));
+        shell.set_unread(ChannelId(9702), 0);
+        assert!(shell.is_unread(ChannelId(9702)), "a post can be unread");
+        // It is put away: the list loses it, and the open channel falls back
+        // to the first of the server.
+        feed(
+            &mut state,
+            &mut shell,
+            "THREAD_UPDATE",
+            r#"{"id":"9701","guild_id":"9060","type":11,"name":"plans","parent_id":"9602",
+                "thread_metadata":{"archived":true}}"#,
+        );
+        assert!(!channels_of(&shell, server).contains(&ChannelId(9701)));
+        assert_eq!(shell.channel(server), Some(ChannelId(9602)));
+        assert!(
+            !shell.channel_is_thread(server),
+            "a channel is not a thread"
+        );
+        assert!(shell.select_channel(server, ChannelId(9701)).is_err());
+        // A thread that is deleted takes its unread mark with it.
+        feed(
+            &mut state,
+            &mut shell,
+            "THREAD_DELETE",
+            r#"{"id":"9702","guild_id":"9060"}"#,
+        );
+        assert!(!shell.is_unread(ChannelId(9702)));
+    }
+
+    #[test]
+    fn the_keys_that_go_to_the_next_channel_visit_threads_too() {
+        let (mut state, mut shell) = session();
+        feed(&mut state, &mut shell, "GUILD_CREATE", THREADED);
+        let server = ServerId(9060);
+        shell.open(Page::Server(server)).unwrap();
+        assert_eq!(shell.channel(server), Some(ChannelId(9602)));
+        assert_eq!(
+            shell.adjacent_channel(Step::Next),
+            Some((server, ChannelId(9701)))
+        );
+        assert_eq!(
+            shell.adjacent_channel(Step::Previous),
+            Some((server, ChannelId(9704))),
+            "going round"
         );
     }
 

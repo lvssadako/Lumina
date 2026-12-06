@@ -1916,7 +1916,9 @@ mod tests {
             .iter()
             .filter_map(|entry| match entry {
                 crate::shell::Entry::Channel(channel) => Some(channel.id),
-                crate::shell::Entry::Heading(_) => None,
+                crate::shell::Entry::Heading(_)
+                | crate::shell::Entry::Forum(_)
+                | crate::shell::Entry::More(_) => None,
             })
             .collect()
     }
@@ -3202,6 +3204,7 @@ danger = "#ff0000"
                     name: format!("Server {number}"),
                     icon: None,
                     channels: Vec::new(),
+                    threads: Vec::new(),
                 })
                 .collect(),
             revocable: Token::new("the-refresh-secret"),

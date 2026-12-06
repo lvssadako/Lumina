@@ -17,7 +17,8 @@ mod outgoing;
 mod url;
 
 pub use incoming::{
-    Event, FrameError, Incoming, MAX_BULK, MAX_DIRECT, MAX_FRAME_BYTES, MessageEdit, Ready, parse,
+    Event, FrameError, Incoming, MAX_BULK, MAX_DIRECT, MAX_FRAME_BYTES, MAX_SYNCED_PARENTS,
+    MessageEdit, Ready, parse,
 };
 pub use intents::Intents;
 pub use link::{Action, Link, LinkError, Retry, Stop};

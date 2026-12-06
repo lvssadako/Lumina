@@ -653,6 +653,7 @@ mod tests {
             name: format!("Server {number}"),
             icon: None,
             channels: Vec::new(),
+            threads: Vec::new(),
         }
     }
 

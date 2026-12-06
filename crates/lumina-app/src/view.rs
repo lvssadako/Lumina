@@ -28,7 +28,7 @@ use crate::{
     own_account::{Field, Step, Typed},
     pictures,
     plugin_run::{Status as PluginStatus, is_offered},
-    shell::{ChannelId, Entry, Page, Presence, Server, ServerId},
+    shell::{ChannelEntry, ChannelId, Entry, Page, Presence, Server, ServerId},
     when::{Local, when},
 };
 
@@ -300,12 +300,72 @@ fn direct_list(app: &App) -> Element<'_, Message> {
     .into()
 }
 
+/// How far in a thread is listed, under its channel.
+const THREAD_INDENT: f32 = 28.0;
+
+/// A channel or a thread of a server, as the button that opens it.
+fn channel_button<'a>(
+    app: &'a App,
+    server: ServerId,
+    channel: &'a ChannelEntry,
+) -> Element<'a, Message> {
+    let look = app.look();
+    let shell = app.shell();
+    let selected = Some(channel.id) == shell.channel(server);
+    let unread = shell.is_unread(channel.id);
+    let name = text(if channel.thread {
+        format!("↳ {}", channel.name)
+    } else {
+        format!("# {}", channel.name)
+    })
+    .size(if channel.thread { 13 } else { 14 })
+    .font(if unread && !selected {
+        bold()
+    } else {
+        Font::DEFAULT
+    });
+    let dot: Element<'_, Message> = if unread {
+        container(space())
+            .width(8)
+            .height(8)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(look.accent())),
+                border: Border {
+                    radius: Radius::new(4.0),
+                    ..Border::default()
+                },
+                ..container::Style::default()
+            })
+            .into()
+    } else {
+        space().into()
+    };
+    button(
+        row![name, space().width(Length::Fill), dot]
+            .align_y(Alignment::Center)
+            .spacing(8),
+    )
+    .width(Length::Fill)
+    .padding(if channel.thread {
+        Padding {
+            top: 5.0,
+            right: 12.0,
+            bottom: 5.0,
+            left: THREAD_INDENT,
+        }
+    } else {
+        Padding::from([7.0, 12.0])
+    })
+    .on_press(Message::OpenChannel(server, channel.id))
+    .style(move |_theme, status| look.control(Control::Row { selected }, status))
+    .into()
+}
+
 /// The channels of a server, one button each, under the headings of their
-/// categories.
+/// categories; the active threads of a channel are listed under it.
 fn channel_list(app: &App, server: ServerId) -> Element<'_, Message> {
     let look = app.look();
     let shell = app.shell();
-    let open = shell.channel(server);
     let entries = column(shell.entries(server).iter().map(|entry| {
         match entry {
             Entry::Heading(name) => container(
@@ -316,44 +376,28 @@ fn channel_list(app: &App, server: ServerId) -> Element<'_, Message> {
             )
             .padding(Padding::from([10.0, 12.0]))
             .into(),
-            Entry::Channel(channel) => {
-                let selected = Some(channel.id) == open;
-                let unread = shell.is_unread(channel.id);
-                let name =
-                    text(format!("# {}", channel.name))
-                        .size(14)
-                        .font(if unread && !selected {
-                            bold()
-                        } else {
-                            Font::DEFAULT
-                        });
-                let dot: Element<'_, Message> = if unread {
-                    container(space())
-                        .width(8)
-                        .height(8)
-                        .style(move |_| container::Style {
-                            background: Some(Background::Color(look.accent())),
-                            border: Border {
-                                radius: Radius::new(4.0),
-                                ..Border::default()
-                            },
-                            ..container::Style::default()
-                        })
-                        .into()
-                } else {
-                    space().into()
-                };
-                button(
-                    row![name, space().width(Length::Fill), dot]
-                        .align_y(Alignment::Center)
-                        .spacing(8),
-                )
-                .width(Length::Fill)
-                .padding(Padding::from([7.0, 12.0]))
-                .on_press(Message::OpenChannel(server, channel.id))
-                .style(move |_theme, status| look.control(Control::Row { selected }, status))
-                .into()
+            Entry::Forum(name) => {
+                container(text(format!("{name} · forum")).size(13).color(look.muted()))
+                    .padding(Padding::from([7.0, 12.0]))
+                    .into()
             }
+            Entry::More(count) => container(
+                text(if *count == 1 {
+                    "1 more thread".to_owned()
+                } else {
+                    format!("{count} more threads")
+                })
+                .size(12)
+                .color(look.muted()),
+            )
+            .padding(Padding {
+                top: 4.0,
+                right: 12.0,
+                bottom: 4.0,
+                left: THREAD_INDENT,
+            })
+            .into(),
+            Entry::Channel(channel) => channel_button(app, server, channel),
         }
     }))
     .spacing(2);
@@ -541,7 +585,15 @@ fn main_area(app: &App) -> Element<'_, Message> {
         Page::Server(id) => shell.server(id).map_or_else(
             || "Unknown server".to_owned(),
             |s| match shell.channel_name(id) {
-                Some(channel) => format!("{} · # {channel}", s.name),
+                Some(channel) => format!(
+                    "{} · {} {channel}",
+                    s.name,
+                    if shell.channel_is_thread(id) {
+                        "↳"
+                    } else {
+                        "#"
+                    }
+                ),
                 None => s.name.clone(),
             },
         ),

@@ -267,6 +267,9 @@ impl Link {
                     | Event::ReactionRemove { .. }
                     | Event::ReactionRemoveAll { .. }
                     | Event::ReactionRemoveEmoji { .. }
+                    | Event::ThreadChanged { .. }
+                    | Event::ThreadDeleted { .. }
+                    | Event::ThreadsSynced { .. }
                     | Event::Other(_) => {}
                 }
                 vec![Action::Event(event)]

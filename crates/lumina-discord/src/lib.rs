@@ -69,8 +69,8 @@ pub use gateway::{
 };
 pub use model::{
     Attachment, Channel, ChannelKind, Embed, EmbedField, Guild, MAX_CARD_CHARS, MAX_FIELD_CHARS,
-    MAX_FIELDS, MAX_LINK_CHARS, MAX_REACTIONS, MAX_SHOWN, Message, Reaction, ReactionEmoji, Reply,
-    Timestamp, TimestampError, User,
+    MAX_FIELDS, MAX_LINK_CHARS, MAX_REACTIONS, MAX_SHOWN, MAX_THREADS, Message, Reaction,
+    ReactionEmoji, Reply, Timestamp, TimestampError, User,
 };
 pub use rate_limit::{Limits, MAX_WAIT, RateLimiter, Route, parse_seconds};
 pub use snowflake::{Snowflake, SnowflakeError};

@@ -186,6 +186,16 @@ the session tier only behind its opt-in.
       events (add, remove, remove all, remove one emoji); at most twenty
       different ones per message. Custom emoji are written `:name:`, not drawn
       (`lumina-discord::{Reaction, State}`, `lumina-app::{body, view}`)
+- [x] Threads and forum posts, read only: the active threads of a server (the
+      ones Discord sends with it, and those it announces: created, changed,
+      archived, deleted, or listed again) are listed under their channel in the
+      sidebar, newest first, eight at most with a line for the rest, and the
+      posts of a forum under the forum; opening one reads its messages like
+      any channel. Archived threads are not known (Discord lists only the
+      active ones, the rest would be asked for over REST) and nothing can be
+      written in one. Written from the community's notes like the rest of the
+      session tier and never run against Discord
+      (`lumina-discord::{Guild, Event, State}`, `lumina-app::{shell, view}`)
 - [x] Replies: a line above the message says whom it replies to and what that
       said (the first line, shortened), or that the message is not available.
       Only what Discord sends with the reply is read: no chain of replies is
@@ -210,7 +220,8 @@ the session tier only behind its opt-in.
 - [ ] Sending messages and attachments
 - [ ] Replies, reactions, edits and deletions
 - [ ] Emoji and GIF pickers
-- [ ] Threads and forum channels
+- [ ] Threads and forum channels: starting, writing in and finding archived
+      ones (the read-only part is under M4)
 - [ ] Notifications
 
 ## M6: Plugins

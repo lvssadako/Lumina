@@ -178,6 +178,9 @@ impl State {
                 self.put_guild(guild);
                 Change::Guild(guild.id)
             }
+            Event::ThreadChanged { .. }
+            | Event::ThreadDeleted { .. }
+            | Event::ThreadsSynced { .. } => self.apply_thread(event),
             Event::MessageCreate(message) => {
                 self.add(message);
                 self.note_latest(message);
@@ -362,6 +365,41 @@ impl State {
         }
     }
 
+    /// Folds in an event about threads.
+    fn apply_thread(&mut self, event: &Event) -> Change {
+        match event {
+            Event::ThreadChanged { guild_id, thread } => {
+                self.change_threads(*guild_id, |guild| guild.put_thread(thread))
+            }
+            Event::ThreadDeleted { guild_id, id } => {
+                self.change_threads(*guild_id, |guild| guild.remove_thread(*id))
+            }
+            Event::ThreadsSynced {
+                guild_id,
+                parents,
+                threads,
+            } => self.change_threads(*guild_id, |guild| {
+                guild.sync_threads(parents.as_deref(), threads.clone())
+            }),
+            _ => Change::Nothing,
+        }
+    }
+
+    /// Changes the threads of a server the state knows, if `change` says it
+    /// did something. A thread of a server that is not known changes nothing.
+    fn change_threads(&mut self, id: Snowflake, change: impl FnOnce(&mut Guild) -> bool) -> Change {
+        match self.guilds.iter_mut().find(|known| known.id == id) {
+            Some(guild) => {
+                if change(guild) {
+                    Change::Guild(id)
+                } else {
+                    Change::Nothing
+                }
+            }
+            None => Change::Nothing,
+        }
+    }
+
     /// Adds a server, or replaces the one with the same id.
     fn put_guild(&mut self, guild: &Guild) {
         match self.guilds.iter_mut().find(|known| known.id == guild.id) {
@@ -470,6 +508,7 @@ mod tests {
             name: name.to_owned(),
             icon: None,
             channels: Vec::new(),
+            threads: Vec::new(),
         }
     }
 
@@ -1133,5 +1172,126 @@ mod tests {
         }
         assert_eq!(state.direct().len(), MAX_DIRECT);
         assert_eq!(state.direct()[0].id.get(), many, "the newest are kept");
+    }
+
+    fn with_threads(guild_id: u64, extra: &str) -> Event {
+        event(&format!(
+            r#"{{"op":0,"s":2,"t":"GUILD_CREATE","d":{{"id":"{guild_id}","name":"G",
+                "channels":[{{"id":"20","type":0,"name":"chat"}}],"threads":[{extra}]}}}}"#
+        ))
+    }
+
+    fn thread_event(name: &str, data: &str) -> Event {
+        event(&format!(r#"{{"op":0,"s":3,"t":"{name}","d":{data}}}"#))
+    }
+
+    fn thread_ids(state: &State, guild: u64) -> Vec<u64> {
+        state
+            .guild(id(guild))
+            .unwrap()
+            .threads
+            .iter()
+            .map(|thread| thread.id.get())
+            .collect()
+    }
+
+    #[test]
+    fn the_active_threads_come_with_the_server_and_follow_the_events() {
+        let mut state = State::default();
+        state.apply(&ready("me"));
+        let change = state.apply(&with_threads(
+            1,
+            r#"{"id":"31","type":11,"name":"first","parent_id":"20"}"#,
+        ));
+        assert_eq!(change, Change::Guild(id(1)));
+        assert_eq!(thread_ids(&state, 1), [31]);
+
+        let made = r#"{"id":"32","guild_id":"1","type":11,"name":"second","parent_id":"20"}"#;
+        assert_eq!(
+            state.apply(&thread_event("THREAD_CREATE", made)),
+            Change::Guild(id(1))
+        );
+        assert_eq!(thread_ids(&state, 1), [32, 31]);
+        // Nothing new, nothing to redraw.
+        assert_eq!(
+            state.apply(&thread_event("THREAD_UPDATE", made)),
+            Change::Nothing
+        );
+
+        let archived = r#"{"id":"31","guild_id":"1","type":11,"parent_id":"20",
+                           "thread_metadata":{"archived":true}}"#;
+        assert_eq!(
+            state.apply(&thread_event("THREAD_UPDATE", archived)),
+            Change::Guild(id(1))
+        );
+        assert_eq!(thread_ids(&state, 1), [32]);
+        assert_eq!(
+            state.apply(&thread_event(
+                "THREAD_DELETE",
+                r#"{"id":"32","guild_id":"1"}"#
+            )),
+            Change::Guild(id(1))
+        );
+        assert_eq!(thread_ids(&state, 1), Vec::<u64>::new());
+        assert_eq!(
+            state.apply(&thread_event(
+                "THREAD_DELETE",
+                r#"{"id":"32","guild_id":"1"}"#
+            )),
+            Change::Nothing
+        );
+
+        let sync = r#"{"guild_id":"1","channel_ids":["20"],
+                       "threads":[{"id":"40","type":11,"parent_id":"20"}]}"#;
+        assert_eq!(
+            state.apply(&thread_event("THREAD_LIST_SYNC", sync)),
+            Change::Guild(id(1))
+        );
+        assert_eq!(thread_ids(&state, 1), [40]);
+    }
+
+    #[test]
+    fn threads_of_a_server_that_is_not_known_change_nothing() {
+        let mut state = State::default();
+        state.apply(&ready("me"));
+        state.apply(&with_threads(1, ""));
+        let elsewhere = r#"{"id":"32","guild_id":"9","type":11,"name":"x","parent_id":"20"}"#;
+        assert_eq!(
+            state.apply(&thread_event("THREAD_CREATE", elsewhere)),
+            Change::Nothing
+        );
+        assert_eq!(thread_ids(&state, 1), Vec::<u64>::new());
+        assert_eq!(
+            state.apply(&thread_event(
+                "THREAD_DELETE",
+                r#"{"id":"32","guild_id":"9"}"#
+            )),
+            Change::Nothing
+        );
+    }
+
+    #[test]
+    fn a_server_sent_again_has_the_threads_it_is_sent_with() {
+        let mut state = State::default();
+        state.apply(&with_threads(
+            1,
+            r#"{"id":"31","type":11,"parent_id":"20"}"#,
+        ));
+        state.apply(&with_threads(
+            1,
+            r#"{"id":"35","type":11,"parent_id":"20"}"#,
+        ));
+        assert_eq!(thread_ids(&state, 1), [35]);
+    }
+
+    #[test]
+    fn messages_of_a_thread_are_kept_like_those_of_a_channel() {
+        let mut state = State::default();
+        state.apply(&with_threads(
+            1,
+            r#"{"id":"31","type":11,"parent_id":"20"}"#,
+        ));
+        state.apply(&message(31, 100, "in the thread"));
+        assert_eq!(texts(&state, 31), ["in the thread"]);
     }
 }

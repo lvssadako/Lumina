@@ -268,6 +268,44 @@ const OFF_TOPIC: [Line; 2] = [
     ),
 ];
 
+/// The talk under "general", in its own thread.
+const INTROS_LINES: [Line; 3] = [
+    line(
+        "Mira",
+        5200,
+        "New here? Say hello and tell us what you make.",
+        false,
+    ),
+    line(
+        "Kenji",
+        5100,
+        "Hello! I paint wallpapers and turn them into themes.",
+        false,
+    ),
+    line(
+        "Ana",
+        5000,
+        "Welcome, Kenji. The showcase channel is a good place for them.",
+        false,
+    ),
+];
+
+/// The first post of the forum.
+const DARK_MODE_LINES: [Line; 2] = [
+    line(
+        "Tobias",
+        3000,
+        "Could the member list follow the theme's raised plates?",
+        false,
+    ),
+    line(
+        "Mira",
+        2900,
+        "Good idea, it is the one part that looks flat.",
+        false,
+    ),
+];
+
 /// The id of a server in the preview.
 pub(crate) const fn server_number(index: usize) -> u64 {
     index as u64 + 1
@@ -303,45 +341,100 @@ fn lines(room: u64) -> &'static [Line] {
     }
 }
 
-fn guild(server: u64, name: &str) -> Guild {
-    let mut channels = Vec::new();
-    for (index, category) in CATEGORIES.iter().enumerate() {
-        channels.push(Channel {
-            id: id(server * 100 + 90 + index as u64),
-            kind: ChannelKind::Category,
-            name: Some((*category).to_owned()),
-            parent_id: None,
-            position: i32::try_from(index).unwrap_or(0),
-            recipients: Vec::new(),
-            last_message_id: None,
-        });
-    }
-    for room in &ROOMS {
-        channels.push(Channel {
-            id: id(channel_number(server, room.number)),
-            kind: ChannelKind::Text,
-            name: Some(room.name.to_owned()),
-            parent_id: Some(id(server * 100 + 90 + room.category as u64)),
-            position: i32::try_from(room.number).unwrap_or(0),
-            recipients: Vec::new(),
-            last_message_id: None,
-        });
-    }
-    // A voice channel: the window lists text channels only, for now.
-    channels.push(Channel {
-        id: id(server * 100 + 50),
-        kind: ChannelKind::Voice,
-        name: Some("Lounge".to_owned()),
-        parent_id: Some(id(server * 100 + 91)),
-        position: 0,
+/// The number of the thread under "general" and of the forum, inside a server
+/// (see [`thread_number`]).
+const INTROS: u64 = 60;
+const FORUM: u64 = 70;
+/// The posts of the forum.
+const POST_DARK_MODE: u64 = 71;
+const POST_WALLPAPERS: u64 = 72;
+
+/// The id of a thread, or of the forum, of server `server`.
+pub(crate) const fn thread_number(server: u64, which: u64) -> u64 {
+    server * 100 + which
+}
+
+fn channel(
+    number: u64,
+    kind: ChannelKind,
+    name: &str,
+    parent: Option<u64>,
+    position: i32,
+) -> Channel {
+    Channel {
+        id: id(number),
+        kind,
+        name: Some(name.to_owned()),
+        parent_id: parent.map(id),
+        position,
         recipients: Vec::new(),
         last_message_id: None,
-    });
+        archived: false,
+    }
+}
+
+fn guild(server: u64, name: &str) -> Guild {
+    let category = |index: usize| server * 100 + 90 + index as u64;
+    let mut channels = Vec::new();
+    for (index, name) in CATEGORIES.iter().enumerate() {
+        channels.push(channel(
+            category(index),
+            ChannelKind::Category,
+            name,
+            None,
+            i32::try_from(index).unwrap_or(0),
+        ));
+    }
+    for room in &ROOMS {
+        channels.push(channel(
+            channel_number(server, room.number),
+            ChannelKind::Text,
+            room.name,
+            Some(category(room.category)),
+            i32::try_from(room.number).unwrap_or(0),
+        ));
+    }
+    // A voice channel: the window lists text channels only, for now.
+    channels.push(channel(
+        server * 100 + 50,
+        ChannelKind::Voice,
+        "Lounge",
+        Some(category(1)),
+        0,
+    ));
+    // A forum: its posts are threads, and so is the talk under "general".
+    channels.push(channel(
+        thread_number(server, FORUM),
+        ChannelKind::Forum,
+        "ideas",
+        Some(category(0)),
+        9,
+    ));
+    let under = |number, name, parent| channel(number, ChannelKind::Thread, name, Some(parent), 0);
+    let forum = thread_number(server, FORUM);
+    let threads = vec![
+        under(
+            thread_number(server, POST_WALLPAPERS),
+            "Share your wallpaper setups",
+            forum,
+        ),
+        under(
+            thread_number(server, POST_DARK_MODE),
+            "Dark mode for the member list?",
+            forum,
+        ),
+        under(
+            thread_number(server, INTROS),
+            "welcome and introductions",
+            channel_number(server, 1),
+        ),
+    ];
     Guild {
         id: id(server),
         name: name.to_owned(),
         icon: None,
         channels,
+        threads,
     }
 }
 
@@ -368,9 +461,23 @@ pub(crate) fn events(now: Timestamp) -> Vec<Event> {
     }
     for index in 0..SERVERS.len() {
         let server = server_number(index);
-        for room in &ROOMS {
-            for (count, line) in lines(room.number).iter().enumerate() {
-                let number = server * 1_000_000 + room.number * 1_000 + count as u64 + 1;
+        // What is said where: a key for the ids of the messages, the channel and
+        // the lines.
+        let mut talk: Vec<(u64, u64, &'static [Line])> = ROOMS
+            .iter()
+            .map(|room| {
+                (
+                    room.number,
+                    channel_number(server, room.number),
+                    lines(room.number),
+                )
+            })
+            .collect();
+        talk.push((6, thread_number(server, INTROS), &INTROS_LINES));
+        talk.push((7, thread_number(server, POST_DARK_MODE), &DARK_MODE_LINES));
+        for (key, channel, list) in talk {
+            for (count, line) in list.iter().enumerate() {
+                let number = server * 1_000_000 + key * 1_000 + count as u64 + 1;
                 let person = |name: &str| {
                     PEOPLE
                         .iter()
@@ -381,7 +488,7 @@ pub(crate) fn events(now: Timestamp) -> Vec<Event> {
                 let (author, author_number) = person(line.author);
                 events.push(Event::MessageCreate(Box::new(Message {
                     id: id(number),
-                    channel_id: id(channel_number(server, room.number)),
+                    channel_id: id(channel),
                     guild_id: Some(id(server)),
                     author: user(author, author_number),
                     content: line.text.to_owned(),
@@ -504,7 +611,12 @@ mod tests {
             Some(USER_NAME)
         );
         assert_eq!(state.guilds().len(), SERVERS.len());
-        let per_server: usize = ROOMS.iter().map(|room| lines(room.number).len()).sum();
+        let per_server: usize = ROOMS
+            .iter()
+            .map(|room| lines(room.number).len())
+            .sum::<usize>()
+            + INTROS_LINES.len()
+            + DARK_MODE_LINES.len();
         assert_eq!(state.stored_messages(), per_server * SERVERS.len());
         for guild in state.guilds() {
             let readable = guild
@@ -516,6 +628,23 @@ mod tests {
             for channel in guild.channels.iter().filter(|c| c.kind.has_messages()) {
                 assert!(state.messages(channel.id).count() > 0, "{:?}", channel.name);
             }
+            // The forum has no messages, its posts are threads: two, and one
+            // more under "general". Two of the three have something said.
+            assert_eq!(guild.threads.len(), 3, "{}", guild.name);
+            let said = guild
+                .threads
+                .iter()
+                .filter(|thread| state.messages(thread.id).count() > 0)
+                .count();
+            assert_eq!(said, 2, "{}", guild.name);
+            assert_eq!(
+                guild
+                    .channels
+                    .iter()
+                    .filter(|channel| channel.kind == ChannelKind::Forum)
+                    .count(),
+                1
+            );
         }
     }
 
@@ -529,7 +658,7 @@ mod tests {
             match event {
                 Event::GuildCreate(guild) => {
                     assert!(guilds.insert(guild.id), "{}", guild.name);
-                    for channel in &guild.channels {
+                    for channel in guild.channels.iter().chain(&guild.threads) {
                         assert!(channels.insert(channel.id), "{:?}", channel.name);
                     }
                 }

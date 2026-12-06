@@ -42,8 +42,9 @@ and nowhere else and does not keep them; what Discord gives back to keep you
 signed in goes to your system's credential store if you left "Keep me signed
 in" on. While you are signed in this way the user bar says "Own account (not
 official)". Once signed in, Lumina opens a connection to Discord's chat as
-you, shows your servers, their text channels, your direct messages and the
-messages in them, and
+you, shows your servers, their text channels, the active threads under them
+and the posts of their forums (archived ones are not shown), your direct
+messages and the messages in them, and
 reads the newest messages of a channel when you open it (a button loads older
 ones, up to a few hundred), and follows edits and deletions as they happen. It
 only reads: it

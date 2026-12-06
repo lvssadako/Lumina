@@ -61,8 +61,11 @@ pub enum ChannelKind {
     Announcement,
     /// A stage channel.
     Stage,
-    /// A forum, whose posts are threads.
+    /// A forum (or a media channel, which is the same with pictures), whose
+    /// posts are threads.
     Forum,
+    /// A thread: a conversation under a channel, or a post in a forum.
+    Thread,
     /// A kind this version does not know, by Discord's number.
     Other(u8),
 }
@@ -76,8 +79,9 @@ impl From<u8> for ChannelKind {
             3 => Self::GroupDirectMessage,
             4 => Self::Category,
             5 => Self::Announcement,
+            10..=12 => Self::Thread,
             13 => Self::Stage,
-            15 => Self::Forum,
+            15 | 16 => Self::Forum,
             other => Self::Other(other),
         }
     }
@@ -96,7 +100,11 @@ impl ChannelKind {
     pub fn has_messages(self) -> bool {
         matches!(
             self,
-            Self::Text | Self::DirectMessage | Self::GroupDirectMessage | Self::Announcement
+            Self::Text
+                | Self::DirectMessage
+                | Self::GroupDirectMessage
+                | Self::Announcement
+                | Self::Thread
         )
     }
 }
@@ -126,6 +134,14 @@ pub struct Channel {
     /// listed with the latest conversation first.
     #[serde(default)]
     pub last_message_id: Option<Snowflake>,
+    /// Whether a thread has been put away (archived). Discord lists only the
+    /// active threads of a server, and says when one is archived.
+    #[serde(
+        default,
+        rename = "thread_metadata",
+        deserialize_with = "archived_flag"
+    )]
+    pub archived: bool,
 }
 
 impl Channel {
@@ -169,9 +185,80 @@ pub struct Guild {
     /// The channels, in no particular order.
     #[serde(default)]
     pub channels: Vec<Channel>,
+    /// The active threads of the server, newest first, at most
+    /// [`MAX_THREADS`]. Archived threads are not here: Discord does not send
+    /// them with the server.
+    #[serde(default, deserialize_with = "thread_list")]
+    pub threads: Vec<Channel>,
 }
 
+/// The most active threads kept for one server. A busy server can have more;
+/// the newest are kept.
+pub const MAX_THREADS: usize = 200;
+
 impl Guild {
+    /// The active threads under `parent` (a text channel or a forum), newest
+    /// first.
+    pub fn threads_of(&self, parent: Snowflake) -> impl Iterator<Item = &Channel> {
+        self.threads
+            .iter()
+            .filter(move |thread| thread.parent_id == Some(parent))
+    }
+
+    /// Takes in a thread that was created or changed: added if it is new,
+    /// replaced if it is known, forgotten if it is now archived. Something
+    /// that is not a thread is ignored. Says whether the list changed.
+    pub fn put_thread(&mut self, thread: &Channel) -> bool {
+        if thread.kind != ChannelKind::Thread {
+            return false;
+        }
+        if thread.archived {
+            return self.remove_thread(thread.id);
+        }
+        let before = self.threads.clone();
+        match self.threads.iter_mut().find(|known| known.id == thread.id) {
+            Some(known) => known.clone_from(thread),
+            None => self.threads.push(thread.clone()),
+        }
+        self.threads
+            .sort_by_key(|known| std::cmp::Reverse(known.id));
+        self.threads.truncate(MAX_THREADS);
+        self.threads != before
+    }
+
+    /// Forgets a thread. Says whether there was one.
+    pub fn remove_thread(&mut self, id: Snowflake) -> bool {
+        let before = self.threads.len();
+        self.threads.retain(|known| known.id != id);
+        self.threads.len() != before
+    }
+
+    /// Replaces the threads under the channels in `parents` with `threads`, or
+    /// all of them if no channel is named, as Discord does when it tells what
+    /// is active. Says whether the list changed.
+    pub fn sync_threads(&mut self, parents: Option<&[Snowflake]>, threads: Vec<Channel>) -> bool {
+        let before = self.threads.clone();
+        self.threads.retain(|known| {
+            parents.is_some_and(|named| {
+                known
+                    .parent_id
+                    .is_none_or(|parent| !named.contains(&parent))
+            })
+        });
+        for thread in threads {
+            if thread.kind == ChannelKind::Thread
+                && !thread.archived
+                && !self.threads.iter().any(|known| known.id == thread.id)
+            {
+                self.threads.push(thread);
+            }
+        }
+        self.threads
+            .sort_by_key(|known| std::cmp::Reverse(known.id));
+        self.threads.truncate(MAX_THREADS);
+        self.threads != before
+    }
+
     /// The channels in the order the Discord client lists them: those outside a
     /// category first, then each category (by position) followed by its
     /// channels. Inside each group text channels come before voice ones, then
@@ -441,6 +528,53 @@ pub const MAX_SHOWN: usize = 10;
 
 /// How long a file name or the title of a card is kept at most.
 const MAX_LABEL_CHARS: usize = 200;
+
+/// A channel in a list that may hold things that are not understood.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MaybeChannel {
+    Channel(Box<Channel>),
+    Other(serde::de::IgnoredAny),
+}
+
+/// What `thread_metadata` may be: only whether the thread is archived is read.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ThreadMetadata {
+    Fields {
+        #[serde(default, deserialize_with = "loose_flag")]
+        archived: bool,
+    },
+    Other(serde::de::IgnoredAny),
+}
+
+/// Whether a thread's metadata says it is archived. A metadata that is not
+/// understood says no.
+fn archived_flag<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(matches!(
+        Option::<ThreadMetadata>::deserialize(deserializer)?,
+        Some(ThreadMetadata::Fields { archived: true })
+    ))
+}
+
+/// The active threads of a list: the ones that are understood and are threads
+/// and not archived, newest first, at most [`MAX_THREADS`]. One that is odd
+/// does not lose the server.
+pub(crate) fn thread_list<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Channel>, D::Error> {
+    let mut threads: Vec<Channel> = Vec::<MaybeChannel>::deserialize(deserializer)?
+        .into_iter()
+        .filter_map(|maybe| match maybe {
+            MaybeChannel::Channel(channel) => Some(*channel),
+            MaybeChannel::Other(_) => None,
+        })
+        .filter(|channel| channel.kind == ChannelKind::Thread && !channel.archived)
+        .collect();
+    threads.sort_by_key(|thread| std::cmp::Reverse(thread.id));
+    threads.truncate(MAX_THREADS);
+    Ok(threads)
+}
 
 /// Keeps the first [`MAX_SHOWN`] of a list, so that a message cannot carry an
 /// arbitrary number of them into memory.
@@ -1276,7 +1410,7 @@ mod tests {
 
     #[test]
     fn channel_kinds_follow_discords_numbers() {
-        let kinds: Vec<ChannelKind> = [0_u8, 1, 2, 3, 4, 5, 13, 15, 99]
+        let kinds: Vec<ChannelKind> = [0_u8, 1, 2, 3, 4, 5, 10, 11, 12, 13, 15, 16, 99]
             .into_iter()
             .map(ChannelKind::from)
             .collect();
@@ -1289,7 +1423,11 @@ mod tests {
                 ChannelKind::GroupDirectMessage,
                 ChannelKind::Category,
                 ChannelKind::Announcement,
+                ChannelKind::Thread,
+                ChannelKind::Thread,
+                ChannelKind::Thread,
                 ChannelKind::Stage,
+                ChannelKind::Forum,
                 ChannelKind::Forum,
                 ChannelKind::Other(99),
             ]
@@ -1298,13 +1436,15 @@ mod tests {
 
     #[test]
     fn only_some_channels_are_lists_of_messages() {
-        let readable: Vec<bool> = [0_u8, 1, 2, 3, 4, 5, 13, 15, 99]
+        let readable: Vec<bool> = [0_u8, 1, 2, 3, 4, 5, 11, 13, 15, 99]
             .into_iter()
             .map(|number| ChannelKind::from(number).has_messages())
             .collect();
         assert_eq!(
             readable,
-            [true, true, false, true, false, true, false, false, false]
+            [
+                true, true, false, true, false, true, true, false, false, false
+            ]
         );
     }
 
@@ -1921,5 +2061,140 @@ mod tests {
             card(&long).map(|label| label.chars().count()),
             Some(MAX_LABEL_CHARS)
         );
+    }
+
+    fn thread(id: u64, parent: u64, extra: &str) -> Channel {
+        serde_json::from_str(&format!(
+            r#"{{"id":"{id}","type":11,"name":"t{id}","parent_id":"{parent}"{extra}}}"#
+        ))
+        .unwrap()
+    }
+
+    fn thread_ids(guild: &Guild) -> Vec<u64> {
+        guild.threads.iter().map(|t| t.id.get()).collect()
+    }
+
+    fn id(number: u64) -> Snowflake {
+        number.to_string().parse().unwrap()
+    }
+
+    #[test]
+    fn a_server_lists_its_active_threads_newest_first() {
+        let guild: Guild = serde_json::from_str(
+            r#"{"id":"1","name":"G","channels":[{"id":"20","type":0,"name":"chat"}],
+                "threads":[
+                  {"id":"31","type":11,"name":"old","parent_id":"20",
+                   "thread_metadata":{"archived":false,"auto_archive_duration":60}},
+                  {"id":"33","type":12,"name":"private","parent_id":"20"},
+                  {"id":"32","type":10,"name":"news","parent_id":"20"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(thread_ids(&guild), [33, 32, 31]);
+        assert_eq!(guild.threads_of(id(20)).count(), 3);
+        assert_eq!(guild.threads_of(id(21)).count(), 0);
+        // They are not channels of the server.
+        assert_eq!(guild.channels.len(), 1);
+    }
+
+    #[test]
+    fn archived_threads_and_odd_entries_are_left_out_without_losing_the_server() {
+        let guild: Guild = serde_json::from_str(
+            r#"{"id":"1","name":"G","threads":[
+                  {"id":"31","type":11,"name":"put away","parent_id":"20",
+                   "thread_metadata":{"archived":true}},
+                  7, "x", null, {"id":"nope"}, {"type":11},
+                  {"id":"32","type":0,"name":"not a thread"},
+                  {"id":"33","type":11,"name":"odd metadata","parent_id":"20",
+                   "thread_metadata":"?"},
+                  {"id":"34","type":11,"name":"odd flag","parent_id":"20",
+                   "thread_metadata":{"archived":"yes"}},
+                  {"id":"35","type":11,"name":"fine","parent_id":"20"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(thread_ids(&guild), [35, 34, 33]);
+        assert!(guild.threads.iter().all(|thread| !thread.archived));
+        // A thread that is not a list at all is an odd server, not a crash.
+        assert!(
+            serde_json::from_str::<Guild>(r#"{"id":"1","name":"G","threads":"many"}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn a_server_keeps_no_more_threads_than_it_may() {
+        let many: Vec<String> = (1..=MAX_THREADS as u64 + 30)
+            .map(|n| format!(r#"{{"id":"{n}","type":11,"parent_id":"20"}}"#))
+            .collect();
+        let guild: Guild = serde_json::from_str(&format!(
+            r#"{{"id":"1","name":"G","threads":[{}]}}"#,
+            many.join(",")
+        ))
+        .unwrap();
+        assert_eq!(guild.threads.len(), MAX_THREADS);
+        assert_eq!(
+            guild.threads[0].id.get(),
+            MAX_THREADS as u64 + 30,
+            "the newest"
+        );
+        // One that arrives later takes its place by age too.
+        let mut guild = guild;
+        assert!(guild.put_thread(&thread(5_000, 20, "")));
+        assert_eq!(guild.threads.len(), MAX_THREADS);
+        assert_eq!(guild.threads[0].id.get(), 5_000);
+        assert!(
+            !guild.put_thread(&thread(1, 20, "")),
+            "the oldest is the one that goes"
+        );
+    }
+
+    #[test]
+    fn a_thread_is_added_replaced_and_put_away() {
+        let mut guild = guild_of("");
+        assert!(guild.put_thread(&thread(31, 20, "")));
+        assert!(guild.put_thread(&thread(32, 20, "")));
+        assert_eq!(thread_ids(&guild), [32, 31]);
+        // The same thread again changes nothing; a new name does.
+        assert!(!guild.put_thread(&thread(31, 20, "")));
+        let mut renamed = thread(31, 20, "");
+        renamed.name = Some("renamed".to_owned());
+        assert!(guild.put_thread(&renamed));
+        assert_eq!(guild.threads[1].name.as_deref(), Some("renamed"));
+        // Archived is gone; archiving what is not there changes nothing.
+        let archived = thread(31, 20, r#","thread_metadata":{"archived":true}"#);
+        assert!(archived.archived);
+        assert!(guild.put_thread(&archived));
+        assert!(!guild.put_thread(&archived));
+        assert_eq!(thread_ids(&guild), [32]);
+        // Only threads are taken in.
+        let text: Channel = serde_json::from_str(r#"{"id":"9","type":0,"name":"x"}"#).unwrap();
+        assert!(!guild.put_thread(&text));
+        assert!(guild.remove_thread(id(32)));
+        assert!(!guild.remove_thread(id(32)));
+    }
+
+    #[test]
+    fn a_list_of_active_threads_replaces_those_of_the_channels_it_names() {
+        let mut guild = guild_of("");
+        for (thread_id, parent) in [(31, 20), (32, 21), (33, 22)] {
+            guild.put_thread(&thread(thread_id, parent, ""));
+        }
+        // Channel 20 and 21 are named: their threads are replaced, 22's stays.
+        let changed = guild.sync_threads(
+            Some(&[id(20), id(21)]),
+            vec![thread(40, 20, ""), thread(41, 21, ""), thread(40, 20, "")],
+        );
+        assert!(changed);
+        assert_eq!(thread_ids(&guild), [41, 40, 33]);
+        // The same list again changes nothing.
+        assert!(!guild.sync_threads(
+            Some(&[id(20), id(21)]),
+            vec![thread(41, 21, ""), thread(40, 20, "")]
+        ));
+        // No channel named: everything is replaced.
+        assert!(guild.sync_threads(None, vec![thread(50, 20, "")]));
+        assert_eq!(thread_ids(&guild), [50]);
+        // What is not an active thread is not taken in.
+        let text: Channel = serde_json::from_str(r#"{"id":"9","type":0}"#).unwrap();
+        let archived = thread(51, 20, r#","thread_metadata":{"archived":true}"#);
+        assert!(!guild.sync_threads(Some(&[id(20)]), vec![thread(50, 20, ""), text, archived]));
     }
 }
