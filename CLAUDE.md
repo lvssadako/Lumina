@@ -40,8 +40,9 @@ crates/lumina-theme     theme.toml format, Color (WCAG contrast), validation,
 crates/lumina-plugin    plugin.toml format, Permission model
 crates/lumina-discord   Discord layer, no network code yet: redacting `Token`, access tiers
                         and consent (`Access`, `Consent`, `NOTICE`), `Snowflake`, the
-                        plain-data model (`User`, `Guild`, `Channel`, `Message`) and
+                        plain-data model (`User`, `Guild`, `Channel`, `Message`),
                         the gateway protocol as an I/O-free state machine (`gateway`)
+                        and `State`, the bounded read model the window will show
 crates/lumina-app       binary `lumina`; the only crate that knows iced: window state
                         (`app`, `shell`, made-up `sample` conversation), styles from a
                         palette (`look`), drawing

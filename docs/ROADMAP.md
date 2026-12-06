@@ -85,6 +85,8 @@ the session tier only behind its opt-in.
       (official tier first)
 - [ ] Gateway connection: the WebSocket that drives `Link`, with backoff
 - [x] REST rate-limit bookkeeping without I/O (`RateLimiter`)
+- [x] What the connection knows, built from events, with a bounded window of
+      messages per channel and in total (`State`)
 - [ ] Servers, channels and direct messages
 - [ ] Message list that keeps a bounded window of rows (a few hundred to about
       1,000), pages older messages in and drops the far end, and does not rebuild

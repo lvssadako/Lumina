@@ -83,6 +83,13 @@ impl From<u8> for ChannelKind {
 }
 
 impl ChannelKind {
+    /// Whether people talk in the channel rather than type: the Discord client
+    /// lists these after the text channels of the same category.
+    #[must_use]
+    pub fn is_voice_like(self) -> bool {
+        matches!(self, Self::Voice | Self::Stage)
+    }
+
     /// Whether the channel is a plain list of messages that can be read.
     #[must_use]
     pub fn has_messages(self) -> bool {
@@ -125,6 +132,45 @@ pub struct Guild {
     /// The channels, in no particular order.
     #[serde(default)]
     pub channels: Vec<Channel>,
+}
+
+impl Guild {
+    /// The channels in the order the Discord client lists them: those outside a
+    /// category first, then each category (by position) followed by its
+    /// channels. Inside each group text channels come before voice ones, then
+    /// by position, then by id. A channel whose category is not in the list
+    /// counts as outside any category.
+    #[must_use]
+    pub fn ordered_channels(&self) -> Vec<&Channel> {
+        let key = |channel: &&Channel| (channel.kind.is_voice_like(), channel.position, channel.id);
+        let is_category = |channel: &&Channel| channel.kind == ChannelKind::Category;
+        let mut categories: Vec<&Channel> = self.channels.iter().filter(is_category).collect();
+        categories.sort_by_key(key);
+        let belongs_to =
+            |channel: &Channel, category: &Channel| channel.parent_id == Some(category.id);
+        let mut ordered: Vec<&Channel> = self
+            .channels
+            .iter()
+            .filter(|channel| !is_category(channel))
+            .filter(|channel| {
+                !categories
+                    .iter()
+                    .any(|category| belongs_to(channel, category))
+            })
+            .collect();
+        ordered.sort_by_key(key);
+        for category in categories {
+            ordered.push(category);
+            let mut children: Vec<&Channel> = self
+                .channels
+                .iter()
+                .filter(|channel| !is_category(channel) && belongs_to(channel, category))
+                .collect();
+            children.sort_by_key(key);
+            ordered.extend(children);
+        }
+        ordered
+    }
 }
 
 /// A message.
@@ -526,6 +572,93 @@ mod tests {
         assert_eq!(guild.channels[1].position, 2);
         assert_eq!(guild.channels[2].parent_id, None);
         assert_eq!(guild.channels[2].position, 0);
+    }
+
+    fn names(guild: &Guild) -> Vec<&str> {
+        guild
+            .ordered_channels()
+            .into_iter()
+            .map(|channel| channel.name.as_deref().unwrap_or("?"))
+            .collect()
+    }
+
+    fn guild_of(channels: &str) -> Guild {
+        serde_json::from_str(&format!(
+            r#"{{"id":"1","name":"G","channels":[{channels}]}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn channels_are_listed_like_the_discord_client_does() {
+        let guild = guild_of(
+            r#"{"id":"20","type":4,"name":"Voice Rooms","position":1},
+               {"id":"21","type":2,"name":"lounge","parent_id":"20","position":0},
+               {"id":"22","type":0,"name":"chat","parent_id":"20","position":5},
+               {"id":"10","type":4,"name":"Info","position":0},
+               {"id":"11","type":0,"name":"rules","parent_id":"10","position":1},
+               {"id":"12","type":0,"name":"news","parent_id":"10","position":0},
+               {"id":"30","type":2,"name":"afk","position":0},
+               {"id":"31","type":0,"name":"welcome","position":3},
+               {"id":"32","type":0,"name":"first","position":1},
+               {"id":"33","type":13,"name":"stage","position":0}"#,
+        );
+        assert_eq!(
+            names(&guild),
+            [
+                // Outside any category: text, then voice, by position.
+                "first",
+                "welcome",
+                "afk",
+                "stage",
+                // Categories by position, their channels under them.
+                "Info",
+                "news",
+                "rules",
+                "Voice Rooms",
+                "chat",
+                "lounge",
+            ]
+        );
+    }
+
+    #[test]
+    fn equal_positions_fall_back_to_the_id() {
+        let guild = guild_of(
+            r#"{"id":"9","type":0,"name":"nine","position":1},
+               {"id":"8","type":0,"name":"eight","position":1}"#,
+        );
+        assert_eq!(names(&guild), ["eight", "nine"]);
+    }
+
+    #[test]
+    fn a_channel_whose_category_is_missing_is_listed_outside_any() {
+        let guild = guild_of(
+            r#"{"id":"2","type":0,"name":"lost","parent_id":"999","position":0},
+               {"id":"3","type":0,"name":"home","position":1}"#,
+        );
+        assert_eq!(names(&guild), ["lost", "home"]);
+    }
+
+    #[test]
+    fn every_channel_is_listed_exactly_once() {
+        let guild = guild_of(
+            r#"{"id":"1","type":4,"position":0},{"id":"2","type":0,"parent_id":"1"},
+               {"id":"3","type":0},{"id":"4","type":4},{"id":"5","type":15,"parent_id":"4"},
+               {"id":"6","type":2,"parent_id":"7"}"#,
+        );
+        let mut listed: Vec<u64> = guild
+            .ordered_channels()
+            .iter()
+            .map(|c| c.id.get())
+            .collect();
+        listed.sort_unstable();
+        assert_eq!(listed, [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn a_guild_without_channels_lists_none() {
+        assert_eq!(guild_of("").ordered_channels().len(), 0);
     }
 
     #[test]

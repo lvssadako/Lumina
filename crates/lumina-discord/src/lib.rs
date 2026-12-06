@@ -15,6 +15,8 @@
 //!   text messages, with no socket and no clock, so it is tested offline.
 //! - [`CredentialStore`] and [`MemoryStore`]: where a [`Token`] is kept between
 //!   runs. The store backed by the operating system lives in the application.
+//! - [`State`]: the account, the servers and a bounded window of recent messages
+//!   per channel, built by folding gateway events: what the window reads.
 //! - [`RateLimiter`]: how long to wait before a REST request, from the rate-limit
 //!   headers, with no clock of its own.
 //! - [`Snowflake`]: an id that has been checked to be a number.
@@ -41,6 +43,7 @@ pub mod gateway;
 mod model;
 mod rate_limit;
 mod snowflake;
+mod state;
 mod token;
 
 pub use access::{Access, Consent, ConsentError, NOTICE, NOTICE_VERSION, Notice};
@@ -51,4 +54,5 @@ pub use gateway::{
 pub use model::{Channel, ChannelKind, Guild, Message, Timestamp, TimestampError, User};
 pub use rate_limit::{Limits, MAX_WAIT, RateLimiter, Route, parse_seconds};
 pub use snowflake::{Snowflake, SnowflakeError};
+pub use state::{BUDGET, Change, State, WINDOW};
 pub use token::Token;
