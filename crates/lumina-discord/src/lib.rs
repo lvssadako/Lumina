@@ -13,6 +13,8 @@
 //!   must read before the riskier one, and the record that they accepted it.
 //! - [`gateway`]: the gateway protocol as a state machine ([`Link`]) over plain
 //!   text messages, with no socket and no clock, so it is tested offline.
+//! - [`CredentialStore`] and [`MemoryStore`]: where a [`Token`] is kept between
+//!   runs. The store backed by the operating system lives in the application.
 //! - [`Snowflake`]: an id that has been checked to be a number.
 //! - [`User`], [`Guild`], [`Channel`], [`Message`] and [`Timestamp`]: what Discord
 //!   describes, as plain data read from untrusted JSON.
@@ -32,12 +34,14 @@
 //! - Keep the crate UI-free so it can be tested without a window.
 
 mod access;
+mod credentials;
 pub mod gateway;
 mod model;
 mod snowflake;
 mod token;
 
 pub use access::{Access, Consent, ConsentError, NOTICE, NOTICE_VERSION, Notice};
+pub use credentials::{CredentialStore, MemoryStore, StoreError};
 pub use gateway::{
     Action, GatewayUrl, GatewayUrlError, Intents, Link, LinkError, Outbound, Retry, Stop,
 };

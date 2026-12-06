@@ -79,7 +79,9 @@ the session tier only behind its opt-in.
       heartbeats, resume, close codes (`lumina-discord::Link`)
 - [x] Accounts, servers, channels and messages as checked plain data, with the
       gateway events that carry them (`User`, `Guild`, `Channel`, `Message`)
-- [ ] Sign-in and secure credential storage in the OS credential store
+- [x] Where a credential is kept: the `CredentialStore` trait and an in-memory
+      store for "do not remember me" and tests (`lumina-discord`)
+- [ ] Sign-in, and the credential store backed by the operating system's
       (official tier first)
 - [ ] Gateway connection: the WebSocket that drives `Link`, with backoff
 - [ ] Servers, channels and direct messages
