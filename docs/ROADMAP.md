@@ -111,6 +111,12 @@ the session tier only behind its opt-in.
       capped backoff (`lumina-discord::connection`), and the WebSocket transport
       (`lumina-net`), tested on the loopback address. Not yet run against
       Discord, and not yet started from the window
+- [x] The session tier's consent in the window: Settings, "Your own account"
+      shows the notice, records that it was accepted (its version and the date,
+      in the settings file; a record for another version is ignored), and turns
+      it off again by deleting the record and the credential of that tier. The
+      sign-in itself (email and password with the second factor the account has,
+      or a QR code) is not built (`lumina-app::session`)
 - [x] REST rate-limit bookkeeping without I/O (`RateLimiter`)
 - [x] What the connection knows, built from events, with a bounded window of
       messages per channel and in total (`State`)

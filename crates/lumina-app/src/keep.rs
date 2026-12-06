@@ -56,7 +56,7 @@ pub(crate) fn open() -> impl Future<Output = Opened> {
     }
 }
 
-/// The tier whose token is kept: the only one there is so far.
+/// The tier whose token a [`Keeper`] keeps unless told otherwise.
 const ACCESS: Access = Access::Official;
 
 /// What to do with the tokens a sign-in grants.
@@ -67,11 +67,27 @@ pub(crate) struct Keeper {
     vault: Option<Vault>,
     /// Whether the user wants to stay signed in.
     keep: bool,
+    /// Whose token it is: each tier has an entry of its own.
+    access: Access,
 }
 
 impl Keeper {
+    /// For the official tier.
     pub(crate) fn new(vault: Option<Vault>, keep: bool) -> Self {
-        Self { vault, keep }
+        Self {
+            vault,
+            keep,
+            access: ACCESS,
+        }
+    }
+
+    /// For the session tier.
+    pub(crate) fn session(vault: Option<Vault>, keep: bool) -> Self {
+        Self {
+            vault,
+            keep,
+            access: Access::Session,
+        }
     }
 
     /// Whether a token is kept when one is granted: the user wants it and there
@@ -86,7 +102,7 @@ impl Keeper {
     pub(crate) fn granted(&self, token: &Token) -> Option<String> {
         let vault = self.vault.as_deref()?;
         if self.keep {
-            vault.save(ACCESS, token).err().map(|error| {
+            vault.save(self.access, token).err().map(|error| {
                 tracing::warn!(%error, "could not keep the sign-in");
                 format!(
                     "You are signed in, but Lumina could not keep the sign-in for next \
@@ -94,7 +110,7 @@ impl Keeper {
                 )
             })
         } else {
-            vault.forget(ACCESS).err().map(|error| {
+            vault.forget(self.access).err().map(|error| {
                 tracing::warn!(%error, "could not forget an earlier sign-in");
                 format!("Lumina could not remove the earlier saved sign-in: {error}.")
             })
@@ -107,7 +123,7 @@ impl Keeper {
         let Some(vault) = self.vault.as_deref() else {
             return Ok(None);
         };
-        vault.load(ACCESS).map_err(|error| {
+        vault.load(self.access).map_err(|error| {
             tracing::warn!(%error, "could not read the saved sign-in");
             format!("Lumina could not read the saved sign-in: {error}.")
         })
@@ -118,7 +134,7 @@ impl Keeper {
         let Some(vault) = self.vault.as_deref() else {
             return Ok(());
         };
-        vault.forget(ACCESS).map_err(|error| {
+        vault.forget(self.access).map_err(|error| {
             tracing::warn!(%error, "could not forget the saved sign-in");
             format!("Lumina could not remove the saved sign-in from the credential store: {error}.")
         })
@@ -271,5 +287,36 @@ pub(crate) mod tests {
         keeper(&store, true).forget().unwrap();
         assert_eq!(kept(&store), None);
         assert_eq!(keeper(&store, true).forget(), Ok(()), "twice is fine");
+    }
+
+    #[test]
+    fn each_tier_keeps_and_forgets_only_its_own_token() {
+        let store = Arc::new(Flaky::default());
+        store
+            .inner
+            .save(Access::Official, &Token::new("official"))
+            .unwrap();
+        let vault: Vault = Arc::clone(&store) as Vault;
+        let session = Keeper::session(Some(vault), true);
+
+        assert!(session.saved().unwrap().is_none(), "not the official one");
+        assert_eq!(session.granted(&Token::new("session")), None);
+        assert_eq!(
+            session.saved().unwrap().unwrap().expose(),
+            "session",
+            "kept under the session tier"
+        );
+        session.forget().unwrap();
+        assert!(session.saved().unwrap().is_none());
+        assert_eq!(
+            store
+                .inner
+                .load(Access::Official)
+                .unwrap()
+                .unwrap()
+                .expose(),
+            "official",
+            "the official token is untouched"
+        );
     }
 }

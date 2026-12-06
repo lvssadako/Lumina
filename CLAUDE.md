@@ -64,7 +64,8 @@ crates/lumina-app       binary `lumina`; the only crate that knows iced: window 
                         flow and what the window knows of it (`account`), the
                         system's credential store (`os_store`) and what is kept in
                         it (`keep`), work done off the interface's thread
-                        (`blocking`).
+                        (`blocking`), the session tier's consent shown and
+                        remembered in Settings (`session`).
                         Runs on made-up preview data until the user signs in; the
                         sign-in shows the account and the server list only
 themes/builtin/         built-in themes: `<id>.toml` (palette only) or `<id>/` with

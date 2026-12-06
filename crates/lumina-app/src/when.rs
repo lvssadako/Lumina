@@ -32,6 +32,13 @@ pub(crate) fn when(at: Timestamp, now: Timestamp) -> String {
     }
 }
 
+/// A moment given as Unix seconds, as a date in UTC: "2026-12-06".
+pub(crate) fn date(unix_seconds: u64) -> String {
+    let seconds = i64::try_from(unix_seconds).unwrap_or(i64::MAX);
+    let (year, month, day) = Timestamp::from_unix_seconds(seconds).date();
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,5 +100,19 @@ mod tests {
             when(at("2026-12-07T08:00:00Z"), at(NOW)),
             "2026-12-07 08:00"
         );
+    }
+
+    #[test]
+    fn a_date_is_written_year_month_day_in_utc() {
+        assert_eq!(date(0), "1970-01-01");
+        assert_eq!(date(1_796_553_000), "2026-12-06");
+        // The last second of a day and the first of the next.
+        assert_eq!(date(1_796_601_599), "2026-12-06");
+        assert_eq!(date(1_796_601_600), "2026-12-07");
+    }
+
+    #[test]
+    fn a_date_far_beyond_the_calendar_does_not_panic() {
+        let _ = date(u64::MAX);
     }
 }

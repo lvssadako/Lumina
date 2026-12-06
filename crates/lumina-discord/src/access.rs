@@ -13,7 +13,7 @@ use thiserror::Error;
 ///
 /// Raise it whenever the notice changes in meaning: every stored [`Consent`]
 /// for an older version stops counting and the user is asked again.
-pub const NOTICE_VERSION: u32 = 1;
+pub const NOTICE_VERSION: u32 = 2;
 
 /// How Lumina reaches Discord.
 ///
@@ -186,8 +186,11 @@ pub const NOTICE: Notice = Notice {
     lead_in: "If you continue:",
     points: &[
         "Lumina signs in as you. Everything it sends is sent from your account.",
-        "Your login is stored in your operating system's credential store. Lumina never \
-         shows it or writes it to a file.",
+        "You type your email, password and, if your account has one, your second-factor \
+         code into Lumina itself, or scan a QR code with Discord's mobile app. Lumina \
+         sends them to Discord and nowhere else, and never stores them. Only what \
+         Discord gives back to keep you signed in is kept, in your operating system's \
+         credential store; Lumina never shows it or writes it to a file.",
         "Lumina only does what you do in its window. It does not automate your account.",
         "You can turn this off in Settings at any time. That signs you out and deletes \
          the stored login.",

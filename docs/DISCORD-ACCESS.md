@@ -30,7 +30,10 @@ cannot do is not offered until you opt in to the session tier.
 You can see which tier is active in the window (today there is only the
 official one: Settings, Account, and the user bar say you are signed in), and
 you can switch the session
-tier off in Settings at any time. Switching it off signs you out and deletes the
+tier off in Settings at any time. Settings, "Your own account", is where the
+notice below is shown: Lumina records that you accepted it (the notice's
+version and the date) and nothing else changes yet, because the sign-in of the
+session tier is not built. Switching it off signs you out and deletes the
 credential Lumina stored.
 
 ## What Lumina will never do, in either tier
@@ -69,8 +72,12 @@ This is shown in full before the first session sign-in:
 > If you continue:
 >
 > - Lumina signs in as you. Everything it sends is sent from your account.
-> - Your login is stored in your operating system's credential store. Lumina
->   never shows it or writes it to a file.
+> - You type your email, password and, if your account has one, your
+>   second-factor code into Lumina itself, or scan a QR code with Discord's
+>   mobile app. Lumina sends them to Discord and nowhere else, and never stores
+>   them. Only what Discord gives back to keep you signed in is kept, in your
+>   operating system's credential store; Lumina never shows it or writes it to a
+>   file.
 > - Lumina only does what you do in its window. It does not automate your
 >   account.
 > - You can turn this off in Settings at any time. That signs you out and

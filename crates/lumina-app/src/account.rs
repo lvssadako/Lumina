@@ -1660,4 +1660,23 @@ mod tests {
             assert_eq!(format!("{state:?}"), before);
         }
     }
+
+    #[test]
+    fn forgetting_the_session_tier_removes_its_token_and_not_the_official_one() {
+        let store = Arc::new(Flaky::default());
+        let vault: Vault = Arc::clone(&store) as Vault;
+        store
+            .save(Access::Official, &Token::new("official"))
+            .unwrap();
+        store.save(Access::Session, &Token::new("session")).unwrap();
+
+        let keeper = Keeper::session(Some(vault), false);
+        iced::futures::executor::block_on(forget_saved(keeper)).unwrap();
+
+        assert!(store.load(Access::Session).unwrap().is_none());
+        assert_eq!(
+            store.load(Access::Official).unwrap().unwrap().expose(),
+            "official"
+        );
+    }
 }

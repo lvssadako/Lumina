@@ -13,6 +13,12 @@
 //! Nothing secret belongs here. Credentials go to the operating system's
 //! credential store, never to a plain file: the note that one is kept is only a
 //! yes or no, so that Lumina does not go and ask the store when it is not.
+//!
+//! The one other thing the file records is the consent of
+//! [ADR 0003](../../../docs/adr/0003-discord-access-model.md): which version of
+//! the notice the user accepted, and when. It is what lets the window offer the
+//! session tier; a file that merely says "session" is not a valid file, and a
+//! record for another version of the notice does not count.
 
 use std::{
     fs,
@@ -21,6 +27,7 @@ use std::{
 };
 
 use lumina_core::ExtensionId;
+use lumina_discord::Consent;
 use serde::{Deserialize, Serialize};
 
 /// The version of the file format this build reads and writes.
@@ -80,6 +87,20 @@ pub(crate) struct Settings {
     /// means none is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     saved_sign_in: Option<bool>,
+    /// The notice of the session tier the user accepted. Last, because it is a
+    /// table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_consent: Option<ConsentRecord>,
+}
+
+/// What the file says about the notice that was accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConsentRecord {
+    /// The version of the notice.
+    notice_version: u32,
+    /// When it was accepted, as Unix time in seconds.
+    accepted_at: u64,
 }
 
 impl Default for Settings {
@@ -89,6 +110,7 @@ impl Default for Settings {
             theme: None,
             keep_signed_in: None,
             saved_sign_in: None,
+            session_consent: None,
         }
     }
 }
@@ -136,6 +158,27 @@ impl Settings {
             return false;
         }
         self.saved_sign_in = saved.then_some(true);
+        true
+    }
+
+    /// The consent to the session tier on record, if there is one for the
+    /// notice this build shows. A record for another version counts as none.
+    pub(crate) fn session_consent(&self) -> Option<Consent> {
+        let record = self.session_consent?;
+        Consent::restore(record.notice_version, record.accepted_at).ok()
+    }
+
+    /// Records `consent`, or, for `None`, removes the record. Returns `false`
+    /// if nothing changed.
+    pub(crate) fn set_session_consent(&mut self, consent: Option<&Consent>) -> bool {
+        let record = consent.map(|consent| ConsentRecord {
+            notice_version: consent.notice_version(),
+            accepted_at: consent.accepted_at(),
+        });
+        if self.session_consent == record {
+            return false;
+        }
+        self.session_consent = record;
         true
     }
 
@@ -422,5 +465,71 @@ mod tests {
         let tmp = TempDir::new();
         let path = file(&tmp, "schema = 99\n");
         assert_eq!(Settings::load_or_default(&path), Settings::default());
+    }
+
+    #[test]
+    fn there_is_no_consent_at_first_and_the_file_says_nothing_about_it() {
+        let tmp = TempDir::new();
+        let path = tmp.path().join("settings.toml");
+        let settings = Settings::default();
+        assert_eq!(settings.session_consent(), None);
+        settings.save(&path).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(!written.contains("session"), "{written}");
+    }
+
+    #[test]
+    fn a_consent_is_recorded_survives_a_restart_and_can_be_removed() {
+        let tmp = TempDir::new();
+        let path = tmp.path().join("settings.toml");
+        let mut settings = Settings::default();
+        let consent = Consent::accept(1_700_000_000);
+        assert!(settings.set_session_consent(Some(&consent)));
+        assert!(!settings.set_session_consent(Some(&consent)), "already so");
+        settings.set_theme(&id("nocturne"));
+        settings.save(&path).unwrap();
+
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.session_consent(), Some(consent));
+        assert_eq!(loaded.theme(), Some(&id("nocturne")));
+
+        let mut loaded = loaded;
+        assert!(loaded.set_session_consent(None));
+        assert!(!loaded.set_session_consent(None));
+        loaded.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap().session_consent(), None);
+        assert!(!fs::read_to_string(&path).unwrap().contains("session"));
+    }
+
+    #[test]
+    fn a_consent_for_another_notice_does_not_count() {
+        let tmp = TempDir::new();
+        for version in [0, lumina_discord::NOTICE_VERSION + 1] {
+            let path = file(
+                &tmp,
+                &format!(
+                    "schema = 1\n[session_consent]\nnotice_version = {version}\n\
+                     accepted_at = 5\n"
+                ),
+            );
+            let settings = Settings::load(&path).unwrap();
+            assert_eq!(settings.session_consent(), None, "version {version}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_just_says_session_is_not_a_consent() {
+        let tmp = TempDir::new();
+        for text in [
+            "schema = 1\nsession = true\n",
+            "schema = 1\naccess = \"session\"\n",
+            "schema = 1\nsession_consent = true\n",
+            "schema = 1\n[session_consent]\naccepted = true\n",
+            "schema = 1\n[session_consent]\nnotice_version = 2\n",
+        ] {
+            let path = file(&tmp, text);
+            assert!(Settings::load(&path).is_err(), "{text}");
+            assert_eq!(Settings::load_or_default(&path).session_consent(), None);
+        }
     }
 }

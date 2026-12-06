@@ -671,6 +671,8 @@ fn settings_page(app: &App) -> Element<'_, Message> {
     let mut page = column![
         heading("Account"),
         account_section(app),
+        heading("Your own account"),
+        session_section(app),
         heading("Appearance"),
         text("Pick a theme. It changes straight away.")
             .size(14)
@@ -870,6 +872,66 @@ fn account_section(app: &App) -> Element<'_, Message> {
                 Control::Primary,
             ));
         }
+    }
+    section.into()
+}
+
+/// The session tier: the notice that has to be read before anything else, and
+/// what follows once it was accepted.
+fn session_section(app: &App) -> Element<'_, Message> {
+    let look = app.look();
+    let session = app.session();
+    let action = |label: &'static str, message: Message| {
+        button(text(label).size(14))
+            .padding(Padding::from([8.0, 18.0]))
+            .on_press(message)
+            .style(move |_theme, status| look.control(Control::Bar, status))
+    };
+    let muted = |words: String| text(words).size(13).color(look.muted());
+
+    let mut section = column![].spacing(10);
+    if session.is_reading() {
+        // Neither button is the primary one: nothing here asks to be pressed.
+        let notice = lumina_discord::NOTICE;
+        section = section.push(text(notice.title).font(bold()).size(16));
+        for paragraph in notice.paragraphs {
+            section = section.push(text(*paragraph).size(14));
+        }
+        section = section.push(text(notice.lead_in).size(14));
+        for point in notice.points {
+            section = section.push(text(format!("•  {point}")).size(14));
+        }
+        section = section.push(text(notice.closing).size(14));
+        section = section.push(
+            row![
+                action(notice.accept, Message::SessionAccepted),
+                action(notice.cancel, Message::SessionDeclined),
+            ]
+            .spacing(8),
+        );
+    } else if let Some(consent) = session.consent() {
+        section = section
+            .push(text("You accepted the notice about signing in with your own account.").size(15))
+            .push(muted(format!(
+                "Accepted on {}. Signing in with your own account is not built yet: \
+                 Lumina still shows only what the official APIs give.",
+                crate::when::date(consent.accepted_at())
+            )))
+            .push(action("Turn this off", Message::SessionTurnedOff));
+    } else {
+        section = section
+            .push(muted(
+                "Discord's official APIs show your name and your servers, but not your \
+                 channels or messages. Signing in with your own account can show them, \
+                 but Discord's rules do not allow it from programs that are not its own, \
+                 and it can get your account restricted or banned. It is off, and stays \
+                 off until you read the notice and accept it."
+                    .to_owned(),
+            ))
+            .push(action("Read the notice…", Message::SessionNoticeRequested));
+    }
+    if let Some(problem) = app.session_problem() {
+        section = section.push(text(problem).size(13).color(look.warning()));
     }
     section.into()
 }

@@ -17,6 +17,7 @@ mod look;
 mod os_store;
 mod paths;
 mod preview;
+mod session;
 mod settings;
 mod shell;
 #[cfg(test)]

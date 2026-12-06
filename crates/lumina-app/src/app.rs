@@ -24,6 +24,7 @@ use crate::{
     keys::{self, Shortcut, Step},
     look::Look,
     paths, preview,
+    session::{self, Session},
     settings::Settings,
     shell::{ChannelId, Page, ServerId, Shell},
     themes, watch,
@@ -157,6 +158,10 @@ pub(crate) struct App {
     /// Why the sign-in could not be kept for next time, or why a kept one could
     /// not be removed.
     keep_problem: Option<String>,
+    /// The notice of the session tier and the consent to it.
+    session: Session,
+    /// Why what the session tier kept could not be removed.
+    session_problem: Option<String>,
     /// The theme the user chose, which may still be being prepared.
     active: Option<ExtensionId>,
     /// The theme being prepared in the background, if any.
@@ -225,6 +230,17 @@ pub(crate) enum Message {
     /// The kept sign-in was removed because the user chose not to keep it:
     /// `Err` has the words to tell the user.
     Forgotten(Result<(), String>),
+    /// The user asked to read the notice of the session tier.
+    SessionNoticeRequested,
+    /// The user pressed the button that accepts the notice.
+    SessionAccepted,
+    /// The user pressed Cancel on the notice.
+    SessionDeclined,
+    /// The user turned the session tier off.
+    SessionTurnedOff,
+    /// What the session tier kept was removed: `Err` has the words to tell the
+    /// user.
+    SessionForgotten(Result<(), String>),
     /// A key was pressed that means something.
     Shortcut(Shortcut),
 }
@@ -257,6 +273,7 @@ impl App {
         app.start_preview(now());
         app.folder_state = themes::folder_state(user_dir.as_deref());
         app.user_dir = user_dir;
+        app.session = Session::new(settings.session_consent());
         app.settings = settings;
         app.settings_file = settings_file;
         app.watch_active();
@@ -287,6 +304,8 @@ impl App {
             vault: None,
             grant: None,
             keep_problem: None,
+            session: Session::default(),
+            session_problem: None,
             switching: active.clone(),
             active,
             look,
@@ -333,13 +352,48 @@ impl App {
             Message::VaultOpened(opened) => return self.vault_opened(opened, oauth::client_id()),
             Message::KeepToggled(keep) => return self.keep_toggled(keep),
             Message::Forgotten(result) => self.forgotten(result),
+            Message::SessionNoticeRequested => {
+                self.session.read_notice();
+            }
+            Message::SessionAccepted => self.session_accepted(),
+            Message::SessionDeclined => self.session.decline(),
+            Message::SessionTurnedOff => return self.session_turned_off(),
+            Message::SessionForgotten(result) => self.session_problem = result.err(),
             Message::Shortcut(shortcut) => return self.run_shortcut(shortcut),
             Message::FileDropped(file) => {
                 let _ = self.shell.open(Page::Settings);
                 self.import.drop_file(&file);
             }
         }
+        // The notice is only ever answered where it is shown: leaving Settings
+        // is the same as Cancel.
+        if self.session.is_reading() && self.shell.page() != Page::Settings {
+            self.session.decline();
+        }
         Task::none()
+    }
+
+    /// The user pressed the button that accepts the notice. It counts only if
+    /// the notice is on screen, and it is remembered for the next run.
+    fn session_accepted(&mut self) {
+        let Some(consent) = self.session.accept(session::unix_now()) else {
+            return;
+        };
+        self.session_problem = None;
+        if self.settings.set_session_consent(Some(&consent)) {
+            self.save_settings("that the notice was accepted");
+        }
+    }
+
+    /// The user turned the session tier off: the consent goes, and so does
+    /// whatever the tier kept.
+    fn session_turned_off(&mut self) -> Task<Message> {
+        self.session.revoke();
+        if self.settings.set_session_consent(None) {
+            self.save_settings("that the notice was not accepted");
+        }
+        let keeper = Keeper::session(self.keeper_vault(), false);
+        Task::future(async move { Message::SessionForgotten(account::forget_saved(keeper).await) })
     }
 
     /// What the window listens to besides its own widgets: files dropped on it,
@@ -824,6 +878,16 @@ impl App {
             Some(Opened(Err(words))) => Some(words),
             _ => None,
         }
+    }
+
+    /// The notice of the session tier and the consent to it.
+    pub(crate) fn session(&self) -> &Session {
+        &self.session
+    }
+
+    /// Why what the session tier kept could not be removed.
+    pub(crate) fn session_problem(&self) -> Option<&str> {
+        self.session_problem.as_deref()
     }
 
     /// Why the last attempt to keep or remove the sign-in failed.
@@ -2472,5 +2536,152 @@ danger = "#ff0000"
         let mut app = app();
         let _ = app.update(Message::SelectTheme(id("no-such-theme")));
         assert_eq!(app.active(), Some(&id("nocturne")));
+    }
+
+    // ------------------------------------------------------------ session tier
+
+    fn settings_text(file: &Path) -> String {
+        std::fs::read_to_string(file).unwrap_or_default()
+    }
+
+    #[test]
+    fn the_session_tier_is_off_at_first_and_nothing_is_written_about_it() {
+        let tmp = TempDir::new();
+        let file = tmp.path().join("settings.toml");
+        let mut app = app();
+        app.settings_file = Some(file.clone());
+        assert!(app.session().consent().is_none());
+        assert!(!app.session().is_reading());
+        let _ = app.update(Message::Open(Page::Settings));
+        assert!(!settings_text(&file).contains("session"));
+    }
+
+    #[test]
+    fn accepting_without_the_notice_on_screen_does_nothing() {
+        let tmp = TempDir::new();
+        let file = tmp.path().join("settings.toml");
+        let mut app = app();
+        app.settings_file = Some(file.clone());
+        let _ = app.update(Message::Open(Page::Settings));
+        let _ = app.update(Message::SessionAccepted);
+        assert!(app.session().consent().is_none());
+        assert!(app.settings.session_consent().is_none());
+        assert!(!file.exists(), "nothing was saved");
+    }
+
+    #[test]
+    fn reading_the_notice_is_not_accepting_it() {
+        let mut app = app();
+        let _ = app.update(Message::Open(Page::Settings));
+        let _ = app.update(Message::SessionNoticeRequested);
+        assert!(app.session().is_reading());
+        assert!(app.session().consent().is_none());
+        assert!(app.settings.session_consent().is_none());
+    }
+
+    #[test]
+    fn accepting_the_notice_is_remembered_with_its_version() {
+        let tmp = TempDir::new();
+        let file = tmp.path().join("settings.toml");
+        let mut app = app();
+        app.settings_file = Some(file.clone());
+        let _ = app.update(Message::Open(Page::Settings));
+        let _ = app.update(Message::SessionNoticeRequested);
+        let _ = app.update(Message::SessionAccepted);
+
+        assert!(app.session().consent().is_some());
+        assert!(!app.session().is_reading());
+        let written = settings_text(&file);
+        assert!(written.contains("[session_consent]"), "{written}");
+        assert!(
+            written.contains(&format!(
+                "notice_version = {}",
+                lumina_discord::NOTICE_VERSION
+            )),
+            "{written}"
+        );
+        // A new run finds it.
+        let again = Settings::load(&file).unwrap();
+        assert_eq!(again.session_consent(), app.session().consent().copied());
+    }
+
+    #[test]
+    fn cancelling_the_notice_leaves_the_session_tier_off() {
+        let tmp = TempDir::new();
+        let file = tmp.path().join("settings.toml");
+        let mut app = app();
+        app.settings_file = Some(file.clone());
+        let _ = app.update(Message::Open(Page::Settings));
+        let _ = app.update(Message::SessionNoticeRequested);
+        let _ = app.update(Message::SessionDeclined);
+        assert!(!app.session().is_reading());
+        // The button went with the notice: pressing it again is nothing.
+        let _ = app.update(Message::SessionAccepted);
+        assert!(app.session().consent().is_none());
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn leaving_settings_closes_the_notice() {
+        for leave in [Message::Open(Page::Home), Message::Back] {
+            let mut app = app();
+            let _ = app.update(Message::Open(Page::Settings));
+            let _ = app.update(Message::SessionNoticeRequested);
+            assert!(app.session().is_reading());
+            let _ = app.update(leave);
+            assert!(!app.session().is_reading());
+            let _ = app.update(Message::Open(Page::Settings));
+            let _ = app.update(Message::SessionAccepted);
+            assert!(app.session().consent().is_none(), "it was not on screen");
+        }
+    }
+
+    #[test]
+    fn a_notice_already_accepted_is_not_asked_again() {
+        let mut app = app();
+        let _ = app.update(Message::Open(Page::Settings));
+        let _ = app.update(Message::SessionNoticeRequested);
+        let _ = app.update(Message::SessionAccepted);
+        let _ = app.update(Message::SessionNoticeRequested);
+        assert!(!app.session().is_reading());
+    }
+
+    #[test]
+    fn turning_the_session_tier_off_removes_the_consent_from_the_file() {
+        let tmp = TempDir::new();
+        let file = tmp.path().join("settings.toml");
+        let mut app = app();
+        app.settings_file = Some(file.clone());
+        let _ = app.update(Message::Open(Page::Settings));
+        let _ = app.update(Message::SessionNoticeRequested);
+        let _ = app.update(Message::SessionAccepted);
+        assert!(settings_text(&file).contains("session_consent"));
+
+        let _ = app.update(Message::SessionTurnedOff);
+        assert!(app.session().consent().is_none());
+        assert!(app.settings.session_consent().is_none());
+        assert!(!settings_text(&file).contains("session"));
+        // And the notice is needed again.
+        let _ = app.update(Message::SessionNoticeRequested);
+        assert!(app.session().is_reading());
+    }
+
+    #[test]
+    fn what_the_session_tier_could_not_remove_is_told() {
+        let mut app = app();
+        let _ = app.update(Message::SessionForgotten(Err("locked".to_owned())));
+        assert_eq!(app.session_problem(), Some("locked"));
+        let _ = app.update(Message::SessionForgotten(Ok(())));
+        assert_eq!(app.session_problem(), None);
+    }
+
+    #[test]
+    fn the_official_sign_in_does_not_depend_on_the_session_tier() {
+        // A user who never opened the notice signs in the official way as ever.
+        let mut app = signed_in_app();
+        assert!(app.is_signed_in());
+        assert!(app.session().consent().is_none());
+        let _ = app.update(Message::SessionNoticeRequested);
+        assert!(app.is_signed_in());
     }
 }
