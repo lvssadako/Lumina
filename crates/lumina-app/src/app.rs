@@ -2,14 +2,24 @@
 
 use std::path::{Path, PathBuf};
 
-use iced::{Event, Subscription, Task, event, keyboard, widget::image, window};
+use iced::{
+    Event, Subscription, Task, clipboard, event,
+    futures::{StreamExt as _, stream},
+    keyboard,
+    widget::image,
+    window,
+};
 use lumina_core::ExtensionId;
-use lumina_discord::{Change, State, Timestamp, gateway::Event as GatewayEvent};
+use lumina_discord::{
+    Access, Change, CredentialStore, MemoryStore, Snowflake, State, Timestamp, Token,
+    gateway::Event as GatewayEvent, oauth,
+};
 use lumina_theme::{
     Backdrop, Color, Effects, InstalledTheme, Palette, Reload, Scheme, ThemeCatalog, ThemeReloader,
 };
 
 use crate::{
+    account::{self, Account, Next, Progress, SignIn},
     import::{ImportForm, Request},
     keys::{self, Shortcut, Step},
     look::Look,
@@ -137,6 +147,12 @@ pub(crate) struct App {
     data: State,
     /// Where the user is and what they have not read.
     shell: Shell,
+    /// Whether the user is signed in to Discord, and the sign-in under way.
+    sign_in: SignIn,
+    /// Where the token that ends the grant waits until the user signs out. In
+    /// memory only: it is lost when Lumina closes, and the user signs in again.
+    /// (The operating system's credential store is not built yet.)
+    credentials: MemoryStore,
     /// The theme the user chose, which may still be being prepared.
     active: Option<ExtensionId>,
     /// The theme being prepared in the background, if any.
@@ -185,6 +201,19 @@ pub(crate) enum Message {
     FileDropped(PathBuf),
     /// Time to look at the theme in use and at the themes folder for changes.
     CheckFiles,
+    /// The user asked to sign in with Discord.
+    SignInPressed,
+    /// The user asked to stop the sign-in that waits for the browser.
+    SignInCancelled,
+    /// The sign-in under way reported something.
+    SignInProgress(Progress),
+    /// The user asked to copy the address of Discord's sign-in page.
+    CopyAddress,
+    /// The user asked to sign out.
+    SignOutPressed,
+    /// Discord was asked to end the grant of a sign-in: `Err` has the words to
+    /// tell the user.
+    Revoked(Result<(), String>),
     /// A key was pressed that means something.
     Shortcut(Shortcut),
 }
@@ -240,6 +269,8 @@ impl App {
             settings_file: None,
             data: State::default(),
             shell: Shell::new(),
+            sign_in: SignIn::default(),
+            credentials: MemoryStore::default(),
             switching: active.clone(),
             active,
             look,
@@ -273,6 +304,16 @@ impl App {
             Message::ImportSubmitted => return self.start_import(),
             Message::Imported(result) => return self.finish_import(result),
             Message::CheckFiles => return self.check_files(),
+            Message::SignInPressed => return self.start_sign_in(oauth::client_id()),
+            Message::SignInCancelled => self.sign_in.cancel(),
+            Message::SignInProgress(progress) => return self.sign_in_progress(progress),
+            Message::CopyAddress => {
+                if let Some(address) = self.sign_in.address() {
+                    return clipboard::write(address.to_owned());
+                }
+            }
+            Message::SignOutPressed => return self.sign_out(),
+            Message::Revoked(result) => self.revoked(result),
             Message::Shortcut(shortcut) => return self.run_shortcut(shortcut),
             Message::FileDropped(file) => {
                 let _ = self.shell.open(Page::Settings);
@@ -302,6 +343,98 @@ impl App {
             let _ = self.update(Message::Gateway(event));
         }
         preview::mark_unread(&mut self.shell);
+    }
+
+    /// Starts signing in as the application `client` registered with Discord,
+    /// if there is one.
+    fn start_sign_in(&mut self, client: Option<Snowflake>) -> Task<Message> {
+        let Some(client) = client else {
+            self.sign_in.fail(
+                "Signing in is not available yet: the application that Discord needs for it \
+                 has not been registered.",
+            );
+            return Task::none();
+        };
+        let Some(cancel) = self.sign_in.begin() else {
+            return Task::none();
+        };
+        // The thread starts when the stream is first read, which is when the
+        // window runs this task.
+        Task::run(
+            stream::once(async move { account::start(client, cancel) }).flatten(),
+            Message::SignInProgress,
+        )
+    }
+
+    /// Takes in what the sign-in under way reported.
+    fn sign_in_progress(&mut self, progress: Progress) -> Task<Message> {
+        match self.sign_in.progress(progress) {
+            Next::Nothing => Task::none(),
+            Next::SignIn(account) => {
+                self.signed_in(*account);
+                Task::none()
+            }
+            Next::Revoke(token) => revoke_in_background(token),
+        }
+    }
+
+    /// Replaces the made-up preview with the account that signed in.
+    fn signed_in(&mut self, account: Account) {
+        let Account {
+            user,
+            guilds,
+            revocable,
+        } = account;
+        if let Err(error) = self.credentials.save(Access::Official, &revocable) {
+            tracing::warn!(%error, "could not keep the sign-in until it ends");
+        }
+        tracing::info!(
+            servers = guilds.len(),
+            "signed in with Discord's official APIs"
+        );
+        // Nothing of the preview may stay: the places it had do not exist.
+        self.shell = Shell::new();
+        let _ = self.data.sign_in(user, guilds);
+        self.shell.sync(&self.data);
+        let _ = self.shell.open(Page::Settings);
+    }
+
+    /// Signs out: forgets the account, goes back to the preview, and asks
+    /// Discord to end the grant.
+    fn sign_out(&mut self) -> Task<Message> {
+        self.forget_account()
+            .map_or_else(Task::none, revoke_in_background)
+    }
+
+    /// Forgets the account and brings the preview back. Gives the token that
+    /// ends the grant, if there is one; `None` if the user was not signed in.
+    fn forget_account(&mut self) -> Option<Token> {
+        if !self.sign_in.sign_out() {
+            return None;
+        }
+        let token = match self.credentials.load(Access::Official) {
+            Ok(token) => token,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the sign-in to end it");
+                None
+            }
+        };
+        if let Err(error) = self.credentials.forget(Access::Official) {
+            tracing::warn!(%error, "could not forget the sign-in");
+        }
+        let _ = self.data.sign_out();
+        self.shell = Shell::new();
+        self.start_preview(now());
+        let _ = self.shell.open(Page::Settings);
+        token
+    }
+
+    /// Takes in how asking Discord to end a grant went.
+    fn revoked(&mut self, result: Result<(), String>) {
+        if let Err(words) = result {
+            // Only if nothing else is going on: a new sign-in is more important.
+            self.sign_in.fail(words);
+        }
     }
 
     /// Takes in something that happened on the connection.
@@ -555,6 +688,17 @@ impl App {
         &self.shell
     }
 
+    /// Whether the user is signed in to Discord, and the sign-in under way.
+    pub(crate) const fn sign_in(&self) -> &SignIn {
+        &self.sign_in
+    }
+
+    /// Whether what the window shows is the user's own account and not the
+    /// made-up preview.
+    pub(crate) fn is_signed_in(&self) -> bool {
+        self.sign_in.is_signed_in()
+    }
+
     pub(crate) fn active(&self) -> Option<&ExtensionId> {
         self.active.as_ref()
     }
@@ -609,6 +753,14 @@ fn input_event(event: Event, status: event::Status) -> Option<Message> {
         }
         _ => None,
     }
+}
+
+/// Asks Discord to end the grant behind `token` without blocking the interface.
+fn revoke_in_background(token: Token) -> Task<Message> {
+    let Some(client) = oauth::client_id() else {
+        return Task::none();
+    };
+    Task::future(async move { Message::Revoked(account::revoke(client, token).await) })
 }
 
 /// Imports a wallpaper as a theme without blocking the interface.
@@ -1430,6 +1582,260 @@ danger = "#ff0000"
             lumina_discord::gateway::Incoming::Dispatch { event, .. } => event,
             other => panic!("{other:?}"),
         }
+    }
+
+    fn account(user: u64, servers: &[u64]) -> Account {
+        Account {
+            user: lumina_discord::User {
+                id: Snowflake::new(user).unwrap(),
+                username: "ada".to_owned(),
+                global_name: Some("Ada".to_owned()),
+                avatar: None,
+                bot: false,
+            },
+            guilds: servers
+                .iter()
+                .map(|number| lumina_discord::Guild {
+                    id: Snowflake::new(*number).unwrap(),
+                    name: format!("Server {number}"),
+                    icon: None,
+                    channels: Vec::new(),
+                })
+                .collect(),
+            revocable: Token::new("the-refresh-secret"),
+        }
+    }
+
+    fn client() -> Option<Snowflake> {
+        Snowflake::new(1_234)
+    }
+
+    /// An application whose user went through the browser and came back as Ada,
+    /// in servers 7 and 8.
+    fn signed_in_app() -> App {
+        let mut app = app();
+        // The user was looking at a made-up server when they decided to sign in.
+        let server = app.shell().servers()[0].id;
+        let _ = app.update(Message::Open(Page::Server(server)));
+        let _ = app.update(Message::Open(Page::Settings));
+        let _ = app.start_sign_in(client());
+        let _ = app.update(Message::SignInProgress(Progress::Finished(Ok(account(
+            42,
+            &[7, 8],
+        )))));
+        app
+    }
+
+    fn shown_name(app: &App) -> Option<&str> {
+        app.data().me().map(lumina_discord::User::display_name)
+    }
+
+    #[test]
+    fn signing_in_without_a_registered_application_says_so_and_changes_nothing() {
+        let mut app = app();
+        let _ = app.start_sign_in(None);
+        assert!(
+            matches!(app.sign_in(), SignIn::Failed(text) if text.contains("not been registered")),
+            "{:?}",
+            app.sign_in()
+        );
+        assert!(!app.is_signed_in());
+        assert_eq!(shown_name(&app), Some("Preview User"));
+    }
+
+    #[test]
+    fn starting_a_sign_in_waits_for_the_browser_and_only_one_at_a_time() {
+        let mut app = app();
+        let _ = app.start_sign_in(client());
+        assert!(matches!(app.sign_in(), SignIn::Waiting { .. }));
+        // The preview stays until the account arrives.
+        assert_eq!(shown_name(&app), Some("Preview User"));
+
+        // A second press neither starts another nor drops the first.
+        let _ = app.start_sign_in(client());
+        assert!(matches!(app.sign_in(), SignIn::Waiting { .. }));
+
+        let _ = app.update(Message::SignInCancelled);
+        assert!(matches!(app.sign_in(), SignIn::Stopping));
+        let _ = app.start_sign_in(client());
+        assert!(
+            matches!(app.sign_in(), SignIn::Stopping),
+            "not while the first is closing"
+        );
+        let _ = app.update(Message::SignInProgress(Progress::Finished(Err(
+            account::Stop::Cancelled,
+        ))));
+        assert!(matches!(app.sign_in(), SignIn::Idle));
+        assert_eq!(shown_name(&app), Some("Preview User"));
+    }
+
+    #[test]
+    fn an_account_that_signs_in_replaces_the_whole_preview() {
+        let app = signed_in_app();
+        assert!(app.is_signed_in());
+        assert_eq!(shown_name(&app), Some("Ada"));
+        assert_eq!(app.shell().user().name, "Ada");
+        let names: Vec<&str> = app
+            .shell()
+            .servers()
+            .iter()
+            .map(|server| server.name.as_str())
+            .collect();
+        assert_eq!(names, ["Server 7", "Server 8"]);
+        // Nothing made up is left: no messages, nothing unread, no way back to
+        // a server that is not there.
+        let general = Snowflake::new(101).unwrap();
+        assert_eq!(app.data().messages(general).count(), 0);
+        assert!(
+            app.shell()
+                .servers()
+                .iter()
+                .all(|server| !server.unread && server.mentions == 0)
+        );
+        // The way back leads to Home, not to a made-up server that is gone.
+        assert_eq!(app.shell().page(), Page::Settings);
+        let mut shell = app.shell().clone();
+        shell.back();
+        assert_eq!(shell.page(), Page::Home);
+        assert!(!shell.can_go_back());
+        // The token that ends the grant is kept, for signing out.
+        let kept = app.credentials.load(Access::Official).unwrap().unwrap();
+        assert_eq!(kept.expose(), "the-refresh-secret");
+    }
+
+    #[test]
+    fn the_account_of_a_user_with_no_servers_is_fine() {
+        let mut app = app();
+        let _ = app.start_sign_in(client());
+        let _ = app.update(Message::SignInProgress(Progress::Finished(Ok(account(
+            42,
+            &[],
+        )))));
+        assert!(app.is_signed_in());
+        assert_eq!(app.shell().servers(), []);
+        assert_eq!(app.shell().user().name, "Ada");
+    }
+
+    #[test]
+    fn signing_out_brings_the_preview_back_and_hands_over_the_token_once() {
+        let mut app = signed_in_app();
+        let token = app.forget_account().expect("there was a sign-in");
+        assert_eq!(token.expose(), "the-refresh-secret");
+
+        assert!(!app.is_signed_in());
+        assert!(matches!(app.sign_in(), SignIn::Idle));
+        assert_eq!(shown_name(&app), Some("Preview User"));
+        assert!(app.shell().servers().len() > 2, "the preview is back");
+        assert!(app.shell().servers().iter().any(|server| server.unread));
+        assert_eq!(app.shell().page(), Page::Settings);
+        // Nothing is left to read the token from.
+        assert!(app.credentials.load(Access::Official).unwrap().is_none());
+        assert!(app.forget_account().is_none(), "only once");
+    }
+
+    #[test]
+    fn signing_out_when_not_signed_in_changes_nothing() {
+        let mut app = app();
+        let before = app.shell().servers().len();
+        let _ = app.update(Message::SignOutPressed);
+        assert_eq!(shown_name(&app), Some("Preview User"));
+        assert_eq!(app.shell().servers().len(), before);
+    }
+
+    #[test]
+    fn a_grant_that_arrives_after_cancelling_is_not_used() {
+        let mut app = app();
+        let _ = app.start_sign_in(client());
+        let _ = app.update(Message::SignInCancelled);
+        let _ = app.update(Message::SignInProgress(Progress::Finished(Ok(account(
+            42,
+            &[7],
+        )))));
+        assert!(!app.is_signed_in());
+        assert_eq!(shown_name(&app), Some("Preview User"));
+        assert!(app.credentials.load(Access::Official).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_account_nobody_is_waiting_for_is_not_shown() {
+        let mut app = app();
+        let _ = app.update(Message::SignInProgress(Progress::Finished(Ok(account(
+            42,
+            &[7],
+        )))));
+        assert!(!app.is_signed_in());
+        assert_eq!(shown_name(&app), Some("Preview User"));
+        assert!(app.credentials.load(Access::Official).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_failed_sign_in_leaves_the_preview_and_says_why() {
+        let mut app = app();
+        let _ = app.start_sign_in(client());
+        let _ = app.update(Message::SignInProgress(Progress::Finished(Err(
+            account::Stop::Failed("because".to_owned()),
+        ))));
+        assert!(matches!(app.sign_in(), SignIn::Failed(text) if text == "because"));
+        assert_eq!(shown_name(&app), Some("Preview User"));
+        // And it can be tried again.
+        let _ = app.start_sign_in(client());
+        assert!(matches!(app.sign_in(), SignIn::Waiting { .. }));
+    }
+
+    #[test]
+    fn a_grant_that_could_not_be_ended_is_told_but_never_over_something_newer() {
+        let words = "could not end it".to_owned();
+
+        let mut app = app();
+        app.revoked(Err(words.clone()));
+        assert!(matches!(app.sign_in(), SignIn::Failed(text) if *text == words));
+
+        let mut signed_in = signed_in_app();
+        signed_in.revoked(Err(words.clone()));
+        assert!(signed_in.is_signed_in());
+
+        let mut waiting = app_with_waiting_sign_in();
+        waiting.revoked(Err(words));
+        assert!(matches!(waiting.sign_in(), SignIn::Waiting { .. }));
+
+        let mut fine = app_with_waiting_sign_in();
+        fine.revoked(Ok(()));
+        assert!(matches!(fine.sign_in(), SignIn::Waiting { .. }));
+    }
+
+    fn app_with_waiting_sign_in() -> App {
+        let mut app = app();
+        let _ = app.start_sign_in(client());
+        app
+    }
+
+    #[test]
+    fn every_stage_of_signing_in_can_be_drawn() {
+        let mut app = app();
+        let draw = |app: &App| drop(crate::view::view(app));
+        draw(&app);
+        let _ = app.start_sign_in(None);
+        draw(&app);
+        let _ = app.start_sign_in(client());
+        draw(&app);
+        let _ = app.update(Message::SignInProgress(Progress::Address(
+            "https://example.test/".to_owned(),
+        )));
+        draw(&app);
+        let _ = app.update(Message::SignInProgress(Progress::Returned));
+        draw(&app);
+        let _ = app.update(Message::SignInProgress(Progress::Finished(Ok(account(
+            42,
+            &[7, 8],
+        )))));
+        // Every page of a signed-in user: settings, home, a server.
+        draw(&app);
+        let _ = app.update(Message::Open(Page::Home));
+        draw(&app);
+        let _ = app.update(Message::Open(Page::Server(app.shell().servers()[0].id)));
+        draw(&app);
+        let _ = app.forget_account();
+        draw(&app);
     }
 
     #[test]

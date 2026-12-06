@@ -9,10 +9,11 @@ use iced::{
     font::Weight,
     widget::{button, column, container, image, row, scrollable, space, stack, text, text_input},
 };
-use lumina_discord::{Message as Chat, Snowflake, Timestamp};
+use lumina_discord::{Access, Message as Chat, Snowflake, Timestamp};
 use lumina_theme::{InstalledTheme, Scheme};
 
 use crate::{
+    account::{self, SignIn},
     app::{App, Message, now},
     import::State,
     keys,
@@ -190,7 +191,14 @@ fn sidebar(app: &App) -> Element<'_, Message> {
     let (title, body) = match app.shell().page() {
         Page::Home => (
             "Direct messages".to_owned(),
-            note("No conversations in the preview.", app),
+            note(
+                if app.is_signed_in() {
+                    "Direct messages are not available with this sign-in."
+                } else {
+                    "No conversations in the preview."
+                },
+                app,
+            ),
         ),
         Page::Server(id) => (
             app.shell()
@@ -273,6 +281,10 @@ fn channel_list(app: &App, server: ServerId) -> Element<'_, Message> {
         }
     }))
     .spacing(2);
+    if app.is_signed_in() {
+        // The official sign-in lists the servers and nothing inside them.
+        return note("Channels are not available with this sign-in.", app);
+    }
     let list: Element<'_, Message> = if shell.entries(server).is_empty() {
         note("This server has no text channels.", app)
     } else {
@@ -292,7 +304,7 @@ fn note<'a>(message: &'static str, app: &'a App) -> Element<'a, Message> {
 
 fn settings_menu(app: &App) -> Element<'_, Message> {
     let look = app.look();
-    let appearance = button(text("Appearance").size(14))
+    let appearance = button(text("Account and appearance").size(14))
         .width(Length::Fill)
         .padding(Padding::from([8.0, 12.0]))
         .style(move |_theme, status| look.control(Control::Row { selected: true }, status));
@@ -353,8 +365,11 @@ fn user_bar(app: &App) -> Element<'_, Message> {
             ..container::Style::default()
         });
 
-    let who = column![
-        text(user.name.clone()).font(bold()).size(13),
+    // The status is a toy of the preview: with a real account it would look as
+    // if it were sent to Discord, which it is not.
+    let status: Element<'_, Message> = if app.is_signed_in() {
+        text("Signed in").size(12).color(look.muted()).into()
+    } else {
         button(
             row![
                 dot,
@@ -369,10 +384,12 @@ fn user_bar(app: &App) -> Element<'_, Message> {
             background: None,
             text_color: look.muted(),
             ..button::Style::default()
-        }),
-    ]
-    .spacing(2)
-    .width(Length::Fill);
+        })
+        .into()
+    };
+    let who = column![text(user.name.clone()).font(bold()).size(13), status]
+        .spacing(2)
+        .width(Length::Fill);
 
     let settings = button(text("⚙").size(18))
         .padding(Padding::from([4.0, 8.0]))
@@ -407,7 +424,7 @@ fn main_area(app: &App) -> Element<'_, Message> {
                 format!("{} · # {channel}", s.name)
             },
         ),
-        Page::Settings => "Appearance".to_owned(),
+        Page::Settings => "Settings".to_owned(),
     };
 
     let nav_button = |glyph: &'static str, enabled: bool, message: Message| {
@@ -470,25 +487,43 @@ fn heading(label: &str) -> iced::widget::Text<'_> {
 
 fn home_page(app: &App) -> Element<'_, Message> {
     let look = app.look();
-    let card = container(
+    let to_settings = |label: &'static str| {
+        button(text(label).size(14))
+            .padding(Padding::from([8.0, 16.0]))
+            .on_press(Message::Open(Page::Settings))
+            .style(move |_theme, status| look.control(Control::Primary, status))
+    };
+    let body = if app.is_signed_in() {
+        column![
+            text("You are signed in").font(bold()).size(15),
+            text(
+                "Lumina can show who you are and which servers you are in. Channels, \
+                 messages and direct messages are not available with this kind of sign-in."
+            )
+            .size(14)
+            .color(look.muted()),
+            to_settings("Account and themes"),
+        ]
+    } else {
         column![
             text("This is a preview").font(bold()).size(15),
             text(
-                "Lumina cannot connect to Discord yet. The servers and the user you see \
+                "Lumina cannot show your Discord yet. The servers and the user you see \
                  are made up, so you can try the layout and the themes."
             )
             .size(14)
             .color(look.muted()),
-            button(text("Choose a theme").size(14))
-                .padding(Padding::from([8.0, 16.0]))
-                .on_press(Message::Open(Page::Settings))
-                .style(move |_theme, status| look.control(Control::Primary, status)),
+            to_settings(if account::available() {
+                "Sign in or choose a theme"
+            } else {
+                "Choose a theme"
+            }),
         ]
-        .spacing(12),
-    )
-    .padding(20)
-    .max_width(520)
-    .style(move |_| look.surface(Surface::Raised));
+    };
+    let card = container(body.spacing(12))
+        .padding(20)
+        .max_width(520)
+        .style(move |_| look.surface(Surface::Raised));
 
     column![heading("Welcome to Lumina"), card]
         .spacing(20)
@@ -496,7 +531,37 @@ fn home_page(app: &App) -> Element<'_, Message> {
         .into()
 }
 
+/// A server of a signed-in user: the official sign-in gives its name and no
+/// more, and the page says so instead of showing an empty chat.
+fn official_server_page<'a>(app: &'a App, server: &'a Server) -> Element<'a, Message> {
+    let look = app.look();
+    let card = container(
+        column![
+            text("Only the list of servers is available")
+                .font(bold())
+                .size(15),
+            text(
+                "Lumina is signed in with Discord's official APIs, which let it show \
+                 that you are in this server but not read its channels or messages."
+            )
+            .size(14)
+            .color(look.muted()),
+        ]
+        .spacing(12),
+    )
+    .padding(20)
+    .max_width(520)
+    .style(move |_| look.surface(Surface::Raised));
+    column![heading(&server.name), card]
+        .spacing(20)
+        .padding(Padding::from([8.0, 28.0]))
+        .into()
+}
+
 fn server_page<'a>(app: &'a App, server: &'a Server) -> Element<'a, Message> {
+    if app.is_signed_in() {
+        return official_server_page(app, server);
+    }
     let look = app.look();
     let channel = app.shell().channel(server.id).and_then(channel_id);
 
@@ -602,6 +667,8 @@ fn settings_page(app: &App) -> Element<'_, Message> {
     .spacing(4);
 
     let mut page = column![
+        heading("Account"),
+        account_section(app),
         heading("Appearance"),
         text("Pick a theme. It changes straight away.")
             .size(14)
@@ -670,6 +737,97 @@ fn settings_page(app: &App) -> Element<'_, Message> {
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+/// How many servers, in words.
+fn servers_label(count: usize) -> String {
+    if count == 1 {
+        "1 server".to_owned()
+    } else {
+        format!("{count} servers")
+    }
+}
+
+/// Signing in to Discord, and out.
+fn account_section(app: &App) -> Element<'_, Message> {
+    let look = app.look();
+    let sign_in = app.sign_in();
+    let action = |label: &'static str, message: Option<Message>, control: Control| {
+        button(text(label).size(14))
+            .padding(Padding::from([8.0, 18.0]))
+            .on_press_maybe(message)
+            .style(move |_theme, status| look.control(control, status))
+    };
+    let muted = |words: String| text(words).size(13).color(look.muted());
+
+    let mut section = column![].spacing(10);
+    match sign_in {
+        SignIn::SignedIn => {
+            section = section
+                .push(text(format!("Signed in as {}", app.shell().user().name)).size(15))
+                .push(muted(format!("Access: {}", Access::Official.name())))
+                .push(muted(format!(
+                    "You are in {}. Lumina signed in with Discord's official APIs, which \
+                     show who you are and which servers you are in, and nothing inside \
+                     them: no channels, no messages. Lumina does not remember the sign-in, \
+                     so you will sign in again the next time it starts.",
+                    servers_label(app.shell().servers().len())
+                )))
+                .push(action(
+                    "Sign out",
+                    Some(Message::SignOutPressed),
+                    Control::Bar,
+                ));
+        }
+        SignIn::Waiting { .. } => {
+            section = section.push(text("Waiting for you in the browser…").size(15));
+            section = section.push(muted(
+                "Finish signing in on Discord's page. If no browser opened, copy the \
+                 address and paste it into one."
+                    .to_owned(),
+            ));
+            section = section.push(
+                row![
+                    action(
+                        "Copy address",
+                        sign_in.address().map(|_| Message::CopyAddress),
+                        Control::Bar,
+                    ),
+                    action("Cancel", Some(Message::SignInCancelled), Control::Bar),
+                ]
+                .spacing(8),
+            );
+        }
+        SignIn::Working => {
+            section = section.push(text("Signing in…").size(15));
+        }
+        SignIn::Stopping => {
+            section = section.push(text("Cancelling…").size(15));
+        }
+        SignIn::Idle | SignIn::Failed(_) => {
+            section = section.push(muted(
+                if account::available() {
+                    "Sign in on Discord's own page, in your browser. Lumina asks only for \
+                     your name and the list of servers you are in; it never sees your \
+                     password, and it cannot read or send messages with this sign-in."
+                } else {
+                    "Signing in is not available in this version: the application that \
+                     Discord needs for it has not been registered yet. The servers and the \
+                     user you see are made up."
+                }
+                .to_owned(),
+            ));
+            if let SignIn::Failed(problem) = sign_in {
+                section = section.push(text(problem).size(13).color(look.danger()));
+            }
+            section = section.push(action(
+                "Sign in with Discord",
+                account::available().then_some(Message::SignInPressed),
+                Control::Primary,
+            ));
+        }
+    }
+    section.into()
 }
 
 /// The list of keyboard shortcuts.
@@ -850,6 +1008,13 @@ mod tests {
     use lumina_theme::builtin_themes;
 
     use super::*;
+
+    #[test]
+    fn servers_are_counted_in_words() {
+        assert_eq!(servers_label(0), "0 servers");
+        assert_eq!(servers_label(1), "1 server");
+        assert_eq!(servers_label(2), "2 servers");
+    }
 
     #[test]
     fn mentions_are_capped_for_the_badge() {

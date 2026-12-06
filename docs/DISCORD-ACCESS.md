@@ -1,8 +1,11 @@
 # How Lumina connects to Discord
 
-Decided in [ADR 0003](adr/0003-discord-access-model.md) (option C). **Signing
-in is not built yet:** today the window shows made-up preview data. This page
-says what will exist and what you will be told before you take a risk.
+Decided in [ADR 0003](adr/0003-discord-access-model.md) (option C). **The
+official tier's sign-in is built but switched off** until the application is
+registered with Discord (see the end of this page): today the window shows
+made-up preview data, and Settings says why you cannot sign in. The session tier
+is not built. This page says what exists and what you will be told before you
+take a risk.
 
 Lumina is unofficial. It is not affiliated with, endorsed by or sponsored by
 Discord Inc.
@@ -20,7 +23,9 @@ sees your name and your list of servers, not their channels or messages,
 because Discord does not give those to an application over `OAuth2`. What it
 cannot do is not offered until you opt in to the session tier.
 
-You can see which tier is active in the window, and you can switch the session
+You can see which tier is active in the window (today there is only the
+official one: Settings, Account, and the user bar say you are signed in), and
+you can switch the session
 tier off in Settings at any time. Switching it off signs you out and deletes the
 credential Lumina stored.
 

@@ -90,8 +90,16 @@ the session tier only behind its opt-in.
       `OAUTH_CLIENT_ID` (the maintainer: see
       [ADR 0003](adr/0003-discord-access-model.md) and
       [`DISCORD-ACCESS.md`](DISCORD-ACCESS.md))
-- [ ] The sign-in screen and the credential store backed by the operating
-      system's, so the refresh token survives a restart
+- [x] The sign-in screen: Settings, Account. Opens Discord's page in the
+      browser (the address can be copied if it does not open), waits for it
+      on the loopback address, shows who signed in and the server list instead
+      of the preview, and signs out (the grant is ended with Discord). Only
+      the account and the servers: no channels or messages with this tier.
+      Disabled, with the reason, while the application is not registered
+      (`lumina-app::account`)
+- [ ] The credential store backed by the operating system's, so the refresh
+      token survives a restart and the user does not sign in at every start
+      (today the token lives in memory only)
 - [x] Gateway connection: the loop that drives `Link` over a socket, with
       capped backoff (`lumina-discord::connection`), and the WebSocket transport
       (`lumina-net`), tested on the loopback address. Not yet run against

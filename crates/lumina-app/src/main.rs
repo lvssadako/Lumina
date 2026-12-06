@@ -2,9 +2,12 @@
 //!
 //! Lumina is a themeable desktop client for Discord. Today it opens a window
 //! with the layout (server rail, navigation, user bar) over **made-up data**, and
-//! lets you switch between the built-in themes and your own. It cannot connect to
-//! Discord yet: the layer that does that is not built (see ADR 0003).
+//! lets you switch between the built-in themes and your own. Settings can sign
+//! in with Discord's official APIs once the application is registered (see ADR
+//! 0003), which swaps the made-up data for your name and your servers; channels
+//! and messages are not available with that sign-in.
 
+mod account;
 mod app;
 mod import;
 mod keys;
@@ -33,7 +36,7 @@ fn main() -> iced::Result {
         .init();
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
-        "{} is starting; the Discord connection is not built yet",
+        "{} is starting on made-up preview data; sign in from Settings",
         lumina_core::APP_NAME
     );
 

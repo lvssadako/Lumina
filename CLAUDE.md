@@ -57,8 +57,10 @@ crates/lumina-app       binary `lumina`; the only crate that knows iced: window 
                         (`view`), config and themes folders (`paths`), saved choices
                         (`settings`), wallpaper import form (`import`), theme
                         catalog (`themes`), a polling clock (`watch`),
-                        keyboard shortcuts (`keys`).
-                        Runs on made-up preview data until the Discord layer exists
+                        keyboard shortcuts (`keys`), the official tier's sign-in
+                        flow and what the window knows of it (`account`).
+                        Runs on made-up preview data until the user signs in; the
+                        sign-in shows the account and the server list only
 themes/builtin/         built-in themes: `<id>.toml` (palette only) or `<id>/` with
                         theme.toml, wallpaper and PROVENANCE.toml (tests check all)
 docs/                   ARCHITECTURE, THEMES, PLUGINS, ROADMAP, adr/

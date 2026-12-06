@@ -16,6 +16,7 @@ publish = false
 lumina-core = { path = "crates/lumina-core" }
 lumina-theme = { path = "crates/lumina-theme" }
 lumina-discord = { path = "crates/lumina-discord" }
+lumina-net = { path = "crates/lumina-net" }
 
 # External crates
 # Wallpapers are untrusted files, so only the three formats themes may use are
@@ -29,6 +30,10 @@ iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-s
 # The gateway WebSocket (`lumina-net`). TLS is `rustls` with the `ring` provider
 # (no C toolchain beyond what `ring` itself needs) and the bundled Mozilla roots,
 # so the set of authorities Lumina trusts is the same on every system.
+# Opens the sign-in page in the user's browser (`lumina-app`). On Windows it
+# uses `ShellExecuteW`, which keeps the `&` of an address from being read as a
+# command separator, as `cmd /c start` would.
+open = { version = "5", default-features = false, features = ["shellexecute-on-windows"] }
 # Operating-system randomness for sign-in (`lumina-net`).
 getrandom = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

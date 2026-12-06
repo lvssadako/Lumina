@@ -13,6 +13,8 @@ use lumina_theme::{Color as ThemeColor, Effects, Palette};
 
 /// Opacity of the "hovered" tint laid over a surface.
 const HOVER_ALPHA: f32 = 0.10;
+/// Opacity of the fill of a main button that cannot be pressed.
+const DISABLED_FILL_ALPHA: f32 = 0.35;
 /// Opacity of the accent tint that marks the selected row of a list.
 const SELECTED_ALPHA: f32 = 0.24;
 /// Opacity of the accent tint behind a message that mentions the user.
@@ -279,11 +281,16 @@ impl Look {
                 } else {
                     accent
                 };
-                (
-                    Some(Background::Color(fill)),
-                    color(p.accent_text),
-                    self.radius(),
-                )
+                // A button that does nothing must not look as if it did.
+                let (fill, label) = if disabled {
+                    (
+                        fill.scale_alpha(DISABLED_FILL_ALPHA),
+                        color(p.text_muted).scale_alpha(0.6),
+                    )
+                } else {
+                    (fill, color(p.accent_text))
+                };
+                (Some(Background::Color(fill)), label, self.radius())
             }
         };
         button::Style {
@@ -439,6 +446,23 @@ mod tests {
         let active = look.control(Control::Bar, button::Status::Active);
         let disabled = look.control(Control::Bar, button::Status::Disabled);
         assert!(disabled.text_color.a < active.text_color.a);
+    }
+
+    #[test]
+    fn disabled_main_buttons_look_disabled_on_every_theme() {
+        for installed in builtin_themes().unwrap() {
+            let look = Look::new(&installed.theme().palette, Effects::default(), false);
+            let fill = |status| match look.control(Control::Primary, status).background {
+                Some(Background::Color(fill)) => fill,
+                other => panic!("expected a colour, got {other:?}"),
+            };
+            let active = fill(button::Status::Active);
+            let disabled = fill(button::Status::Disabled);
+            assert!(disabled.a < active.a, "{}", installed.theme().meta.id);
+            // Hovering something that does nothing changes nothing more.
+            let text = |status| look.control(Control::Primary, status).text_color;
+            assert!(text(button::Status::Disabled).a < text(button::Status::Active).a);
+        }
     }
 
     #[test]
