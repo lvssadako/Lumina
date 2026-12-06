@@ -41,7 +41,8 @@ crates/lumina-plugin    plugin.toml format, Permission model
 crates/lumina-discord   Discord layer; today only the redacting `Token`
 crates/lumina-app       binary `lumina`; the only crate that knows iced: window state
                         (`app`, `shell`), styles from a palette (`look`), drawing
-                        (`view`), themes folder and catalog (`paths`, `themes`).
+                        (`view`), config and themes folders (`paths`), saved choices
+                        (`settings`), theme catalog (`themes`).
                         Runs on made-up preview data until ADR 0003 is decided
 themes/builtin/         built-in themes: `<id>.toml` (palette only) or `<id>/` with
                         theme.toml, wallpaper and PROVENANCE.toml (tests check all)
@@ -127,7 +128,7 @@ In order, see [docs/ROADMAP.md](docs/ROADMAP.md) for the full list:
    navigation, user bar, theme picker and live theme switching exist, on made-up
    preview data that the window labels as such: the Discord connection must not
    be faked as if it worked ([ADR 0003](docs/adr/0003-discord-access-model.md)).
-   Still open: remember the chosen theme, apply edits to theme folders
+   Still open: apply edits to theme folders
    (`ThemeReloader`), import-your-own-wallpaper in the UI, and the accessibility
    pass (keyboard navigation, focus rings, screen-reader labels).
 2. Check the remaining risks listed in ADR 0001 early (long message list, IME and

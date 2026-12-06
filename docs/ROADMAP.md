@@ -52,7 +52,7 @@ says so instead of pretending.
       buttons, user bar, Home, server and Settings pages
 - [x] Theme applied to every surface, including glass and a pre-blurred wallpaper
 - [x] Settings screen with the theme picker, theme credits and load problems
-- [ ] Remember the chosen theme between runs
+- [x] Remember the chosen theme between runs (`settings.toml`)
 - [ ] Accessibility pass: keyboard navigation, focus rings, screen-reader labels
 - [ ] Check the remaining [ADR 0001](adr/0001-ui-framework.md) risks (IME and
       emoji input, accessibility) on all three systems

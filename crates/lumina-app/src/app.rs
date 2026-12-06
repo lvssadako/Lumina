@@ -9,6 +9,7 @@ use lumina_theme::{Backdrop, Color, Effects, InstalledTheme, Palette, ThemeCatal
 use crate::{
     look::Look,
     paths,
+    settings::Settings,
     shell::{Page, Shell},
     themes,
 };
@@ -19,6 +20,9 @@ pub(crate) const THEME_VAR: &str = "LUMINA_THEME";
 
 /// The theme used when nothing else is asked for.
 const DEFAULT_THEME: &str = "nocturne";
+
+/// The name of the settings file inside the configuration folder.
+const SETTINGS_FILE: &str = "settings.toml";
 
 /// The wallpaper is prepared at most this many pixels on its longer side. A
 /// little above a 1080p window; the renderer scales it to the window.
@@ -69,17 +73,20 @@ pub(crate) fn prepare(installed: &InstalledTheme) -> Prepared {
     }
 }
 
-/// Which theme to start with: the one asked for, else the default, else the
-/// first there is.
-fn initial_theme(catalog: &ThemeCatalog, wanted: Option<&str>) -> Option<ExtensionId> {
-    let known = |text: &str| {
-        ExtensionId::new(text)
-            .ok()
-            .filter(|id| catalog.get(id).is_some())
-    };
-    wanted
-        .and_then(known)
-        .or_else(|| known(DEFAULT_THEME))
+/// Which theme to start with: the first of the one asked for (`LUMINA_THEME`),
+/// the one the user chose last time and the default that exists, else the first
+/// theme there is. An id that is malformed or no longer installed is skipped,
+/// not trusted.
+fn initial_theme(
+    catalog: &ThemeCatalog,
+    asked: Option<&str>,
+    saved: Option<&str>,
+) -> Option<ExtensionId> {
+    [asked, saved, Some(DEFAULT_THEME)]
+        .into_iter()
+        .flatten()
+        .filter_map(|text| ExtensionId::new(text).ok())
+        .find(|id| catalog.get(id).is_some())
         .or_else(|| catalog.themes().first().map(|t| t.theme().meta.id.clone()))
 }
 
@@ -105,6 +112,10 @@ fn fallback_palette() -> Palette {
 pub(crate) struct App {
     catalog: ThemeCatalog,
     user_dir: Option<PathBuf>,
+    /// What the user chose in earlier runs, and where it is kept (`None` when
+    /// the system gives no place for it).
+    settings: Settings,
+    settings_file: Option<PathBuf>,
     shell: Shell,
     /// The theme the user chose, which may still be being prepared.
     active: Option<ExtensionId>,
@@ -135,10 +146,27 @@ impl App {
         let user_dir = paths::user_themes_dir();
         let catalog = themes::load_catalog(user_dir.as_deref());
         themes::log_catalog(&catalog, user_dir.as_deref());
-        let wanted = std::env::var(THEME_VAR).ok();
-        let active = initial_theme(&catalog, wanted.as_deref());
+
+        let settings_file = paths::user_config_dir().map(|dir| dir.join(SETTINGS_FILE));
+        let settings = settings_file
+            .as_deref()
+            .map_or_default(Settings::load_or_default);
+
+        let asked = std::env::var(THEME_VAR).ok();
+        let active = initial_theme(
+            &catalog,
+            asked.as_deref(),
+            settings.theme().map(ExtensionId::as_str),
+        );
+        tracing::info!(
+            theme = active.as_ref().map_or("none", ExtensionId::as_str),
+            saved = settings.theme().map_or("none", ExtensionId::as_str),
+            "starting theme"
+        );
         let (mut app, task) = Self::with(catalog, Shell::preview(), active);
         app.user_dir = user_dir;
+        app.settings = settings;
+        app.settings_file = settings_file;
         (app, task)
     }
 
@@ -159,6 +187,8 @@ impl App {
         let app = Self {
             catalog,
             user_dir: None,
+            settings: Settings::default(),
+            settings_file: None,
             shell,
             switching: active.clone(),
             active,
@@ -193,9 +223,28 @@ impl App {
         if self.active.as_ref() == Some(id) && self.switching.is_none() {
             return Task::none();
         }
+        let task = prepare_in_background(installed);
         self.active = Some(id.clone());
         self.switching = Some(id.clone());
-        prepare_in_background(installed)
+        self.remember_theme(id);
+        task
+    }
+
+    /// Saves the choice for the next run. A file that cannot be written is
+    /// logged and nothing more: the theme works for this run either way.
+    ///
+    /// The file is a few bytes, so this is written right away rather than from
+    /// a task: two quick choices must not be saved in the wrong order.
+    fn remember_theme(&mut self, id: &ExtensionId) {
+        if !self.settings.set_theme(id) {
+            return;
+        }
+        let Some(path) = &self.settings_file else {
+            return;
+        };
+        if let Err(error) = self.settings.save(path) {
+            tracing::warn!(%error, "could not remember the theme for next time");
+        }
     }
 
     /// Switches to a prepared theme, unless the user has chosen another one
@@ -264,6 +313,7 @@ mod tests {
     use lumina_theme::{ThemeScan, builtin_themes, scan_themes};
 
     use super::*;
+    use crate::test_util::TempDir;
 
     fn id(text: &str) -> ExtensionId {
         ExtensionId::new(text).unwrap()
@@ -278,19 +328,36 @@ mod tests {
     }
 
     #[test]
-    fn the_starting_theme_is_the_one_asked_for_else_the_default_else_the_first() {
+    fn the_starting_theme_is_asked_for_then_saved_then_the_default_then_the_first() {
         let catalog = built_in_catalog();
-        assert_eq!(initial_theme(&catalog, Some("argent")), Some(id("argent")));
-        assert_eq!(initial_theme(&catalog, None), Some(id("nocturne")));
-        // Unknown, malformed and hostile values are ignored, not trusted.
-        for wanted in ["no-such-theme", "", "../../etc", "NOCTURNE", "a b"] {
+        let start = |asked, saved| initial_theme(&catalog, asked, saved);
+        assert_eq!(
+            start(Some("argent"), Some("sunset-lake")),
+            Some(id("argent"))
+        );
+        assert_eq!(start(None, Some("sunset-lake")), Some(id("sunset-lake")));
+        assert_eq!(start(None, None), Some(id("nocturne")));
+        // Unknown, malformed and hostile values are skipped, not trusted: the
+        // next one in line is used.
+        for bad in ["no-such-theme", "", "../../etc", "NOCTURNE", "a b"] {
+            assert_eq!(start(Some(bad), None), Some(id("nocturne")), "{bad:?}");
             assert_eq!(
-                initial_theme(&catalog, Some(wanted)),
-                Some(id("nocturne")),
-                "{wanted:?}"
+                start(Some(bad), Some("argent")),
+                Some(id("argent")),
+                "{bad:?}"
             );
+            assert_eq!(start(None, Some(bad)), Some(id("nocturne")), "{bad:?}");
         }
-        assert_eq!(initial_theme(&ThemeCatalog::default(), None), None);
+        assert_eq!(initial_theme(&ThemeCatalog::default(), None, None), None);
+    }
+
+    #[test]
+    fn without_the_default_theme_the_first_one_starts() {
+        let mut themes = builtin_themes().unwrap();
+        themes.retain(|t| t.theme().meta.id.as_str() != DEFAULT_THEME);
+        let first = themes[0].theme().meta.id.clone();
+        let catalog = ThemeCatalog::new(themes, ThemeScan::default());
+        assert_eq!(initial_theme(&catalog, None, None), Some(first));
     }
 
     #[test]
@@ -325,12 +392,10 @@ mod tests {
 
     #[test]
     fn a_broken_wallpaper_falls_back_to_the_manifest_and_says_why() {
-        let dir = std::env::temp_dir().join(format!("lumina-app-prepare-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("broken")).unwrap();
-        std::fs::write(dir.join("broken/bg.png"), "not an image").unwrap();
-        std::fs::write(
-            dir.join("broken/theme.toml"),
+        let tmp = TempDir::new();
+        tmp.write("broken/bg.png", "not an image");
+        tmp.write(
+            "broken/theme.toml",
             r##"
 [theme]
 schema = 1
@@ -354,9 +419,8 @@ danger = "#ff0000"
 path = "bg.png"
 extract_palette = true
 "##,
-        )
-        .unwrap();
-        let catalog = ThemeCatalog::new(builtin_themes().unwrap(), scan_themes(&dir));
+        );
+        let catalog = ThemeCatalog::new(builtin_themes().unwrap(), scan_themes(tmp.path()));
         let installed = catalog
             .get(&id("broken-art"))
             .expect("the theme itself loads");
@@ -367,7 +431,6 @@ extract_palette = true
         assert!(prepared.backdrop.is_none());
         let problem = prepared.problem.expect("the user is told");
         assert!(problem.contains("bg.png"), "{problem}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -415,6 +478,67 @@ extract_palette = true
         assert_eq!(app.look(), &before, "the late theme must not be applied");
         assert!(app.backdrop().is_none());
         assert!(app.is_switching(), "still waiting for argent");
+        assert_eq!(app.active(), Some(&id("argent")));
+    }
+
+    #[test]
+    fn the_chosen_theme_is_remembered_for_the_next_run() {
+        let tmp = TempDir::new();
+        let file = tmp.path().join("config").join("settings.toml");
+        let mut app = app();
+        app.settings_file = Some(file.clone());
+
+        let _ = app.update(Message::SelectTheme(id("sunset-lake")));
+        assert_eq!(
+            Settings::load(&file).unwrap().theme(),
+            Some(&id("sunset-lake"))
+        );
+
+        // The last choice wins, and an unknown theme is not saved.
+        let _ = app.update(Message::SelectTheme(id("argent")));
+        let _ = app.update(Message::SelectTheme(id("no-such-theme")));
+        assert_eq!(Settings::load(&file).unwrap().theme(), Some(&id("argent")));
+
+        // A new run starts on it.
+        let saved = Settings::load(&file).unwrap();
+        let start = initial_theme(
+            &built_in_catalog(),
+            None,
+            saved.theme().map(ExtensionId::as_str),
+        );
+        assert_eq!(start, Some(id("argent")));
+    }
+
+    #[test]
+    fn choosing_the_same_theme_again_does_not_touch_the_file() {
+        let tmp = TempDir::new();
+        let file = tmp.path().join("settings.toml");
+        let mut app = app();
+        app.settings_file = Some(file.clone());
+        let _ = app.update(Message::SelectTheme(id("argent")));
+        std::fs::remove_file(&file).unwrap();
+
+        let _ = app.update(Message::SelectTheme(id("argent")));
+        assert!(!file.exists(), "nothing changed, so nothing is written");
+    }
+
+    #[test]
+    fn a_theme_that_cannot_be_remembered_still_applies() {
+        let tmp = TempDir::new();
+        let blocker = tmp.write("blocker", "a file, not a folder");
+        let mut app = app();
+        app.settings_file = Some(blocker.join("settings.toml"));
+
+        let task = app.update(Message::SelectTheme(id("argent")));
+        assert_eq!(task.units(), 1);
+        assert_eq!(app.active(), Some(&id("argent")));
+    }
+
+    #[test]
+    fn without_a_settings_folder_nothing_is_saved() {
+        let mut app = app();
+        assert!(app.settings_file.is_none());
+        let _ = app.update(Message::SelectTheme(id("argent")));
         assert_eq!(app.active(), Some(&id("argent")));
     }
 

@@ -1668,7 +1668,9 @@ dependencies = [
  "iced",
  "lumina-core",
  "lumina-theme",
+ "serde",
  "thiserror 2.0.21",
+ "toml",
  "tracing",
  "tracing-subscriber",
 ]

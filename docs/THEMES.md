@@ -156,19 +156,42 @@ themes/
 
 ### Where the user's themes live
 
-The `lumina` binary looks for the user's themes in, in this order:
+Lumina keeps the user's files in one configuration folder, and the themes are in
+its `themes` folder. The folder is, in this order:
 
-1. the folder named by the `LUMINA_THEMES_DIR` environment variable, if it is
-   set to an absolute path (useful for portable installs);
-2. Windows: `%APPDATA%\Lumina\themes`;
-3. macOS: `~/Library/Application Support/Lumina/themes`;
-4. Linux and others: `$XDG_CONFIG_HOME/lumina/themes`, or
-   `~/.config/lumina/themes` when `XDG_CONFIG_HOME` is not set.
+1. the one named by the `LUMINA_CONFIG_DIR` environment variable, if it is set
+   to an absolute path (useful for portable installs);
+2. Windows: `%APPDATA%\Lumina`;
+3. macOS: `~/Library/Application Support/Lumina`;
+4. Linux and others: `$XDG_CONFIG_HOME/lumina`, or `~/.config/lumina` when
+   `XDG_CONFIG_HOME` is not set.
+
+`LUMINA_THEMES_DIR`, if it is set to an absolute path, moves only the themes
+folder somewhere else.
 
 A variable that is empty or holds a relative path is ignored, because a
 relative location would depend on the directory Lumina was started from. If no
-location can be worked out, only the built-in themes are available. The folder
-does not need to exist. Lumina never creates it or writes to it on startup.
+location can be worked out, only the built-in themes are available and nothing
+is remembered between runs. The themes folder does not need to exist, and
+Lumina never creates it.
+
+### What Lumina remembers
+
+The configuration folder also holds `settings.toml`, written when the user
+chooses a theme in Settings:
+
+```toml
+schema = 1
+theme = "sunset-lake"
+```
+
+`theme` is a theme id. The file is treated as untrusted input like a theme
+manifest: it is size-limited and strictly parsed, and a file that is damaged,
+has unknown fields or comes from another `schema` is ignored with a warning
+instead of stopping Lumina from starting. If the remembered theme is no longer
+installed, Lumina starts on the default one and keeps the remembered id until
+the user chooses another theme. `LUMINA_THEME` (an id) overrides the remembered
+theme for one run.
 
 ### Scanning a folder
 

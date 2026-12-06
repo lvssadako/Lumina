@@ -8,7 +8,10 @@
 mod app;
 mod look;
 mod paths;
+mod settings;
 mod shell;
+#[cfg(test)]
+mod test_util;
 mod themes;
 mod view;
 
