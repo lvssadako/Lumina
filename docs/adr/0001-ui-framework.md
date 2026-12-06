@@ -1,6 +1,7 @@
 # ADR 0001: UI framework
 
-- **Status:** Proposed
+- **Status:** Accepted
+- **Date:** 2026-12-05
 - **Deciders:** project maintainers
 
 ## Context
@@ -45,22 +46,43 @@ themes drop in.
 
 ## Decision
 
-**Not decided.** Run a time-boxed spike before choosing. Build the same small
-prototype in the two or three most promising candidates:
+**Lumina uses [iced](https://iced.rs) (0.14, MIT) with its `wgpu` renderer and
+the `tiny-skia` software renderer as a fallback.**
 
-- a window with a blurred, dimmed wallpaper behind a translucent panel,
-- a scrolling list of 10,000 mixed messages (text, emoji, images),
-- live switching between the two built-in themes,
-- a text input with IME and emoji.
+The maintainer chose it from the options above. The reasons:
 
-Compare frame rate, memory, binary size, text quality and the effort needed.
-Record the result here and change the status to Accepted.
+- It is Rust only and native: no web engine, which keeps the footprint low and
+  matches the project's identity as a native client.
+- Its Elm-style architecture (state, messages, a pure `view`) fits what Lumina
+  already has: a `ThemeCatalog` that is plain data, edits reported by
+  `ThemeReloader::poll`, and an `InstalledTheme::effective_palette()` to draw
+  with. Switching theme is replacing one value in the state.
+- The `wgpu` renderer gives a path to translucent panels, shadows and animation.
+- The licence (MIT) is compatible with the project's MIT OR Apache-2.0.
+
+The time-boxed spike proposed above was not completed in this repository, so the
+comparison with egui, Slint and a webview was not made. These are the risks to
+check **early** in the first milestones, each with a way out:
+
+| Risk | Check | If it fails |
+| --- | --- | --- |
+| No built-in blur | Pre-blur the wallpaper on the CPU once per theme and image size (`lumina-app`), then draw it dimmed under translucent panels | Write a custom `wgpu` shader widget |
+| Virtualised message list with mixed content | Build the list in M4 with the 10,000-message test from the spike plan | Custom widget, or a new ADR |
+| Text input with IME and colour emoji | Test on Windows, macOS and Linux before M4 | Report upstream, or a new ADR |
+| Accessibility (screen readers) | Test during the M3 accessibility pass | Track upstream support, or a new ADR |
+
+If a risk cannot be mitigated, write a new record that supersedes this one.
 
 ## Consequences
 
-Until this is accepted:
-
-- UI code belongs in `lumina-app` (or a UI crate it depends on), never in the
-  other crates. Spike code may live there or on a throwaway branch.
-- `lumina-theme` must stay free of rendering types, so it works with whichever
-  framework wins.
+- UI code, and the `iced` dependency, live only in `lumina-app` (or a UI crate it
+  depends on), never in the other crates. `iced` is declared once in the root
+  `Cargo.toml` with the narrowest feature set that works.
+- `lumina-theme` stays free of rendering types. `lumina-app` translates a
+  `Palette` and `Effects` into iced styles; the translation is the only place
+  that knows both.
+- The application state is plain data with its own tests (navigation, server
+  list, selected theme); the `view` is thin. This keeps most behaviour testable
+  without a window.
+- Existing community themes written in CSS still do not drop in; that was never
+  an option with a native toolkit.

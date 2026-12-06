@@ -35,11 +35,14 @@ CI uses the latest stable Rust. If CI reports a lint you cannot reproduce, run
 ```text
 crates/lumina-core      ExtensionId, is_safe_relative_path
 crates/lumina-theme     theme.toml format, Color (WCAG contrast), validation,
-                        theme folder loader, wallpaper decoding, palette extraction
+                        theme folder loader, wallpaper decoding, palette extraction,
+                        `Backdrop` (blurred, dimmed wallpaper pixels)
 crates/lumina-plugin    plugin.toml format, Permission model
 crates/lumina-discord   Discord layer; today only the redacting `Token`
-crates/lumina-app       binary `lumina`; resolves the themes folder and loads the
-                        theme catalog at startup; will own the window and wiring
+crates/lumina-app       binary `lumina`; the only crate that knows iced: window state
+                        (`app`, `shell`), styles from a palette (`look`), drawing
+                        (`view`), themes folder and catalog (`paths`, `themes`).
+                        Runs on made-up preview data until ADR 0003 is decided
 themes/builtin/         built-in themes: `<id>.toml` (palette only) or `<id>/` with
                         theme.toml, wallpaper and PROVENANCE.toml (tests check all)
 docs/                   ARCHITECTURE, THEMES, PLUGINS, ROADMAP, adr/
@@ -51,7 +54,7 @@ Dependency rules (details in ARCHITECTURE.md):
 - `lumina-theme` and `lumina-plugin` depend only on `lumina-core`, never on each
   other or on `lumina-discord`.
 - `lumina-discord` depends on no UI, theme or plugin code.
-- GUI-toolkit code lives only in `lumina-app` (or a UI crate it depends on).
+- GUI-toolkit code (iced) lives only in `lumina-app` (or a UI crate it depends on).
 - No dependency cycles. Shared types go down into `lumina-core`.
 
 ## Conventions
@@ -107,7 +110,7 @@ Dependency rules (details in ARCHITECTURE.md):
 
 | Decision | Record | What it blocks |
 | --- | --- | --- |
-| UI framework | [ADR 0001](docs/adr/0001-ui-framework.md) | Any real UI work |
+| ~~UI framework~~ | [ADR 0001](docs/adr/0001-ui-framework.md): **iced**, accepted 2026-12-05 | nothing; UI work may start |
 | Plugin runtime | [ADR 0002](docs/adr/0002-plugin-runtime.md) | Running plugin code |
 | How Lumina talks to Discord | [ADR 0003](docs/adr/0003-discord-access-model.md) | Final design of `lumina-discord`, releases |
 
@@ -120,11 +123,17 @@ consequences) in the same change as the code, and update the index in
 
 In order, see [docs/ROADMAP.md](docs/ROADMAP.md) for the full list:
 
-1. Run the UI framework spike described in ADR 0001 and record the result.
-2. Everything else in M2 onward (live theme switching, import UI, the window)
-   needs the UI framework decision first. `lumina-app` already loads the
-   built-in and user themes at startup (`paths`, `themes`); `ThemeReloader`
-   and `import_wallpaper` are ready to be driven by a UI.
+1. M3, finish the application shell in `lumina-app`. The window, server rail,
+   navigation, user bar, theme picker and live theme switching exist, on made-up
+   preview data that the window labels as such: the Discord connection must not
+   be faked as if it worked ([ADR 0003](docs/adr/0003-discord-access-model.md)).
+   Still open: remember the chosen theme, apply edits to theme folders
+   (`ThemeReloader`), import-your-own-wallpaper in the UI, and the accessibility
+   pass (keyboard navigation, focus rings, screen-reader labels).
+2. Check the remaining risks listed in ADR 0001 early (long message list, IME and
+   emoji input, accessibility) on Windows, macOS and Linux.
+3. Everything that talks to Discord or runs plugins still needs ADR 0003 or
+   ADR 0002 first.
 
 ## Definition of done
 

@@ -1,0 +1,388 @@
+//! What the application window is showing, as plain data.
+//!
+//! The server list, the signed-in user and the navigation history live here, with
+//! no toolkit types, so that their rules can be tested without opening a window.
+//! The view only reads this and sends messages that change it.
+//!
+//! Until Lumina can connect to Discord (ADR 0003) the data is a **preview**:
+//! made-up servers and a made-up user, so that the layout and the themes can be
+//! seen and used. Nothing here claims to be a real account.
+
+/// Longest navigation history kept in either direction. Going back further than
+/// this would need a very long session; the limit only bounds memory.
+const MAX_HISTORY: usize = 100;
+
+/// Identifies a server in the list. Opaque to the interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ServerId(pub u64);
+
+/// A server the user has joined, as the list shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Server {
+    pub id: ServerId,
+    pub name: String,
+    /// Something new was posted since the user last looked.
+    pub unread: bool,
+    /// Times the user was mentioned since they last looked.
+    pub mentions: u32,
+}
+
+impl Server {
+    /// Up to two letters to draw in place of an icon: the first letters of the
+    /// first two words, or the first two letters of a single word.
+    pub(crate) fn initials(&self) -> String {
+        let mut words = self.name.split_whitespace();
+        let Some(first) = words.next() else {
+            return "?".to_owned();
+        };
+        let letters: String = match words.next() {
+            Some(second) => first
+                .chars()
+                .take(1)
+                .chain(second.chars().take(1))
+                .collect(),
+            None => first.chars().take(2).collect(),
+        };
+        letters.to_uppercase()
+    }
+}
+
+/// How the user shows up to others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Presence {
+    Online,
+    Idle,
+    DoNotDisturb,
+    Invisible,
+}
+
+impl Presence {
+    /// The status after this one when cycling through them all.
+    pub(crate) const fn next(self) -> Self {
+        match self {
+            Self::Online => Self::Idle,
+            Self::Idle => Self::DoNotDisturb,
+            Self::DoNotDisturb => Self::Invisible,
+            Self::Invisible => Self::Online,
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Online => "Online",
+            Self::Idle => "Idle",
+            Self::DoNotDisturb => "Do not disturb",
+            Self::Invisible => "Invisible",
+        }
+    }
+}
+
+/// The person using the application, as the user bar shows them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct User {
+    pub name: String,
+    pub presence: Presence,
+}
+
+/// A place the main area can show. Each navigation button leads to one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Page {
+    /// The landing page, with the direct messages.
+    Home,
+    /// One server.
+    Server(ServerId),
+    /// Appearance and the other settings.
+    Settings,
+}
+
+/// Where the user has been, with back and forward like a browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Navigator {
+    current: Page,
+    back: Vec<Page>,
+    forward: Vec<Page>,
+}
+
+impl Navigator {
+    pub(crate) const fn new(start: Page) -> Self {
+        Self {
+            current: start,
+            back: Vec::new(),
+            forward: Vec::new(),
+        }
+    }
+
+    pub(crate) const fn current(&self) -> Page {
+        self.current
+    }
+
+    pub(crate) fn can_go_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    pub(crate) fn can_go_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+
+    /// Opens `page`. Going to the page already shown changes nothing; going
+    /// anywhere else forgets what could have been gone forward to.
+    pub(crate) fn go(&mut self, page: Page) {
+        if page == self.current {
+            return;
+        }
+        self.back.push(self.current);
+        if self.back.len() > MAX_HISTORY {
+            self.back.remove(0);
+        }
+        self.forward.clear();
+        self.current = page;
+    }
+
+    pub(crate) fn back(&mut self) {
+        if let Some(previous) = self.back.pop() {
+            self.forward.push(self.current);
+            self.current = previous;
+        }
+    }
+
+    pub(crate) fn forward(&mut self) {
+        if let Some(next) = self.forward.pop() {
+            self.back.push(self.current);
+            self.current = next;
+        }
+    }
+}
+
+/// The page asked for does not exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("there is no server with id {0:?} in the list")]
+pub(crate) struct UnknownServer(pub ServerId);
+
+/// Everything the window shows apart from the theme.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Shell {
+    user: User,
+    servers: Vec<Server>,
+    nav: Navigator,
+}
+
+impl Shell {
+    /// A shell filled with made-up data, to be replaced by the real thing once
+    /// Lumina can sign in. The names are invented and refer to nobody.
+    pub(crate) fn preview() -> Self {
+        let server = |id, name: &str, unread, mentions| Server {
+            id: ServerId(id),
+            name: name.to_owned(),
+            unread,
+            mentions,
+        };
+        Self {
+            user: User {
+                name: "Preview User".to_owned(),
+                presence: Presence::Online,
+            },
+            servers: vec![
+                server(1, "Lumina Lounge", true, 2),
+                server(2, "Rust Café", true, 0),
+                server(3, "Pixel Garden", false, 0),
+                server(4, "Late Night Radio", true, 11),
+                server(5, "Tabletop Club", false, 0),
+                server(6, "Study Hall", false, 0),
+                server(7, "Photo Walk", true, 0),
+                server(8, "Open Source Hub", false, 0),
+            ],
+            nav: Navigator::new(Page::Home),
+        }
+    }
+
+    pub(crate) const fn user(&self) -> &User {
+        &self.user
+    }
+
+    pub(crate) fn servers(&self) -> &[Server] {
+        &self.servers
+    }
+
+    pub(crate) fn server(&self, id: ServerId) -> Option<&Server> {
+        self.servers.iter().find(|server| server.id == id)
+    }
+
+    pub(crate) const fn page(&self) -> Page {
+        self.nav.current()
+    }
+
+    pub(crate) fn can_go_back(&self) -> bool {
+        self.nav.can_go_back()
+    }
+
+    pub(crate) fn can_go_forward(&self) -> bool {
+        self.nav.can_go_forward()
+    }
+
+    /// Opens `page`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnknownServer`] if the page is a server that is not in the
+    /// list; the current page is kept.
+    pub(crate) fn open(&mut self, page: Page) -> Result<(), UnknownServer> {
+        if let Page::Server(id) = page
+            && self.server(id).is_none()
+        {
+            return Err(UnknownServer(id));
+        }
+        self.nav.go(page);
+        Ok(())
+    }
+
+    /// Moves to the next status. In the preview this is the whole feature:
+    /// nothing is sent anywhere.
+    pub(crate) fn cycle_presence(&mut self) {
+        self.user.presence = self.user.presence.next();
+    }
+
+    pub(crate) fn back(&mut self) {
+        self.nav.back();
+    }
+
+    pub(crate) fn forward(&mut self) {
+        self.nav.forward();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    fn server(id: u64, name: &str) -> Server {
+        Server {
+            id: ServerId(id),
+            name: name.to_owned(),
+            unread: false,
+            mentions: 0,
+        }
+    }
+
+    #[test]
+    fn initials_come_from_the_first_two_words_or_the_first_two_letters() {
+        assert_eq!(server(1, "Rust Café").initials(), "RC");
+        assert_eq!(server(1, "  open   source hub ").initials(), "OS");
+        assert_eq!(server(1, "Radio").initials(), "RA");
+        assert_eq!(server(1, "x").initials(), "X");
+        assert_eq!(server(1, "élan vital").initials(), "ÉV");
+        // Nothing to draw: a placeholder rather than an empty icon.
+        assert_eq!(server(1, "").initials(), "?");
+        assert_eq!(server(1, "   ").initials(), "?");
+    }
+
+    #[test]
+    fn back_and_forward_walk_the_history_like_a_browser() {
+        let mut nav = Navigator::new(Page::Home);
+        assert!(!nav.can_go_back() && !nav.can_go_forward());
+
+        nav.go(Page::Server(ServerId(1)));
+        nav.go(Page::Settings);
+        assert_eq!(nav.current(), Page::Settings);
+        assert!(nav.can_go_back() && !nav.can_go_forward());
+
+        nav.back();
+        assert_eq!(nav.current(), Page::Server(ServerId(1)));
+        nav.back();
+        assert_eq!(nav.current(), Page::Home);
+        assert!(!nav.can_go_back() && nav.can_go_forward());
+        // Back at the start does nothing.
+        nav.back();
+        assert_eq!(nav.current(), Page::Home);
+
+        nav.forward();
+        nav.forward();
+        assert_eq!(nav.current(), Page::Settings);
+        nav.forward();
+        assert_eq!(nav.current(), Page::Settings);
+    }
+
+    #[test]
+    fn going_somewhere_new_forgets_the_forward_pages() {
+        let mut nav = Navigator::new(Page::Home);
+        nav.go(Page::Settings);
+        nav.back();
+        assert!(nav.can_go_forward());
+
+        nav.go(Page::Server(ServerId(3)));
+        assert!(!nav.can_go_forward());
+        nav.back();
+        assert_eq!(
+            nav.current(),
+            Page::Home,
+            "settings is no longer in the history"
+        );
+    }
+
+    #[test]
+    fn opening_the_current_page_again_adds_no_history() {
+        let mut nav = Navigator::new(Page::Home);
+        nav.go(Page::Home);
+        assert!(!nav.can_go_back());
+        nav.go(Page::Settings);
+        nav.go(Page::Settings);
+        nav.back();
+        assert_eq!(nav.current(), Page::Home);
+        assert!(!nav.can_go_back());
+    }
+
+    #[test]
+    fn history_is_bounded() {
+        let mut nav = Navigator::new(Page::Home);
+        for i in 0..(MAX_HISTORY as u64 * 3) {
+            nav.go(Page::Server(ServerId(i)));
+        }
+        assert_eq!(nav.back.len(), MAX_HISTORY);
+        // The oldest pages are the ones lost.
+        assert_ne!(nav.back.first(), Some(&Page::Home));
+    }
+
+    #[test]
+    fn a_server_must_exist_to_be_opened() {
+        let mut shell = Shell::preview();
+        assert_eq!(
+            shell.open(Page::Server(ServerId(999))),
+            Err(UnknownServer(ServerId(999)))
+        );
+        assert_eq!(shell.page(), Page::Home, "the page is kept");
+        assert!(!shell.can_go_back(), "and nothing is added to the history");
+
+        assert_eq!(shell.open(Page::Server(ServerId(2))), Ok(()));
+        assert_eq!(shell.page(), Page::Server(ServerId(2)));
+        assert_eq!(shell.server(ServerId(2)).unwrap().name, "Rust Café");
+    }
+
+    #[test]
+    fn the_status_cycles_through_all_four_and_comes_back() {
+        let mut shell = Shell::preview();
+        let start = shell.user().presence;
+        let mut seen = vec![start];
+        for _ in 0..3 {
+            shell.cycle_presence();
+            seen.push(shell.user().presence);
+        }
+        let distinct: HashSet<_> = seen.iter().map(|p| p.label()).collect();
+        assert_eq!(distinct.len(), 4, "{seen:?}");
+        shell.cycle_presence();
+        assert_eq!(shell.user().presence, start);
+    }
+
+    #[test]
+    fn the_preview_is_well_formed() {
+        let shell = Shell::preview();
+        let ids: HashSet<_> = shell.servers().iter().map(|s| s.id).collect();
+        assert_eq!(ids.len(), shell.servers().len(), "ids are unique");
+        assert!(shell.servers().len() >= 6, "enough to need scrolling");
+        assert!(shell.servers().iter().any(|s| s.unread));
+        assert!(shell.servers().iter().any(|s| s.mentions > 0));
+        assert!(shell.servers().iter().all(|s| s.initials() != "?"));
+        assert_ne!(shell.user().name, "");
+        assert_eq!(shell.page(), Page::Home);
+    }
+}

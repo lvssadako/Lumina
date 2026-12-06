@@ -1,30 +1,42 @@
-//! Lumina desktop application entry point.
+//! The `lumina` application.
 //!
-//! The UI framework has not been chosen yet (see
-//! `docs/adr/0001-ui-framework.md`), so for now this binary only sets up
-//! logging, reports its version and loads the available themes. The window and
-//! the Discord session will be added here, or in a dedicated UI crate, once the
-//! framework decision is made.
+//! Lumina is a themeable desktop client for Discord. Today it opens a window
+//! with the layout (server rail, navigation, user bar) over **made-up data**, and
+//! lets you switch between the built-in themes and your own. It cannot connect to
+//! Discord yet: that is waiting on ADR 0003.
 
+mod app;
+mod look;
 mod paths;
+mod shell;
 mod themes;
+mod view;
 
+use iced::{Size, window};
 use tracing_subscriber::EnvFilter;
 
-fn main() {
+use app::App;
+
+fn main() -> iced::Result {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
-
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
-        "{} is not usable yet: the user interface has not been built",
+        "{} is starting; the Discord connection is not built yet",
         lumina_core::APP_NAME
     );
 
-    let user_dir = paths::user_themes_dir();
-    let catalog = themes::load_catalog(user_dir.as_deref());
-    themes::log_catalog(&catalog, user_dir.as_deref());
+    iced::application(App::boot, App::update, view::view)
+        .title("Lumina")
+        .theme(|app: &App| app.look().theme())
+        .style(|app: &App, _theme| app.look().window_style())
+        .window(window::Settings {
+            size: Size::new(1100.0, 720.0),
+            min_size: Some(Size::new(760.0, 480.0)),
+            ..window::Settings::default()
+        })
+        .run()
 }

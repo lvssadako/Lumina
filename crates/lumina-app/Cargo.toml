@@ -13,8 +13,10 @@ name = "lumina"
 path = "src/main.rs"
 
 [dependencies]
+iced.workspace = true
 lumina-core.workspace = true
 lumina-theme.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

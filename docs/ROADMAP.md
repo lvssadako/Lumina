@@ -16,7 +16,7 @@ decisions are made; nothing here is a promise.
 
 ## M1: Decisions and spikes
 
-- [ ] [ADR 0001](adr/0001-ui-framework.md): choose the UI framework after a spike
+- [x] [ADR 0001](adr/0001-ui-framework.md): UI framework, **iced** (accepted 2026-12-05)
       that renders a blurred wallpaper, a glass panel and a long scrolling list
 - [ ] [ADR 0003](adr/0003-discord-access-model.md): decide how Lumina connects to
       Discord, and write the user-facing risk notice that goes with it
@@ -30,21 +30,32 @@ decisions are made; nothing here is a promise.
 - [x] Decode a wallpaper safely and wire it to `extract_palette = true`
       (`WallpaperImage`, `LoadedTheme::effective_palette`)
 - [x] Detect edits to a theme folder (`ThemeReloader`, by polling)
-- [ ] Live switching and applying reloads in the UI (needs the UI framework)
+- [x] Switching theme live in the UI, with the wallpaper blurred and dimmed once
+      per theme and size (`Backdrop`, `lumina-app`)
+- [ ] Applying edits to a theme folder in the UI (`ThemeReloader` is not wired
+      up yet)
 - [x] Freely licensed (CC0 or public domain) community wallpapers for the
       default wallpaper-driven themes, embedded with their credits
       (`BuiltInTheme`)
 - [x] Import-your-own-wallpaper, core logic (`import_wallpaper`, `ThemeCatalog`)
 - [x] The application loads the built-in and user themes at startup and logs
       what it found (`lumina-app`)
-- [ ] Import-your-own-wallpaper in the UI (needs the UI framework)
+- [ ] Import-your-own-wallpaper in the UI (M3, with iced)
 
 ## M3: Application shell
 
-- [ ] Window, layout and navigation scaffold in the chosen framework
-- [ ] Theme applied to every surface, including glass and blur effects
-- [ ] Settings screen, including the theme picker
+Built with [iced](adr/0001-ui-framework.md) on **made-up preview data**: Lumina
+cannot sign in yet ([ADR 0003](adr/0003-discord-access-model.md)), and the window
+says so instead of pretending.
+
+- [x] Window, layout and navigation scaffold: server rail, back and forward
+      buttons, user bar, Home, server and Settings pages
+- [x] Theme applied to every surface, including glass and a pre-blurred wallpaper
+- [x] Settings screen with the theme picker, theme credits and load problems
+- [ ] Remember the chosen theme between runs
 - [ ] Accessibility pass: keyboard navigation, focus rings, screen-reader labels
+- [ ] Check the remaining [ADR 0001](adr/0001-ui-framework.md) risks (IME and
+      emoji input, accessibility) on all three systems
 
 ## M4: Discord, read-only
 

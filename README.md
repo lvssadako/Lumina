@@ -37,7 +37,7 @@ Vencord, extends the client without touching its core.
 | Plugin manifest and permission model (`lumina-plugin`) | Implemented |
 | Safe credential type (`lumina-discord::Token`) | Implemented |
 | Theme loading from disk, wallpaper decoding, palette extraction | Implemented |
-| User interface | Planned, framework not chosen yet |
+| User interface | Early: window shell with preview data and live theme switching ([iced](docs/adr/0001-ui-framework.md)) |
 | Discord connection (gateway and REST) | Planned, access model not decided yet |
 | Plugin runtime | Planned, runtime not chosen yet |
 | Voice and video | Planned |
@@ -56,8 +56,14 @@ cd Lumina
 
 cargo build --workspace       # build everything
 cargo test --workspace        # run the tests
-cargo run -p lumina-app       # run the application (a stub for now)
+cargo run -p lumina-app       # open the window (preview data, no Discord connection)
 ```
+
+On Linux the window needs the usual desktop libraries at run time (X11 or
+Wayland, and `libxkbcommon`; on Debian and Ubuntu, `libxkbcommon-x11-0`). It uses
+the GPU through `wgpu` and falls back to a software renderer if there is none, so
+it also starts on a machine without a graphics driver, only more slowly. Building
+and testing need no system packages.
 
 Before sending a pull request, run the same checks as CI:
 

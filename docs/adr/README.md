@@ -8,7 +8,7 @@ They exist so that nobody has to guess *why* the project works the way it does.
 
 | # | Title | Status |
 | --- | --- | --- |
-| [0001](0001-ui-framework.md) | UI framework | Proposed |
+| [0001](0001-ui-framework.md) | UI framework | Accepted |
 | [0002](0002-plugin-runtime.md) | Plugin runtime | Proposed |
 | [0003](0003-discord-access-model.md) | Discord access model | Proposed |
 
