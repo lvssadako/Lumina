@@ -859,16 +859,16 @@ mod tests {
         let outcome = parse_login(
             200,
             None,
-            r#"{"user_id":"852892297661906993","token":"ODUy.GX5Xdp.22js-_x",
+            r#"{"user_id":"852892297661906993","token":"a-token-made-up-for-this-test",
                 "user_settings":{"locale":"en-US","theme":"midnight"}}"#,
         )
         .unwrap();
         let Outcome::SignedIn(signed_in) = outcome else {
             panic!("expected a token");
         };
-        assert_eq!(signed_in.token.expose(), "ODUy.GX5Xdp.22js-_x");
+        assert_eq!(signed_in.token.expose(), "a-token-made-up-for-this-test");
         assert!(!signed_in.must_change_password);
-        assert!(!format!("{signed_in:?}").contains("ODUy"));
+        assert!(!format!("{signed_in:?}").contains("made-up"));
 
         let Outcome::SignedIn(asked) = parse_login(
             200,
