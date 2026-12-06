@@ -288,6 +288,8 @@ pub(crate) fn events(now: Timestamp) -> Vec<Event> {
         guilds: (0..SERVERS.len())
             .map(|index| id(server_number(index)))
             .collect(),
+        // The servers follow as events of their own, as a bot's do.
+        described: Vec::new(),
     }))];
     for (index, name) in SERVERS.iter().enumerate() {
         events.push(Event::GuildCreate(Box::new(guild(

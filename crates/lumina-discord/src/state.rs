@@ -124,18 +124,19 @@ impl State {
         match event {
             Event::Ready(ready) => {
                 // A new session starts from nothing: the servers follow as
-                // events, and what was kept belongs to the old session.
+                // events (a user's own account gets some already described in
+                // the ready), and what was kept belongs to the old session.
                 *self = Self {
                     me: Some(ready.user.clone()),
                     ..Self::default()
                 };
+                for guild in &ready.described {
+                    self.put_guild(guild);
+                }
                 Change::Session
             }
             Event::GuildCreate(guild) => {
-                match self.guilds.iter_mut().find(|known| known.id == guild.id) {
-                    Some(known) => known.clone_from(guild),
-                    None => self.guilds.push(Guild::clone(guild)),
-                }
+                self.put_guild(guild);
                 Change::Guild(guild.id)
             }
             Event::MessageCreate(message) => {
@@ -143,6 +144,31 @@ impl State {
                 Change::Messages(message.channel_id)
             }
             Event::Resumed | Event::Other(_) => Change::Nothing,
+        }
+    }
+
+    /// Adds a server, or replaces the one with the same id.
+    fn put_guild(&mut self, guild: &Guild) {
+        match self.guilds.iter_mut().find(|known| known.id == guild.id) {
+            Some(known) => known.clone_from(guild),
+            None => self.guilds.push(guild.clone()),
+        }
+    }
+
+    /// Takes in the messages a channel had before the connection, from the
+    /// history that was asked for (newest or oldest first, either way). They
+    /// are kept under the same limits as live ones. Gives the change for the
+    /// channel, or [`Change::Nothing`] if there were none.
+    pub fn add_history(&mut self, channel: Snowflake, messages: &[Message]) -> Change {
+        let mut any = false;
+        for message in messages.iter().filter(|m| m.channel_id == channel) {
+            self.add(message);
+            any = true;
+        }
+        if any {
+            Change::Messages(channel)
+        } else {
+            Change::Nothing
         }
     }
 
@@ -466,5 +492,67 @@ mod tests {
         assert_eq!(ids(&state, 2), Vec::<u64>::new());
         assert_eq!(ids(&state, 1).len(), WINDOW);
         assert!(state.stored_messages() <= BUDGET);
+    }
+
+    fn plain_message(channel: u64, number: u64) -> Message {
+        match message(channel, number, "old") {
+            Event::MessageCreate(message) => *message,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_ready_that_describes_servers_puts_them_in_the_state() {
+        let mut state = State::default();
+        state.apply(&guild(10, "From an earlier session"));
+        let event = event(
+            r#"{"op":0,"s":1,"t":"READY","d":{"user":{"id":"7","username":"me"},
+                "session_id":"s","guilds":[
+                    {"id":"20","name":"A","channels":[{"id":"21","type":0,"name":"general"}]},
+                    {"id":"30","unavailable":true},
+                    {"id":"20","name":"A again"},
+                    {"id":"40","name":"B"}]}}"#,
+        );
+        assert_eq!(state.apply(&event), Change::Session);
+        let names: Vec<&str> = state.guilds().iter().map(|g| g.name.as_str()).collect();
+        // The old session's server is gone, the unavailable one has no name to
+        // show, and a repeated id keeps the last description.
+        assert_eq!(names, ["A again", "B"]);
+        assert_eq!(state.me().map(|me| me.username.as_str()), Some("me"));
+    }
+
+    #[test]
+    fn history_is_added_in_order_and_under_the_same_limits() {
+        let mut state = State::default();
+        state.apply(&message(5, 300, "live"));
+        let history: Vec<Message> = [200, 100, 300]
+            .map(|number| plain_message(5, number))
+            .into();
+        assert_eq!(state.add_history(id(5), &history), Change::Messages(id(5)));
+        // Sorted, and the one already there is not doubled.
+        assert_eq!(ids(&state, 5), [100, 200, 300]);
+        assert_eq!(state.messages(id(5)).last().unwrap().content, "live");
+        assert_eq!(state.stored_messages(), 3);
+    }
+
+    #[test]
+    fn history_of_another_channel_is_not_taken_in() {
+        let mut state = State::default();
+        let history = [plain_message(6, 100), plain_message(5, 101)];
+        assert_eq!(state.add_history(id(5), &history), Change::Messages(id(5)));
+        assert_eq!(ids(&state, 5), [101]);
+        assert_eq!(ids(&state, 6), Vec::<u64>::new());
+        assert_eq!(state.add_history(id(7), &history), Change::Nothing);
+        assert_eq!(state.add_history(id(5), &[]), Change::Nothing);
+    }
+
+    #[test]
+    fn a_long_history_keeps_only_the_newest_window() {
+        let mut state = State::default();
+        let total = u64::try_from(WINDOW).unwrap() + 10;
+        let history: Vec<Message> = (1..=total).map(|number| plain_message(5, number)).collect();
+        state.add_history(id(5), &history);
+        assert_eq!(ids(&state, 5).len(), WINDOW);
+        assert_eq!(ids(&state, 5).last(), Some(&total));
     }
 }

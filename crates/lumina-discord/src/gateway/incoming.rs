@@ -76,8 +76,13 @@ pub struct Ready {
     /// Where to resume, when Discord gave an address that passed the checks of
     /// [`GatewayUrl`].
     pub resume_url: Option<GatewayUrl>,
-    /// The servers the account is in; each is described by a later event.
+    /// The servers the account is in. A bot's ready names them only and each is
+    /// described by a later event; a user's own account gets them described in
+    /// the ready itself, and those are in [`Ready::described`] too.
     pub guilds: Vec<Snowflake>,
+    /// The servers that the ready described in full (name and channels), in the
+    /// order it gave them. Empty for a bot.
+    pub described: Vec<Guild>,
 }
 
 /// Why a message could not be understood.
@@ -115,7 +120,16 @@ struct RawReady {
     #[serde(default)]
     resume_gateway_url: Option<String>,
     #[serde(default)]
-    guilds: Vec<RawGuild>,
+    guilds: Vec<RawReadyGuild>,
+}
+
+/// A server in the ready: described in full, or only named (as a bot's is, and
+/// as an unavailable server is).
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawReadyGuild {
+    Full(Box<Guild>),
+    Named(RawGuild),
 }
 
 #[derive(Deserialize)]
@@ -197,11 +211,23 @@ impl From<RawReady> for Ready {
                     None
                 }
             });
+        let mut guilds = Vec::with_capacity(raw.guilds.len());
+        let mut described = Vec::new();
+        for guild in raw.guilds {
+            match guild {
+                RawReadyGuild::Full(full) => {
+                    guilds.push(full.id);
+                    described.push(*full);
+                }
+                RawReadyGuild::Named(named) => guilds.push(named.id),
+            }
+        }
         Self {
             user: raw.user,
             session_id: raw.session_id,
             resume_url,
-            guilds: raw.guilds.into_iter().map(|guild| guild.id).collect(),
+            guilds,
+            described,
         }
     }
 }
@@ -298,6 +324,69 @@ mod tests {
             parse(READY),
             Ok(Incoming::Dispatch { sequence: 1, .. })
         ));
+    }
+
+    #[test]
+    fn a_bots_ready_describes_no_server() {
+        assert_eq!(ready().described, Vec::new());
+    }
+
+    #[test]
+    fn a_users_ready_describes_the_servers_it_can_in_full() {
+        let text = r#"{
+            "op": 0, "s": 1, "t": "READY",
+            "d": {
+                "user": {"id": "7", "username": "someone"},
+                "session_id": "abc",
+                "guilds": [
+                    {"id": "10", "name": "Workshop", "icon": "abc123", "extra": [1, 2],
+                     "channels": [
+                        {"id": "11", "type": 0, "name": "general", "position": 1,
+                         "parent_id": null, "topic": "ignored"},
+                        {"id": "12", "type": 2, "name": "Voice", "position": 2},
+                        {"id": "13", "type": 99, "name": "something new"}
+                     ]},
+                    {"id": "20", "unavailable": true},
+                    {"id": "30", "name": "Library", "channels": []}
+                ]
+            }
+        }"#;
+        let Ok(Incoming::Dispatch {
+            event: Event::Ready(ready),
+            ..
+        }) = parse(text)
+        else {
+            panic!("not ready");
+        };
+        // Every server is named, in order; those with a name are described.
+        assert_eq!(
+            ready.guilds.iter().map(|id| id.get()).collect::<Vec<_>>(),
+            [10, 20, 30]
+        );
+        assert_eq!(
+            ready
+                .described
+                .iter()
+                .map(|guild| (guild.id.get(), guild.name.as_str()))
+                .collect::<Vec<_>>(),
+            [(10, "Workshop"), (30, "Library")]
+        );
+        let workshop = &ready.described[0];
+        assert_eq!(workshop.icon.as_deref(), Some("abc123"));
+        assert_eq!(workshop.channels.len(), 3);
+        assert_eq!(workshop.channels[0].kind, crate::model::ChannelKind::Text);
+        assert_eq!(
+            workshop.channels[2].kind,
+            crate::model::ChannelKind::Other(99)
+        );
+    }
+
+    #[test]
+    fn a_server_in_the_ready_without_an_id_is_malformed() {
+        let text = r#"{"op":0,"s":1,"t":"READY","d":{
+            "user":{"id":"7","username":"x"},"session_id":"s",
+            "guilds":[{"name":"No id"}]}}"#;
+        assert!(matches!(parse(text), Err(FrameError::Malformed(_))));
     }
 
     #[test]

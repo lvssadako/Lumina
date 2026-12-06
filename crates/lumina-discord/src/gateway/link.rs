@@ -123,7 +123,8 @@ struct Beat {
 #[derive(Debug)]
 pub struct Link {
     token: Token,
-    intents: Intents,
+    /// What a bot asks for; none for a user's own account.
+    intents: Option<Intents>,
     phase: Phase,
     sequence: Option<u64>,
     session: Option<Session>,
@@ -143,6 +144,18 @@ impl Link {
     /// A link that has not connected yet.
     #[must_use]
     pub fn new(token: Token, intents: Intents) -> Self {
+        Self::with(token, Some(intents))
+    }
+
+    /// A link for a user's own account (the session tier of ADR 0003). Such an
+    /// account has no intents: Discord sends it what it may see. Lumina still
+    /// says it is Lumina in the identify message.
+    #[must_use]
+    pub fn for_account(token: Token) -> Self {
+        Self::with(token, None)
+    }
+
+    fn with(token: Token, intents: Option<Intents>) -> Self {
         Self {
             token,
             intents,
@@ -381,6 +394,19 @@ mod tests {
         assert_eq!(messages[0]["d"]["token"], "tok-secret");
         assert_eq!(messages[0]["d"]["intents"], 1);
         assert!(!link.is_ready());
+    }
+
+    #[test]
+    fn a_users_account_identifies_without_intents() {
+        let mut link = Link::for_account(Token::new("user.token"));
+        link.on_open();
+        let actions = link.handle(HELLO, Instant::now(), 0.5).unwrap();
+        let messages = sent(&actions);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["op"], 2);
+        assert_eq!(messages[0]["d"]["token"], "user.token");
+        assert!(messages[0]["d"].get("intents").is_none());
+        assert_eq!(messages[0]["d"]["properties"]["browser"], "lumina");
     }
 
     #[test]

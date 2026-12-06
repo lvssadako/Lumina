@@ -6,7 +6,7 @@ use lumina_discord::login::{
 };
 use lumina_discord::oauth::{self, Login, Tokens};
 use lumina_discord::rest::{self, Authorization, Endpoint, RestError};
-use lumina_discord::{Guild, Limits, Snowflake, Token, User};
+use lumina_discord::{Guild, Limits, Message, Snowflake, Token, User};
 use thiserror::Error;
 use ureq::Agent;
 use ureq::tls::{TlsConfig, TlsProvider};
@@ -393,6 +393,27 @@ impl HttpsClient {
     /// [`RestError::Unauthorized`]: the user has to sign in again.
     pub fn session_account(&self, token: &Token) -> Result<(User, Vec<Guild>), SessionError> {
         Ok(self.account_with(&rest::user_token(token))?)
+    }
+
+    /// Asks for the newest messages of a channel ([`rest::HISTORY_LIMIT`] of
+    /// them, oldest first), with the token of a session-tier sign-in. The
+    /// official tier cannot read messages and has no use for this.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError`]; a token that is no longer accepted is
+    /// [`RestError::Unauthorized`]. A channel the account may not read is
+    /// [`RestError::Refused`] (403).
+    pub fn channel_history(
+        &self,
+        token: &Token,
+        channel: Snowflake,
+    ) -> Result<Vec<Message>, SessionError> {
+        let response = self
+            .get_url(&rest::history_url(channel), &rest::user_token(token))
+            .map_err(AskError::from)?;
+        rest::check_status(response.status, response.retry_after.as_deref())?;
+        Ok(rest::parse_history(&response.body)?)
     }
 
     /// Asks who the user is and which servers they are in.
@@ -947,5 +968,50 @@ mod tests {
             );
             assert!(!lower.contains("bearer"), "{request}");
         }
+    }
+
+    #[test]
+    fn history_is_asked_for_with_the_bare_token_and_read() {
+        let message = r#"{"id":"10","channel_id":"77","author":{"id":"2","username":"bo"},
+            "content":"hello","timestamp":"2021-03-04T05:06:07+00:00"}"#;
+        let (origin, server) = serve(vec![
+            reply("200 OK", "", &format!("[{message}]")),
+            reply(
+                "403 Forbidden",
+                "",
+                r#"{"message":"Missing Access","code":50001}"#,
+            ),
+            reply("200 OK", "", "{\"not\":\"a list\"}"),
+        ]);
+        let client = client(&origin);
+        let token = Token::new("the.account.token");
+        let channel: Snowflake = "77".parse().unwrap();
+
+        let messages = client.channel_history(&token, channel).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "hello");
+        let error = client.channel_history(&token, channel).unwrap_err();
+        assert!(
+            matches!(error, SessionError::Rest(RestError::Refused(403))),
+            "{error:?}"
+        );
+        let error = client.channel_history(&token, channel).unwrap_err();
+        assert!(
+            matches!(error, SessionError::Rest(RestError::Malformed)),
+            "{error:?}"
+        );
+
+        let seen = server.join().unwrap();
+        assert!(
+            seen[0].starts_with("GET /api/v10/channels/77/messages?limit=50 HTTP/1.1"),
+            "{}",
+            seen[0]
+        );
+        let lower = seen[0].to_ascii_lowercase();
+        assert!(
+            lower.contains("authorization: the.account.token\r\n"),
+            "{lower}"
+        );
+        assert!(!lower.contains("bearer"), "{lower}");
     }
 }

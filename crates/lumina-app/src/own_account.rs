@@ -30,7 +30,7 @@ use lumina_discord::login::{
     Challenge, Identifier, InputError, LoginError, Method, Outcome, Password, SecondFactorCode,
 };
 use lumina_discord::rest::RestError;
-use lumina_discord::{Guild, Token, User};
+use lumina_discord::{Guild, Message, Snowflake, Token, User};
 use lumina_net::{HttpError, HttpsClient, SessionError};
 use zeroize::Zeroizing;
 
@@ -235,6 +235,12 @@ impl OwnAccount {
     /// Whether the user is signed in with their own account.
     pub(crate) fn is_signed_in(&self) -> bool {
         matches!(self.step, Step::SignedIn)
+    }
+
+    /// The token of the account, while the user is signed in with it. It goes
+    /// to the connection to Discord's chat and to nothing else.
+    pub(crate) fn token(&self) -> Option<&Token> {
+        self.token.as_ref().filter(|_| self.is_signed_in())
     }
 
     /// Whether anything is going on: the form is open, a request is out or the
@@ -527,6 +533,12 @@ pub(crate) fn words(error: &SessionError) -> String {
             "Discord asks to wait {} seconds before trying again.",
             wait.as_secs().max(1)
         ),
+        SessionError::Rest(RestError::Refused(403)) => {
+            "Your account may not read this channel.".to_owned()
+        }
+        SessionError::Rest(RestError::Refused(404)) => {
+            "This channel does not exist any more.".to_owned()
+        }
         other => format!("{other}."),
     }
 }
@@ -547,6 +559,7 @@ pub(crate) trait Network {
     fn text(&self, challenge: &Challenge) -> Result<Option<String>, SessionError>;
     fn account(&self, token: &Token) -> Result<(User, Vec<Guild>), SessionError>;
     fn sign_out(&self, token: &Token) -> Result<(), SessionError>;
+    fn history(&self, token: &Token, channel: Snowflake) -> Result<Vec<Message>, SessionError>;
 }
 
 impl Network for HttpsClient {
@@ -577,6 +590,10 @@ impl Network for HttpsClient {
 
     fn sign_out(&self, token: &Token) -> Result<(), SessionError> {
         Self::sign_out(self, token)
+    }
+
+    fn history(&self, token: &Token, channel: Snowflake) -> Result<Vec<Message>, SessionError> {
+        self.channel_history(token, channel)
     }
 }
 
@@ -629,6 +646,10 @@ impl Network for Offline {
     fn sign_out(&self, _: &Token) -> Result<(), SessionError> {
         Err(Self::down())
     }
+
+    fn history(&self, _: &Token, _: Snowflake) -> Result<Vec<Message>, SessionError> {
+        Err(Self::down())
+    }
 }
 
 /// Sends the request of a step. The job, with what the user typed, is dropped
@@ -648,6 +669,32 @@ fn send(network: &impl Network, job: Job) -> Update {
         Job::Text(challenge) => {
             Update::Texted(network.text(&challenge).map_err(|error| words(&error)))
         }
+    }
+}
+
+/// The newest messages of a channel, for a channel that is opened, with the token
+/// of the signed-in account.
+fn history_with(
+    network: &impl Network,
+    token: &Token,
+    channel: Snowflake,
+) -> Result<Vec<Message>, String> {
+    network
+        .history(token, channel)
+        .map_err(|error| words(&error))
+}
+
+/// [`history_with`] on a thread of its own.
+pub(crate) fn history(
+    token: Token,
+    channel: Snowflake,
+) -> impl Future<Output = Result<Vec<Message>, String>> {
+    let work = in_thread("lumina-history", move || {
+        history_with(&network(), &token, channel)
+    });
+    async move {
+        work.await
+            .unwrap_or_else(|| Err("Lumina could not ask for the messages.".to_owned()))
     }
 }
 
@@ -1210,6 +1257,7 @@ mod tests {
         verify: Mutex<Option<Result<Token, SessionError>>>,
         account: Mutex<Option<Result<Account, SessionError>>>,
         sign_out: Mutex<Option<Result<(), SessionError>>>,
+        history: Mutex<Option<Result<Vec<Message>, SessionError>>>,
     }
 
     impl Fake {
@@ -1267,6 +1315,15 @@ mod tests {
         fn sign_out(&self, _: &Token) -> Result<(), SessionError> {
             self.said("sign_out");
             self.sign_out.lock().unwrap().take().unwrap_or(Ok(()))
+        }
+
+        fn history(&self, _: &Token, channel: Snowflake) -> Result<Vec<Message>, SessionError> {
+            self.said(&format!("history {channel}"));
+            self.history
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| Err(gone()))
         }
     }
 
@@ -1430,6 +1487,51 @@ mod tests {
         };
         assert!(words.contains("saved sign-in is kept"), "{words}");
         assert!(store.load(Access::Session).unwrap().is_some());
+    }
+
+    fn old_message(id: u64) -> Message {
+        serde_json::from_value(serde_json::json!({
+            "id": id.to_string(), "channel_id": "77",
+            "author": {"id": "2", "username": "bo"},
+            "content": "before", "timestamp": "2021-03-04T05:06:07+00:00"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_history_of_a_channel_is_asked_with_the_accounts_token() {
+        let fake = Fake::default();
+        *fake.history.lock().unwrap() = Some(Ok(vec![old_message(5), old_message(6)]));
+        let channel = Snowflake::new(77).unwrap();
+        let messages = history_with(&fake, &Token::new("a.b.c"), channel).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(fake.log(), ["history 77"]);
+    }
+
+    #[test]
+    fn a_history_that_cannot_be_read_says_why_in_words() {
+        let channel = Snowflake::new(77).unwrap();
+        for (error, expected) in [
+            (gone(), "could not reach Discord"),
+            (
+                SessionError::Rest(RestError::Refused(403)),
+                "may not read this channel",
+            ),
+            (
+                SessionError::Rest(RestError::Refused(404)),
+                "does not exist any more",
+            ),
+            (
+                SessionError::Rest(RestError::Unauthorized),
+                "does not accept the sign-in",
+            ),
+        ] {
+            let fake = Fake::default();
+            *fake.history.lock().unwrap() = Some(Err(error));
+            let words = history_with(&fake, &Token::new("a.b.c"), channel).unwrap_err();
+            assert!(words.contains(expected), "{words}");
+            assert!(!words.contains("a.b.c"), "{words}");
+        }
     }
 
     #[test]

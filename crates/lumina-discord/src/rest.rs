@@ -18,7 +18,7 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::rate_limit::{Route, parse_seconds};
-use crate::{Guild, Token, User};
+use crate::{Guild, Message, Snowflake, Token, User};
 
 /// Where the REST interface lives.
 pub const API_BASE: &str = "https://discord.com/api/v10";
@@ -32,6 +32,17 @@ pub const MAX_GUILDS: usize = 200;
 
 /// How long a server name is shown at most (Discord's own limit is 100).
 const MAX_NAME_CHARS: usize = 100;
+
+/// How many messages one request for a channel's history asks for. Discord
+/// allows up to 100; the window of a channel keeps [`crate::state::WINDOW`].
+pub const HISTORY_LIMIT: usize = 50;
+
+/// The most messages an answer for history may hold: what Discord allows.
+const MAX_HISTORY: usize = 100;
+
+/// How long the text of a message is kept at most. Discord's own limit is 2000
+/// characters, 4000 for a subscriber; the rest is not Discord.
+const MAX_CONTENT_CHARS: usize = 4000;
 
 /// How long to wait after "too many requests" without a usable `Retry-After`.
 const DEFAULT_RETRY: Duration = Duration::from_secs(1);
@@ -66,6 +77,19 @@ impl Endpoint {
     pub fn route(self) -> Route {
         Route::new("GET", self.path(), None)
     }
+}
+
+/// The address of the request for the newest messages of `channel`.
+#[must_use]
+pub fn history_url(channel: Snowflake) -> String {
+    format!("{API_BASE}/channels/{channel}/messages?limit={HISTORY_LIMIT}")
+}
+
+/// The route of that request, for the [`crate::RateLimiter`]: limits are counted
+/// per channel.
+#[must_use]
+pub fn history_route(channel: Snowflake) -> Route {
+    Route::new("GET", "/channels/{id}/messages", Some(channel))
 }
 
 /// The value of an `Authorization` header. It holds the access token, so it
@@ -182,6 +206,45 @@ pub fn parse_guilds(body: &str) -> Result<Vec<Guild>, RestError> {
         guilds.push(guild);
     }
     Ok(guilds)
+}
+
+/// Reads the answer to [`history_url`]: the messages, oldest first and each
+/// once, with the text of each cut to a showable length.
+///
+/// A message that is not understood is left out rather than failing the rest:
+/// Discord adds fields and kinds of message more often than it removes them.
+///
+/// # Errors
+///
+/// [`RestError::TooLarge`] for a body over [`MAX_BODY_BYTES`] or more than a
+/// page of messages, [`RestError::Malformed`] for a body that is not a list.
+pub fn parse_history(body: &str) -> Result<Vec<Message>, RestError> {
+    if body.len() > MAX_BODY_BYTES {
+        return Err(RestError::TooLarge);
+    }
+    let all: Vec<serde_json::Value> =
+        serde_json::from_str(body).map_err(|_| RestError::Malformed)?;
+    if all.len() > MAX_HISTORY {
+        return Err(RestError::TooLarge);
+    }
+    let mut messages: Vec<Message> = all
+        .into_iter()
+        .filter_map(|value| match serde_json::from_value::<Message>(value) {
+            Ok(message) => Some(message),
+            Err(error) => {
+                tracing::debug!(%error, "leaving out a message of the history that is not understood");
+                None
+            }
+        })
+        .collect();
+    for message in &mut messages {
+        if message.content.chars().count() > MAX_CONTENT_CHARS {
+            message.content = message.content.chars().take(MAX_CONTENT_CHARS).collect();
+        }
+    }
+    messages.sort_by_key(|message| message.id);
+    messages.dedup_by_key(|message| message.id);
+    Ok(messages)
 }
 
 #[cfg(test)]
@@ -312,5 +375,87 @@ mod tests {
         );
         let huge = format!(r#"[{{"id":"1","name":"{}"}}]"#, "a".repeat(MAX_BODY_BYTES));
         assert_eq!(parse_guilds(&huge), Err(RestError::TooLarge));
+    }
+
+    fn channel() -> Snowflake {
+        "41771983423143937".parse().unwrap()
+    }
+
+    #[test]
+    fn history_is_asked_for_a_page_of_one_channel() {
+        assert_eq!(
+            history_url(channel()),
+            "https://discord.com/api/v10/channels/41771983423143937/messages?limit=50"
+        );
+        let other: Snowflake = "5".parse().unwrap();
+        assert_ne!(history_route(channel()), history_route(other));
+        assert_eq!(history_route(channel()), history_route(channel()));
+    }
+
+    fn entry(id: u64, content: &str) -> String {
+        format!(
+            r#"{{"id":"{id}","channel_id":"41771983423143937","type":0,
+                "author":{{"id":"2","username":"bo","avatar":null}},
+                "content":"{content}","timestamp":"2021-03-04T05:06:07.123000+00:00",
+                "edited_timestamp":null,"tts":false,"mention_everyone":false,
+                "mentions":[],"attachments":[],"embeds":[],"pinned":false}}"#
+        )
+    }
+
+    #[test]
+    fn history_comes_oldest_first_each_once() {
+        let body = format!(
+            "[{},{},{}]",
+            entry(30, "c"),
+            entry(10, "a"),
+            entry(30, "c again")
+        );
+        let messages = parse_history(&body).unwrap();
+        let ids: Vec<u64> = messages.iter().map(|m| m.id.get()).collect();
+        assert_eq!(ids, [10, 30]);
+        assert_eq!(messages[0].content, "a");
+        assert_eq!(messages[0].channel_id, channel());
+        assert_eq!(parse_history("[]"), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn a_message_that_is_not_understood_does_not_lose_the_rest() {
+        let body = format!(
+            r#"[{},{{"id":"11","content":"no author"}},"text",null,{}]"#,
+            entry(10, "a"),
+            entry(12, "b")
+        );
+        let ids: Vec<u64> = parse_history(&body)
+            .unwrap()
+            .iter()
+            .map(|m| m.id.get())
+            .collect();
+        assert_eq!(ids, [10, 12]);
+    }
+
+    #[test]
+    fn the_text_of_a_message_is_cut_and_a_page_has_a_limit() {
+        let long = "é".repeat(MAX_CONTENT_CHARS + 500);
+        let messages = parse_history(&format!("[{}]", entry(10, &long))).unwrap();
+        assert_eq!(messages[0].content.chars().count(), MAX_CONTENT_CHARS);
+        let many: Vec<String> = (1..=101).map(|n| entry(n, "x")).collect();
+        assert_eq!(
+            parse_history(&format!("[{}]", many.join(","))),
+            Err(RestError::TooLarge)
+        );
+        let huge = format!("[{}]", entry(1, &"a".repeat(MAX_BODY_BYTES)));
+        assert_eq!(parse_history(&huge), Err(RestError::TooLarge));
+    }
+
+    #[test]
+    fn an_answer_that_is_not_a_list_is_an_error() {
+        for body in [
+            "",
+            "{}",
+            "null",
+            r#"{"message":"401: Unauthorized","code":0}"#,
+        ] {
+            assert_eq!(parse_history(body), Err(RestError::Malformed), "{body}");
+        }
     }
 }

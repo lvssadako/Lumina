@@ -8,7 +8,8 @@ use iced::{
     border::Radius,
     font::Weight,
     widget::{
-        button, checkbox, column, container, image, row, scrollable, space, stack, text, text_input,
+        button, checkbox, column, container, image, row, scrollable, space, stack, text,
+        text::IntoFragment, text_input,
     },
 };
 use lumina_discord::{Access, Message as Chat, Snowflake, Timestamp, login::Method};
@@ -19,6 +20,7 @@ use crate::{
     app::{App, Message, now},
     import::State,
     keys,
+    live::Status,
     look::{Control, Surface, color},
     own_account::{Field, Step, Typed},
     shell::{ChannelId, Entry, Page, Presence, Server, ServerId},
@@ -196,8 +198,7 @@ fn sidebar(app: &App) -> Element<'_, Message> {
             "Direct messages".to_owned(),
             note(
                 if is_own(app) {
-                    "Lumina is not connected to Discord's chat yet, so direct messages \
-                     are not shown."
+                    "Direct messages are not shown yet."
                 } else if app.is_signed_in() {
                     "Direct messages are not available with this sign-in."
                 } else {
@@ -287,24 +288,45 @@ fn channel_list(app: &App, server: ServerId) -> Element<'_, Message> {
         }
     }))
     .spacing(2);
-    if is_own(app) {
-        // Signed in as the user, but the connection to the chat is not built.
-        return note(
-            "Lumina is not connected to Discord's chat yet, so channels are not shown.",
-            app,
-        );
-    }
-    if app.is_signed_in() {
+    if app.is_signed_in() && !is_own(app) {
         // The official sign-in lists the servers and nothing inside them.
         return note("Channels are not available with this sign-in.", app);
     }
     let list: Element<'_, Message> = if shell.entries(server).is_empty() {
-        note("This server has no text channels.", app)
+        if is_own(app) && !app.live_status().is_online() {
+            // The connection has not said which channels there are.
+            space().into()
+        } else {
+            note("This server has no text channels.", app)
+        }
     } else {
         scrollable(entries).height(Length::Fill).into()
     };
-    container(column![list, note("These channels are made up.", app)].spacing(10))
+    let footer = if is_own(app) {
+        connection_note(app)
+    } else {
+        note("These channels are made up.", app)
+    };
+    container(column![list, footer].spacing(10))
         .padding(Padding::from([0.0, 8.0]))
+        .into()
+}
+
+/// How the connection to Discord's chat is going, in a line, for the account of
+/// the session tier.
+fn connection_note(app: &App) -> Element<'_, Message> {
+    let look = app.look();
+    let status = app.live_status();
+    let Some(words) = status.words() else {
+        return space().into();
+    };
+    let color = if matches!(status, Status::Stopped(_)) {
+        look.warning()
+    } else {
+        look.muted()
+    };
+    container(text(words).size(13).color(color))
+        .padding(Padding::from([4.0, 16.0]))
         .into()
 }
 
@@ -313,7 +335,7 @@ fn is_own(app: &App) -> bool {
     app.access() == Some(Access::Session)
 }
 
-fn note<'a>(message: &'static str, app: &'a App) -> Element<'a, Message> {
+fn note<'a>(message: impl IntoFragment<'a>, app: &'a App) -> Element<'a, Message> {
     let look = app.look();
     container(text(message).size(13).color(look.muted()))
         .padding(Padding::from([4.0, 16.0]))
@@ -523,9 +545,9 @@ fn home_page(app: &App) -> Element<'_, Message> {
                 .font(bold())
                 .size(15),
             text(
-                "Lumina can show who you are and which servers you are in. Channels, \
-                 messages and direct messages need the connection to Discord's chat, \
-                 which Lumina does not have yet."
+                "Lumina shows who you are, which servers you are in and, through the \
+                 connection to Discord's chat, their channels and messages. It only \
+                 reads: it does not send messages, and direct messages are not shown yet."
             )
             .size(14)
             .color(look.muted()),
@@ -575,16 +597,19 @@ fn official_server_page<'a>(app: &'a App, server: &'a Server) -> Element<'a, Mes
     let look = app.look();
     let card = container(
         column![
-            text("Only the list of servers is available")
-                .font(bold())
-                .size(15),
             text(if is_own(app) {
-                "Lumina is signed in with your own account and can show that you are in \
-                 this server, but it is not connected to Discord's chat yet, so it \
-                 cannot show its channels or messages."
+                "No channels to show yet"
+            } else {
+                "Only the list of servers is available"
+            })
+            .font(bold())
+            .size(15),
+            text(if is_own(app) {
+                own_server_words(app)
             } else {
                 "Lumina is signed in with Discord's official APIs, which let it show \
                  that you are in this server but not read its channels or messages."
+                    .to_owned()
             })
             .size(14)
             .color(look.muted()),
@@ -600,19 +625,60 @@ fn official_server_page<'a>(app: &'a App, server: &'a Server) -> Element<'a, Mes
         .into()
 }
 
+/// What the page of a server of the session tier says when there is no channel
+/// to show: the connection is not up yet, was refused, or the server has none.
+fn own_server_words(app: &App) -> String {
+    let status = app.live_status();
+    if status.is_online() {
+        "Lumina is connected to Discord's chat, but this server has no text channel \
+         that it can show."
+            .to_owned()
+    } else {
+        let what = status
+            .words()
+            .unwrap_or_else(|| "Lumina is not connected to Discord's chat.".to_owned());
+        format!("{what} Until it is connected Lumina can only show that you are in this server.")
+    }
+}
+
 fn server_page<'a>(app: &'a App, server: &'a Server) -> Element<'a, Message> {
-    if app.is_signed_in() {
+    let own = is_own(app);
+    if app.is_signed_in() && (!own || app.shell().channel(server.id).is_none()) {
         return official_server_page(app, server);
     }
     let look = app.look();
-    let channel = app.shell().channel(server.id).and_then(channel_id);
+    let open = app.shell().channel(server.id);
+    let channel = open.and_then(channel_id);
 
     let notice = container(
-        text("Preview: these messages are made up. Lumina cannot connect to Discord yet.")
-            .size(12)
-            .color(look.muted()),
+        text(if own {
+            "Your own account, read only: Lumina shows what Discord sends and does not send \
+             or answer anything."
+        } else {
+            "Preview: these messages are made up. Lumina cannot connect to Discord yet."
+        })
+        .size(12)
+        .color(look.muted()),
     )
     .padding(Padding::from([0.0, 20.0]));
+    let problem: Element<'_, Message> = match open.and_then(|open| app.history_problem(open)) {
+        Some(words) => container(
+            row![
+                text(format!("Earlier messages could not be read. {words}"))
+                    .size(12)
+                    .color(look.warning()),
+                button(text("Try again").size(12))
+                    .padding(Padding::from([4.0, 10.0]))
+                    .on_press(Message::HistoryRetry)
+                    .style(move |_theme, status| look.control(Control::Bar, status)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .padding(Padding::from([0.0, 20.0]))
+        .into(),
+        None => space().into(),
+    };
 
     let now = now();
     let me = app.data().me().map(|me| me.id);
@@ -633,14 +699,23 @@ fn server_page<'a>(app: &'a App, server: &'a Server) -> Element<'a, Message> {
     // Sending is not possible without a connection: the field is there so that
     // the theme can be judged on it, and says why it does nothing.
     let composer = container(
-        text_input("Messages cannot be sent in the preview", "")
-            .size(14)
-            .padding(Padding::from([10.0, 12.0]))
-            .style(move |_theme, status| look.input(status)),
+        text_input(
+            if own {
+                "Sending messages is not available yet"
+            } else {
+                "Messages cannot be sent in the preview"
+            },
+            "",
+        )
+        .size(14)
+        .padding(Padding::from([10.0, 12.0]))
+        .style(move |_theme, status| look.input(status)),
     )
     .padding(Padding::from([8.0, 16.0]));
 
-    column![notice, messages, composer].spacing(6).into()
+    column![notice, problem, messages, composer]
+        .spacing(6)
+        .into()
 }
 
 /// The id of a channel as the data knows it.
@@ -1146,10 +1221,15 @@ fn own_account_controls(app: &App, accepted_at: u64) -> Element<'_, Message> {
                 .push(text(format!("Signed in as {}", app.shell().user().name)).size(15))
                 .push(muted(format!("Access: {}", Access::Session.name())))
                 .push(muted(format!(
-                    "You are in {}. Lumina is not connected to Discord's chat yet, so it \
-                     shows your servers but not their channels or messages.",
-                    servers_label(app.shell().servers().len())
+                    "You are in {}. {}",
+                    servers_label(app.shell().servers().len()),
+                    app.live_status().words().unwrap_or_default()
                 )))
+                .push(muted(
+                    "Lumina reads your channels and messages and shows them. It does not \
+                     send messages or answer anything for you."
+                        .to_owned(),
+                ))
                 .push(
                     text(
                         "You are signed in as yourself, from a program that is not Discord's \

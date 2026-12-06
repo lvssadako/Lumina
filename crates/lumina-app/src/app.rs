@@ -1,5 +1,6 @@
 //! The application's state, the messages that change it, and how it changes.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use iced::{
@@ -11,8 +12,8 @@ use iced::{
 };
 use lumina_core::ExtensionId;
 use lumina_discord::{
-    Access, Change, Snowflake, State, Timestamp, Token, gateway::Event as GatewayEvent,
-    login::Method, oauth,
+    Access, Change, Message as Chat, Snowflake, State, Timestamp, Token,
+    gateway::Event as GatewayEvent, login::Method, oauth,
 };
 use lumina_theme::{
     Backdrop, Color, Effects, InstalledTheme, Palette, Reload, Scheme, ThemeCatalog, ThemeReloader,
@@ -23,6 +24,7 @@ use crate::{
     import::{ImportForm, Request},
     keep::{self, Keeper, Opened, Vault},
     keys::{self, Shortcut, Step},
+    live::{self, Live},
     look::Look,
     own_account::{self, Field, OwnAccount, Typed},
     paths, preview,
@@ -166,6 +168,14 @@ pub(crate) struct App {
     session_problem: Option<String>,
     /// The sign-in with the account's own credentials (the session tier).
     own: OwnAccount,
+    /// The connection to Discord's chat that goes with that sign-in.
+    live: Live,
+    /// The channels whose history was asked for since the connection began, so
+    /// that each is asked for once.
+    asked: HashSet<ChannelId>,
+    /// Why the history of a channel could not be read, to tell the user while
+    /// they look at that channel.
+    history_problem: Option<(ChannelId, String)>,
     /// The theme the user chose, which may still be being prepared.
     active: Option<ExtensionId>,
     /// The theme being prepared in the background, if any.
@@ -261,6 +271,13 @@ pub(crate) enum Message {
     OwnUpdate(own_account::Update),
     /// The user asked to sign out of their own account.
     OwnSignedOut,
+    /// Something happened on the connection to Discord's chat, which the run
+    /// of that number started.
+    Live(u64, live::Report),
+    /// The newest messages of a channel arrived, or why they could not.
+    History(u64, ChannelId, Result<Vec<Chat>, String>),
+    /// The user asked to try again to read the messages of the channel open.
+    HistoryRetry,
     /// A key was pressed that means something.
     Shortcut(Shortcut),
 }
@@ -327,6 +344,9 @@ impl App {
             session: Session::default(),
             session_problem: None,
             own: OwnAccount::default(),
+            live: Live::default(),
+            asked: HashSet::new(),
+            history_problem: None,
             switching: active.clone(),
             active,
             look,
@@ -341,6 +361,16 @@ impl App {
     }
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.dispatch(message);
+        // Whatever just happened may have put a channel on screen whose
+        // messages were never asked for.
+        match self.history_wanted() {
+            Some(history) => Task::batch([task, history]),
+            None => task,
+        }
+    }
+
+    fn dispatch(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Back => self.shell.back(),
             Message::Forward => self.shell.forward(),
@@ -394,6 +424,9 @@ impl App {
             Message::OwnCancelled => self.own.cancel(),
             Message::OwnUpdate(update) => return self.own_update(update),
             Message::OwnSignedOut => return self.own_signed_out(),
+            Message::Live(run, report) => self.live_report(run, report),
+            Message::History(run, channel, result) => self.history_arrived(run, channel, result),
+            Message::HistoryRetry => self.history_retry(),
             Message::Shortcut(shortcut) => return self.run_shortcut(shortcut),
             Message::FileDropped(file) => {
                 let _ = self.shell.open(Page::Settings);
@@ -467,7 +500,7 @@ impl App {
             }
             own_account::Next::Signed(account) => {
                 self.own_signed_in(*account);
-                Task::none()
+                self.start_live()
             }
         }
     }
@@ -518,6 +551,10 @@ impl App {
 
     /// Brings the made-up preview back in place of an account.
     fn back_to_preview(&mut self) {
+        // Ends the connection first: what it still reports is then ignored.
+        self.live.stop();
+        self.asked.clear();
+        self.history_problem = None;
         let _ = self.data.sign_out();
         self.shell = Shell::new();
         self.start_preview(now());
@@ -745,15 +782,103 @@ impl App {
         }
     }
 
+    /// Opens the connection to Discord's chat for the account that just signed
+    /// in with its own credentials. The window keeps showing the servers that
+    /// the sign-in listed until the connection says more.
+    fn start_live(&mut self) -> Task<Message> {
+        let Some(token) = self.own.token().cloned() else {
+            return Task::none();
+        };
+        self.asked.clear();
+        self.history_problem = None;
+        let (run, cancel) = self.live.begin();
+        // The thread starts when the stream is first read, which is when the
+        // window runs this task.
+        Task::run(live::start(token, cancel), move |report| {
+            Message::Live(run, report)
+        })
+    }
+
+    /// Takes in what the connection to Discord's chat reported.
+    fn live_report(&mut self, run: u64, report: live::Report) {
+        let Some(event) = self.live.accept(run, report) else {
+            return;
+        };
+        if matches!(event, GatewayEvent::Ready(_)) {
+            // A new session: what was asked of the old one is gone with it.
+            self.asked.clear();
+            self.history_problem = None;
+        }
+        self.gateway_event(&event);
+    }
+
+    /// The history of the channel on screen, if it has not been asked for yet:
+    /// only for the account of the session tier, and only once the connection
+    /// has told which channels there are.
+    fn history_wanted(&mut self) -> Option<Task<Message>> {
+        if !self.own.is_signed_in() || !self.live.status().is_online() {
+            return None;
+        }
+        let Page::Server(server) = self.shell.page() else {
+            return None;
+        };
+        let channel = self.shell.channel(server)?;
+        let id = Snowflake::new(channel.0)?;
+        let token = self.own.token()?.clone();
+        if !self.asked.insert(channel) {
+            return None;
+        }
+        let run = self.live.run();
+        Some(
+            Task::future(own_account::history(token, id))
+                .map(move |result| Message::History(run, channel, result)),
+        )
+    }
+
+    /// Takes in the history of a channel.
+    fn history_arrived(&mut self, run: u64, channel: ChannelId, result: Result<Vec<Chat>, String>) {
+        // The answer of an account that has since signed out, or of a session
+        // that has since been replaced, is not wanted.
+        if run != self.live.run() || !self.own.is_signed_in() {
+            return;
+        }
+        let Some(id) = Snowflake::new(channel.0) else {
+            return;
+        };
+        match result {
+            Ok(messages) => {
+                self.history_problem = None;
+                let _ = self.data.add_history(id, &messages);
+            }
+            Err(words) => self.history_problem = Some((channel, words)),
+        }
+    }
+
+    /// The user asked to read the messages of the channel open again.
+    fn history_retry(&mut self) {
+        if let Page::Server(server) = self.shell.page()
+            && let Some(channel) = self.shell.channel(server)
+        {
+            self.asked.remove(&channel);
+            self.history_problem = None;
+        }
+    }
+
     /// Takes in something that happened on the connection.
     fn gateway_event(&mut self, event: &GatewayEvent) {
         match self.data.apply(event) {
             Change::Session | Change::Guild(_) => self.shell.sync(&self.data),
             Change::Messages(channel) => {
                 if let GatewayEvent::MessageCreate(message) = event {
-                    let mentions_you = self.data.me().is_some_and(|me| message.mentions(me.id));
-                    self.shell
-                        .note_message(ChannelId(channel.get()), mentions_you);
+                    let me = self.data.me();
+                    // What the user wrote themselves, from another device, is
+                    // not news to them.
+                    let by_you = me.is_some_and(|me| me.id == message.author.id);
+                    let mentions_you = me.is_some_and(|me| message.mentions(me.id));
+                    if !by_you {
+                        self.shell
+                            .note_message(ChannelId(channel.get()), mentions_you);
+                    }
                 }
             }
             Change::Nothing => {}
@@ -1063,6 +1188,19 @@ impl App {
         } else {
             None
         }
+    }
+
+    /// How the connection to Discord's chat is going.
+    pub(crate) const fn live_status(&self) -> &live::Status {
+        self.live.status()
+    }
+
+    /// Why the messages of `channel` could not be read, if that is so.
+    pub(crate) fn history_problem(&self, channel: ChannelId) -> Option<&str> {
+        self.history_problem
+            .as_ref()
+            .filter(|(known, _)| *known == channel)
+            .map(|(_, words)| words.as_str())
     }
 
     /// The sign-in with the account's own credentials.
@@ -2966,6 +3104,226 @@ danger = "#ff0000"
             let _ = app.update(Message::Open(page));
             drop(crate::view::view(&app));
         }
+    }
+
+    // The connection of the session tier to Discord's chat.
+
+    fn from_gateway(text: &str) -> GatewayEvent {
+        match lumina_discord::gateway::parse(text).unwrap() {
+            lumina_discord::gateway::Incoming::Dispatch { event, .. } => event,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// What the gateway says to the account of `own_signed_in_app` (user 42):
+    /// two servers, the first with two text channels (11 and 12) and a voice one.
+    fn own_ready() -> GatewayEvent {
+        from_gateway(
+            r#"{"op":0,"s":1,"t":"READY","d":{
+                "user":{"id":"42","username":"nelly","global_name":"Nelly"},
+                "session_id":"s","guilds":[
+                  {"id":"7","name":"Workshop","channels":[
+                     {"id":"11","type":0,"name":"general","position":0},
+                     {"id":"12","type":0,"name":"plans","position":1},
+                     {"id":"13","type":2,"name":"Voice","position":2}]},
+                  {"id":"8","name":"Garden","channels":[]}]}}"#,
+        )
+    }
+
+    fn history_entry(channel: u64, number: u64, author: u64) -> Chat {
+        serde_json::from_str(&format!(
+            r#"{{"id":"{number}","channel_id":"{channel}","author":{{"id":"{author}","username":"bo"}},
+                "content":"earlier {number}","timestamp":"2026-12-06T10:00:00+00:00"}}"#
+        ))
+        .unwrap()
+    }
+
+    fn server(id: u64) -> Page {
+        Page::Server(ServerId(id))
+    }
+
+    /// Signed in, connected and looking at the first server.
+    fn own_online_app() -> App {
+        let mut app = own_signed_in_app();
+        let run = app.live.run();
+        let _ = app.update(Message::Live(run, live::Report::Event(own_ready())));
+        let _ = app.update(Message::Open(server(7)));
+        app
+    }
+
+    #[test]
+    fn signing_in_with_the_own_account_starts_the_connection_and_signing_out_ends_it() {
+        let mut app = own_signed_in_app();
+        assert_eq!(app.live_status(), &live::Status::Connecting);
+        let run = app.live.run();
+        let _ = app.update(Message::OwnSignedOut);
+        assert_eq!(app.live_status(), &live::Status::Off);
+        assert_ne!(app.live.run(), run, "what the old run says is not wanted");
+        // The same when the tier is turned off.
+        let mut app = own_signed_in_app();
+        let _ = app.update(Message::SessionTurnedOff);
+        assert_eq!(app.live_status(), &live::Status::Off);
+        // Nothing starts for a sign-in that is not of the own account.
+        let (preview, _task) = started(built_in_catalog(), Some(id("nocturne")));
+        assert_eq!(preview.live_status(), &live::Status::Off);
+    }
+
+    #[test]
+    fn what_the_connection_reports_fills_the_window_like_the_preview_did() {
+        let mut app = own_signed_in_app();
+        let run = app.live.run();
+        // Connecting: the sign-in's list of servers, without channels.
+        assert_eq!(app.shell().servers().len(), 2);
+        let _ = app.update(Message::Live(run, live::Report::Event(own_ready())));
+        assert_eq!(app.live_status(), &live::Status::Online);
+        let _ = app.update(Message::Open(server(7)));
+        assert_eq!(
+            channels_of(&app, ServerId(7)),
+            [ChannelId(11), ChannelId(12)],
+            "no voice channel"
+        );
+
+        let message = |number: u64, author: u64| {
+            from_gateway(&format!(
+                r#"{{"op":0,"s":5,"t":"MESSAGE_CREATE","d":{{"id":"{number}","channel_id":"12",
+                    "author":{{"id":"{author}","username":"bo"}},"content":"hi",
+                    "timestamp":"2026-12-06T10:29:00+00:00"}}}}"#
+            ))
+        };
+        // A message from someone else in a channel that is not open is unread;
+        // the user's own, written on another device, is not.
+        let _ = app.update(Message::Live(run, live::Report::Event(message(100, 9))));
+        assert!(app.shell().is_unread(ChannelId(12)));
+        let mut mine = own_online_app();
+        let run = mine.live.run();
+        let _ = mine.update(Message::Live(run, live::Report::Event(message(100, 42))));
+        assert!(!mine.shell().is_unread(ChannelId(12)));
+        assert_eq!(app.data().messages(Snowflake::new(12).unwrap()).count(), 1);
+    }
+
+    #[test]
+    fn a_lost_and_a_refused_connection_say_so_and_keep_what_was_shown() {
+        let mut app = own_online_app();
+        let run = app.live.run();
+        let _ = app.update(Message::Live(
+            run,
+            live::Report::Waiting(std::time::Duration::from_secs(4)),
+        ));
+        assert!(matches!(app.live_status(), live::Status::Waiting(_)));
+        assert_eq!(app.shell().servers().len(), 2, "still there");
+        drop(crate::view::view(&app));
+        let _ = app.update(Message::Live(
+            run,
+            live::Report::Ended(Err("Discord refused.".to_owned())),
+        ));
+        assert_eq!(
+            app.live_status(),
+            &live::Status::Stopped("Discord refused.".to_owned())
+        );
+        drop(crate::view::view(&app));
+        let _ = app.update(Message::Open(server(8)));
+        drop(crate::view::view(&app));
+    }
+
+    #[test]
+    fn what_a_run_that_was_ended_still_reports_changes_nothing() {
+        let mut app = own_signed_in_app();
+        let run = app.live.run();
+        let _ = app.update(Message::OwnSignedOut);
+        let before = app.shell().user().name.clone();
+        let _ = app.update(Message::Live(run, live::Report::Event(own_ready())));
+        assert_eq!(
+            app.shell().user().name,
+            before,
+            "the preview, not the account"
+        );
+        assert!(!app.is_signed_in());
+    }
+
+    #[test]
+    fn the_history_of_the_open_channel_is_asked_for_once_and_shown() {
+        let mut app = own_online_app();
+        assert!(app.asked.contains(&ChannelId(11)) || app.history_wanted().is_some());
+        app.asked.clear();
+        assert!(app.history_wanted().is_some(), "the channel on screen");
+        assert!(app.asked.contains(&ChannelId(11)));
+        assert!(app.history_wanted().is_none(), "only once");
+
+        let run = app.live.run();
+        let history = vec![history_entry(11, 5, 9), history_entry(11, 6, 9)];
+        let _ = app.update(Message::History(run, ChannelId(11), Ok(history)));
+        let shown: Vec<u64> = app
+            .data()
+            .messages(Snowflake::new(11).unwrap())
+            .map(|message| message.id.get())
+            .collect();
+        assert_eq!(shown, [5, 6]);
+        drop(crate::view::view(&app));
+
+        // Another channel is asked for when it is opened, not before.
+        assert!(!app.asked.contains(&ChannelId(12)));
+        let _ = app.update(Message::OpenChannel(ServerId(7), ChannelId(12)));
+        assert!(app.asked.contains(&ChannelId(12)));
+    }
+
+    #[test]
+    fn nothing_is_asked_for_before_the_connection_is_ready_or_outside_the_session_tier() {
+        // Signed in, but the connection has not said anything yet.
+        let mut app = own_signed_in_app();
+        let _ = app.update(Message::Open(server(7)));
+        assert!(app.history_wanted().is_none());
+        assert!(app.asked.is_empty());
+        // The preview asks for nothing, wherever it is.
+        let (mut preview, _task) = started(built_in_catalog(), Some(id("nocturne")));
+        let first = preview.shell().servers()[0].id;
+        let _ = preview.update(Message::Open(Page::Server(first)));
+        assert!(preview.history_wanted().is_none());
+        // An answer for a session that is gone is dropped.
+        let mut app = own_online_app();
+        let stale = app.live.run() - 1;
+        let _ = app.update(Message::History(
+            stale,
+            ChannelId(11),
+            Ok(vec![history_entry(11, 5, 9)]),
+        ));
+        assert_eq!(app.data().messages(Snowflake::new(11).unwrap()).count(), 0);
+    }
+
+    #[test]
+    fn a_history_that_cannot_be_read_is_said_and_can_be_tried_again() {
+        let mut app = own_online_app();
+        assert!(app.asked.contains(&ChannelId(11)));
+        let run = app.live.run();
+        let _ = app.update(Message::History(
+            run,
+            ChannelId(11),
+            Err("Your account may not read this channel.".to_owned()),
+        ));
+        assert_eq!(
+            app.history_problem(ChannelId(11)),
+            Some("Your account may not read this channel.")
+        );
+        assert_eq!(app.history_problem(ChannelId(12)), None);
+        drop(crate::view::view(&app));
+        // Not asked again by itself.
+        assert!(app.history_wanted().is_none());
+        // The user asks again: the request goes out with that very message.
+        app.history_retry();
+        assert_eq!(app.history_problem(ChannelId(11)), None);
+        assert!(app.history_wanted().is_some());
+        let _ = app.update(Message::HistoryRetry);
+        assert!(app.asked.contains(&ChannelId(11)), "asked again at once");
+    }
+
+    #[test]
+    fn a_new_session_of_the_connection_asks_again_for_what_it_forgot() {
+        let mut app = own_online_app();
+        assert!(app.asked.contains(&ChannelId(11)));
+        let run = app.live.run();
+        let _ = app.update(Message::Live(run, live::Report::Event(own_ready())));
+        // The data started over, and so did what was asked.
+        assert!(app.asked.contains(&ChannelId(11)), "asked again at once");
+        assert_eq!(app.asked.len(), 1);
     }
 
     #[test]
