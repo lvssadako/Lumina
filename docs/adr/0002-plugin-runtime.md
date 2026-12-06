@@ -88,7 +88,8 @@ plain data back.
 ## Consequences
 
 - `entry` in `plugin.toml` is a `.wasm` file.
-- The plugin runtime may be built and used from now on; it still may not be
+- The plugin runtime may be built and used from now on (the window runs the
+  plugins the user turned on, with only what the user allowed); it still may not be
   shipped in a release without the maintainer's go-ahead, and plugin code never
   runs without the permission model being enforced.
 - Plugins and themes keep being third-party input: the module is untrusted bytes

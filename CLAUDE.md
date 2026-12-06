@@ -10,7 +10,7 @@ Its identity is wallpaper-driven themes (palette extracted from an image, blur
 and glass effects) plus a safe plugin system. It is **pre-alpha**: the file
 formats, a few safety types, a window shell on made-up data, the official
 tier's sign-in, the session tier's sign-in and its read-only chat connection (never
-run against Discord) and a plugin runtime (not yet used by the window) exist.
+run against Discord) and a plugin runtime (the window runs the plugins the user turns on, for a subset of what the runtime offers) exist.
 Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
 [docs/ROADMAP.md](docs/ROADMAP.md) before starting anything non-trivial.
 

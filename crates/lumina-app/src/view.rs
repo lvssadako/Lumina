@@ -21,9 +21,10 @@ use crate::{
     body::body,
     import::State,
     keys,
-    live::Status,
+    live::Status as ChatStatus,
     look::{Control, Surface, color},
     own_account::{Field, Step, Typed},
+    plugin_run::{Status as PluginStatus, is_offered},
     shell::{ChannelId, Entry, Page, Presence, Server, ServerId},
     when::{Local, when},
 };
@@ -378,7 +379,7 @@ fn connection_note(app: &App) -> Element<'_, Message> {
     let Some(words) = status.words() else {
         return space().into();
     };
-    let color = if matches!(status, Status::Stopped(_)) {
+    let color = if matches!(status, ChatStatus::Stopped(_)) {
         look.warning()
     } else {
         look.muted()
@@ -787,9 +788,31 @@ fn conversation(app: &App, open: Option<ChannelId>) -> Element<'_, Message> {
     )
     .padding(Padding::from([8.0, 16.0]));
 
-    column![notice, problem, messages, composer]
+    column![notice, problem, messages, plugin_panels(app), composer]
         .spacing(6)
         .into()
+}
+
+/// The panels of the plugins that run, above the message box: one muted line
+/// each, in the plugin's name. What a plugin says is only text, and bounded.
+fn plugin_panels(app: &App) -> Element<'_, Message> {
+    let look = app.look();
+    let panels = app.plugin_panels();
+    if panels.is_empty() {
+        return space().into();
+    }
+    container(
+        column(panels.into_iter().map(|(name, said)| {
+            let said: String = said.chars().take(400).collect();
+            text(format!("{name}: {said}"))
+                .size(12)
+                .color(look.muted())
+                .into()
+        }))
+        .spacing(2),
+    )
+    .padding(Padding::from([0.0, 20.0]))
+    .into()
 }
 
 /// What stands above the first message: the way to older ones, or why there are
@@ -1429,8 +1452,10 @@ fn plugins_section(app: &App) -> Element<'_, Message> {
         text("Plugins").font(bold()).size(18),
         text(
             "A plugin adds something to Lumina. Each one starts off, and nothing it asks \
-             for is allowed until you allow it. Plugins are not run yet in this version: \
-             what you choose here is kept for when they are.",
+             for is allowed until you allow it. This version lets plugins read the \
+             messages on screen, show a panel above the message box and keep their own \
+             values; sending, notifications, the network and styling are not available \
+             yet.",
         )
         .size(12)
         .color(look.muted()),
@@ -1501,6 +1526,22 @@ fn plugin_card<'a>(app: &'a App, plugin: &'a crate::plugins::Installed) -> Eleme
                 .color(look.warning()),
         );
     }
+    if choice.enabled {
+        let (words, warn) = match app.plugin_status(plugin.id()) {
+            Some(PluginStatus::Running) => ("Running.".to_owned(), false),
+            Some(PluginStatus::Stopped(why)) => (
+                format!("Stopped: {why} Turn it off and on again to try again."),
+                true,
+            ),
+            Some(PluginStatus::Starting) | None => ("Starting…".to_owned(), false),
+        };
+        card =
+            card.push(
+                text(words)
+                    .size(12)
+                    .color(if warn { look.warning() } else { look.muted() }),
+            );
+    }
     let id = plugin.id().clone();
     let can_toggle = plugin.problem.is_none() || choice.enabled;
     card =
@@ -1536,6 +1577,9 @@ fn plugin_card<'a>(app: &'a App, plugin: &'a crate::plugins::Installed) -> Eleme
         .align_y(Alignment::Center);
         if permission.is_sensitive() {
             line = line.push(text("sensitive").size(12).color(look.warning()));
+        }
+        if !is_offered(permission) {
+            line = line.push(text("not available yet").size(12).color(look.muted()));
         }
         card = card.push(line);
     }

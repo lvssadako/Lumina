@@ -19,6 +19,7 @@ mod look;
 mod os_store;
 mod own_account;
 mod paths;
+mod plugin_run;
 mod plugins;
 mod preview;
 mod session;

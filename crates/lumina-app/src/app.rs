@@ -28,7 +28,7 @@ use crate::{
     live::{self, Live},
     look::Look,
     own_account::{self, Field, OwnAccount, Typed},
-    paths, plugins, preview,
+    paths, plugin_run, plugins, preview,
     session::{self, Session},
     settings::{PluginChoice, Settings},
     shell::{ChannelId, Page, ServerId, Shell},
@@ -147,6 +147,12 @@ pub(crate) struct App {
     plugins_dir: Option<PathBuf>,
     /// The plugins found there at the last look.
     plugins: plugins::Scan,
+    /// The plugins that run, and how they are going.
+    running: plugin_run::Running,
+    /// Where each plugin keeps its private values.
+    plugin_data_dir: Option<PathBuf>,
+    /// Whether what runs may not match what the user chose any more.
+    plugins_changed: bool,
     /// What the user chose in earlier runs, and where it is kept (`None` when
     /// the system gives no place for it).
     settings: Settings,
@@ -319,6 +325,8 @@ pub(crate) enum Message {
     PluginPermission(ExtensionId, Permission, bool),
     /// The user asked to look at the plugins folder again.
     PluginsRescan,
+    /// A plugin that runs reported something.
+    PluginReport(plugin_run::Report),
     /// A key was pressed that means something.
     Shortcut(Shortcut),
 }
@@ -352,6 +360,7 @@ impl App {
         app.folder_state = themes::folder_state(user_dir.as_deref());
         app.user_dir = user_dir;
         app.plugins_dir = paths::user_plugins_dir();
+        app.plugin_data_dir = paths::user_config_dir().map(|dir| dir.join("plugin-data"));
         app.look_for_plugins();
         app.session = Session::new(settings.session_consent());
         app.settings = settings;
@@ -378,6 +387,9 @@ impl App {
             user_dir: None,
             plugins_dir: None,
             plugins: plugins::Scan::default(),
+            running: plugin_run::Running::default(),
+            plugin_data_dir: None,
+            plugins_changed: true,
             settings: Settings::default(),
             settings_file: None,
             data: State::default(),
@@ -412,10 +424,11 @@ impl App {
         let task = self.dispatch(message);
         // Whatever just happened may have put a channel on screen whose
         // messages were never asked for.
-        match self.history_wanted() {
-            Some(history) => Task::batch([task, history]),
-            None => task,
-        }
+        let history = self.history_wanted();
+        // Or changed which plugins are to run, or what is on screen for them.
+        let plugins = self.plugins_wanted();
+        self.feed_plugins();
+        Task::batch([task].into_iter().chain(history).chain(plugins))
     }
 
     fn dispatch(&mut self, message: Message) -> Task<Message> {
@@ -485,6 +498,7 @@ impl App {
                 self.plugin_permission(&id, permission, on);
             }
             Message::PluginsRescan => self.look_for_plugins(),
+            Message::PluginReport(report) => self.running.report(report),
             Message::Shortcut(shortcut) => return self.run_shortcut(shortcut),
             Message::FileDropped(file) => {
                 let _ = self.shell.open(Page::Settings);
@@ -870,6 +884,7 @@ impl App {
     /// Looks at the plugins folder again.
     fn look_for_plugins(&mut self) {
         self.plugins = plugins::scan(self.plugins_dir.as_deref(), &plugins::current_version());
+        self.plugins_changed = true;
         tracing::info!(
             found = self.plugins.installed.len(),
             skipped = self.plugins.skipped.len(),
@@ -891,6 +906,7 @@ impl App {
             return;
         }
         if self.settings.set_plugin_enabled(id, on) {
+            self.plugins_changed = true;
             self.save_settings("which plugins are on");
         }
     }
@@ -905,7 +921,64 @@ impl App {
             return;
         }
         if self.settings.set_plugin_permission(id, permission, on) {
+            self.plugins_changed = true;
             self.save_settings("what plugins may do");
+        }
+    }
+
+    /// The plugins that are to run: the ones turned on that can be, each with
+    /// what the user allowed it and nothing more.
+    fn wanted_plugins(&self) -> Vec<plugin_run::Want> {
+        self.plugins
+            .installed
+            .iter()
+            .filter(|found| found.problem.is_none())
+            .filter_map(|found| {
+                let choice = self.settings.plugin(found.id());
+                choice.enabled.then(|| plugin_run::Want {
+                    folder: found.folder.clone(),
+                    manifest: found.manifest.clone(),
+                    allowed: choice
+                        .granted
+                        .intersection(&found.manifest.permissions.requested)
+                        .copied()
+                        .collect(),
+                })
+            })
+            .collect()
+    }
+
+    /// Makes what runs match what the user chose, if that may have changed.
+    /// Starts the thread of the plugins when the first one is to run.
+    fn plugins_wanted(&mut self) -> Option<Task<Message>> {
+        if !std::mem::take(&mut self.plugins_changed) {
+            return None;
+        }
+        let wanted = self.wanted_plugins();
+        let mut start = None;
+        if !self.running.is_started() && !wanted.is_empty() {
+            let (commands, reports) = plugin_run::start(self.plugin_data_dir.clone());
+            self.running.attach(commands);
+            start = Some(Task::run(reports, Message::PluginReport));
+        }
+        self.running.sync(wanted);
+        start
+    }
+
+    /// Hands the text of the messages on screen to the plugins allowed to read
+    /// it. Only the channel that is open counts as on screen.
+    fn feed_plugins(&mut self) {
+        if !self.running.reads_messages() {
+            return;
+        }
+        let Some(channel) = self
+            .open_channel_now()
+            .and_then(|open| Snowflake::new(open.0))
+        else {
+            return;
+        };
+        for message in self.data.messages(channel).filter(|m| !m.is_system()) {
+            self.running.feed(message.id, &message.content);
         }
     }
 
@@ -1412,6 +1485,25 @@ impl App {
         self.plugins_dir.as_deref()
     }
 
+    /// How a plugin that was asked to run is going.
+    pub(crate) fn plugin_status(&self, id: &ExtensionId) -> Option<&plugin_run::Status> {
+        self.running.status(id)
+    }
+
+    /// The text of the panels of the plugins that run, with the plugin's name.
+    pub(crate) fn plugin_panels(&self) -> Vec<(&str, &str)> {
+        self.running
+            .panels()
+            .map(|(id, text)| {
+                let name = self
+                    .plugins
+                    .get(id)
+                    .map_or_else(|| id.as_str(), |found| found.manifest.meta.name.as_str());
+                (name, text)
+            })
+            .collect()
+    }
+
     /// What the user decided about a plugin.
     pub(crate) fn plugin_choice(&self, id: &ExtensionId) -> PluginChoice {
         self.settings.plugin(id)
@@ -1894,6 +1986,184 @@ extract_palette = true
             let _ = app.update(Message::Open(Page::Settings));
             app
         }));
+    }
+
+    /// The commands that reached the plugin runner, in words.
+    fn runner_commands(queue: &std::sync::mpsc::Receiver<plugin_run::Command>) -> Vec<String> {
+        queue
+            .try_iter()
+            .map(|command| match command {
+                plugin_run::Command::Load(want) => {
+                    let allowed: Vec<&str> = want.allowed.iter().map(|p| p.as_str()).collect();
+                    format!("load {} [{}]", want.id(), allowed.join(","))
+                }
+                plugin_run::Command::Unload(id) => format!("unload {id}"),
+                plugin_run::Command::Message(_) => "message".to_owned(),
+            })
+            .collect()
+    }
+
+    /// An application with plugins found and a runner whose queue the test
+    /// reads, so that no thread starts.
+    fn app_with_runner(tmp: &TempDir) -> (App, std::sync::mpsc::Receiver<plugin_run::Command>) {
+        let mut app = app_with_plugins(tmp);
+        let (commands, queue) = std::sync::mpsc::sync_channel(64);
+        app.running.attach(commands);
+        (app, queue)
+    }
+
+    #[test]
+    fn nothing_runs_until_the_user_turns_a_plugin_on() {
+        let tmp = TempDir::new();
+        let (mut app, queue) = app_with_runner(&tmp);
+        let _ = app.update(Message::PluginsRescan);
+        let _ = app.update(Message::PluginPermission(
+            id("word-count"),
+            Permission::UiPanels,
+            true,
+        ));
+        assert_eq!(
+            runner_commands(&queue),
+            Vec::<String>::new(),
+            "allowed, but off"
+        );
+        assert!(app.plugin_status(&id("word-count")).is_none());
+
+        let _ = app.update(Message::PluginEnabled(id("word-count"), true));
+        assert_eq!(runner_commands(&queue), ["load word-count [ui.panels]"]);
+        assert_eq!(
+            app.plugin_status(&id("word-count")),
+            Some(&plugin_run::Status::Starting)
+        );
+        // Others stay off.
+        assert!(app.plugin_status(&id("quiet")).is_none());
+    }
+
+    #[test]
+    fn a_plugin_is_loaded_afresh_with_what_it_is_allowed_now() {
+        let tmp = TempDir::new();
+        let (mut app, queue) = app_with_runner(&tmp);
+        let word = id("word-count");
+        let _ = app.update(Message::PluginEnabled(word.clone(), true));
+        let _ = app.update(Message::PluginPermission(
+            word.clone(),
+            Permission::MessagesRead,
+            true,
+        ));
+        let _ = app.update(Message::PluginPermission(
+            word.clone(),
+            Permission::MessagesRead,
+            false,
+        ));
+        assert_eq!(
+            runner_commands(&queue),
+            [
+                "load word-count []",
+                "load word-count [messages.read]",
+                "load word-count []"
+            ]
+        );
+        // Off again: unloaded and forgotten, panel and all.
+        let _ = app.update(Message::PluginReport(plugin_run::Report::Panel(
+            word.clone(),
+            "12 words".to_owned(),
+        )));
+        assert_eq!(app.plugin_panels(), [("word-count", "12 words")]);
+        let _ = app.update(Message::PluginEnabled(word.clone(), false));
+        assert_eq!(runner_commands(&queue), ["unload word-count"]);
+        assert_eq!(app.plugin_panels(), []);
+        assert!(app.plugin_status(&word).is_none());
+    }
+
+    #[test]
+    fn a_grant_the_manifest_never_asked_for_is_not_passed_on() {
+        let tmp = TempDir::new();
+        let (mut app, queue) = app_with_runner(&tmp);
+        // A hand-edited settings file can say anything.
+        app.settings
+            .set_plugin_permission(&id("quiet"), Permission::MessagesSend, true);
+        app.settings.set_plugin_enabled(&id("quiet"), true);
+        app.plugins_changed = true;
+        let _ = app.update(Message::PluginsRescan);
+        assert_eq!(runner_commands(&queue), ["load quiet []"]);
+    }
+
+    #[test]
+    fn a_plugin_that_cannot_be_turned_on_is_not_run_even_if_the_file_says_so() {
+        let tmp = TempDir::new();
+        let (mut app, queue) = app_with_runner(&tmp);
+        app.settings.set_plugin_enabled(&id("future"), true);
+        let _ = app.update(Message::PluginsRescan);
+        assert_eq!(runner_commands(&queue), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_messages_on_screen_go_to_a_plugin_allowed_to_read_them_once() {
+        let tmp = TempDir::new();
+        let (mut app, queue) = app_with_runner(&tmp);
+        let word = id("word-count");
+        let _ = app.update(Message::PluginEnabled(word.clone(), true));
+        runner_commands(&queue);
+        let first = app.shell().servers()[0].id;
+        let _ = app.update(Message::Open(Page::Server(first)));
+        assert_eq!(
+            runner_commands(&queue),
+            Vec::<String>::new(),
+            "not allowed to read"
+        );
+
+        let _ = app.update(Message::PluginPermission(
+            word.clone(),
+            Permission::MessagesRead,
+            true,
+        ));
+        let channel = app.shell().channel(first).unwrap();
+        let shown = app
+            .data()
+            .messages(Snowflake::new(channel.0).unwrap())
+            .filter(|m| !m.is_system() && !m.content.is_empty())
+            .count();
+        assert!(shown > 0, "the preview has something to read");
+        let got = runner_commands(&queue);
+        assert_eq!(got[0], "load word-count [messages.read]");
+        assert_eq!(got.len() - 1, shown, "each message once");
+        // Updating again hands over nothing new.
+        let _ = app.update(Message::Back);
+        let _ = app.update(Message::Forward);
+        assert_eq!(runner_commands(&queue), Vec::<String>::new());
+        // A plugin that stopped is not fed.
+        let _ = app.update(Message::PluginReport(plugin_run::Report::Stopped(
+            word,
+            "it failed".to_owned(),
+        )));
+        assert!(!app.running.reads_messages());
+    }
+
+    #[test]
+    fn the_window_draws_plugins_that_run_stopped_and_with_panels() {
+        let tmp = TempDir::new();
+        let (mut app, _queue) = app_with_runner(&tmp);
+        let word = id("word-count");
+        let _ = app.update(Message::PluginEnabled(word.clone(), true));
+        let _ = app.update(Message::Open(Page::Settings));
+        drop(crate::view::view(&app));
+        let _ = app.update(Message::PluginReport(plugin_run::Report::Running(
+            word.clone(),
+        )));
+        let _ = app.update(Message::PluginReport(plugin_run::Report::Panel(
+            word.clone(),
+            "7 words".to_owned(),
+        )));
+        drop(crate::view::view(&app));
+        let first = app.shell().servers()[0].id;
+        let _ = app.update(Message::Open(Page::Server(first)));
+        drop(crate::view::view(&app));
+        let _ = app.update(Message::PluginReport(plugin_run::Report::Stopped(
+            word,
+            "the plugin failed: unreachable".to_owned(),
+        )));
+        let _ = app.update(Message::Open(Page::Settings));
+        drop(crate::view::view(&app));
     }
 
     #[test]

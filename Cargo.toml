@@ -18,6 +18,7 @@ lumina-theme = { path = "crates/lumina-theme" }
 lumina-discord = { path = "crates/lumina-discord" }
 lumina-net = { path = "crates/lumina-net" }
 lumina-plugin = { path = "crates/lumina-plugin" }
+lumina-plugin-host = { path = "crates/lumina-plugin-host" }
 
 # External crates
 # Wallpapers are untrusted files, so only the three formats themes may use are

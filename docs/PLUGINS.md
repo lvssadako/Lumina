@@ -4,16 +4,23 @@ A Lumina plugin is a folder containing a `plugin.toml` manifest and the entry
 file it points to. The manifest format and the permission model are implemented
 and validated by the `lumina-plugin` crate.
 
-> **The plugin runtime exists as a library and the window does not run plugins
-> yet.** Plugins are WebAssembly modules, see
+> **The window runs the plugins the user turned on, for part of what the
+> runtime offers.** Plugins are WebAssembly modules, see
 > [ADR 0002](adr/0002-plugin-runtime.md); `entry` is a `.wasm` file. The runtime
 > (`lumina-plugin-host`) loads and runs them with every permission enforced.
 > Settings, "Plugins", lists the plugins in the plugins folder, shows what each
 > asks for (sensitive permissions are marked and warned about) and lets the user
 > turn each on and allow each permission separately; both start off, a
 > permission can only be allowed if the manifest asked for it, and the choices
-> are kept in `settings.toml`. Nothing runs a plugin yet, and nothing runs
-> plugins in a release. The manifest below is stable enough to build tooling
+> are kept in `settings.toml`. A plugin that is on runs on a thread of its own,
+> loaded afresh whenever what it is allowed changes, and is shown as running or
+> stopped (a plugin that fails is stopped until it is turned off and on again).
+> This build offers `log`, `storage` (its own folder, 128 keys and 1 MiB at
+> most), `panel_set` (the text shows above the message box, in the plugin's
+> name) and, for `messages.read`, the text of the messages on screen, once each;
+> `send_message`, `notify`, `http_get` and `style_accent` answer `-3` ("not
+> available"): this client only reads, and nothing runs plugins in a release.
+> The manifest below is stable enough to build tooling
 > around; the interface in [Writing a plugin](#writing-a-plugin) is not stable
 > before Lumina 1.0.
 >

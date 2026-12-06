@@ -20,6 +20,7 @@ lumina-core.workspace = true
 lumina-discord.workspace = true
 lumina-net.workspace = true
 lumina-plugin.workspace = true
+lumina-plugin-host.workspace = true
 lumina-theme.workspace = true
 open.workspace = true
 semver.workspace = true
@@ -32,6 +33,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+wat.workspace = true
 
 # One credential store per system, chosen in `os_store`.
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -173,15 +173,19 @@ the session tier only behind its opt-in.
 - [x] Plugin runtime and API surface: `lumina-plugin-host` loads a WebAssembly
       module (wasmi), links only the host functions whose permission was
       granted, bounds every call (fuel, memory, host calls) and stops a plugin
-      that fails; the interface is in [`PLUGINS.md`](PLUGINS.md). The
-      application does not use it yet
+      that fails; the interface is in [`PLUGINS.md`](PLUGINS.md)
 - [x] Permission enforcement in the runtime: a plugin that imports what it was
       not granted does not load; sending is only a user's act (no auto-reply)
 - [x] Permission prompts and the plugin manager, without running anything:
       Settings, "Plugins" lists the plugins found, what each asks for (the
       sensitive ones warned about) and lets the user turn each on and allow each
       permission, all off by default (`lumina-app::{plugins, settings}`)
-- [ ] Running the plugins that are on, from the window
+- [x] Running the plugins that are on, from the window, on a thread of their
+      own: log, private storage, a panel above the message box and the text of
+      the messages on screen (for those allowed to read them); a plugin that
+      fails is stopped and the window says so (`lumina-app::plugin_run`)
+- [ ] What a plugin may do that this build does not offer yet: styling,
+      notifications, the network and, as a user's act only, sending
 - [ ] Example plugins and a developer guide
 
 ## M7: Voice and video
