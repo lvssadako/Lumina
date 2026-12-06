@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::gateway::{Event, MAX_DIRECT};
+use crate::gateway::{Event, MAX_DIRECT, MessageEdit};
 use crate::model::{Channel, Guild, Message, User};
 use crate::snowflake::Snowflake;
 
@@ -107,6 +107,25 @@ impl State {
             .flat_map(|messages| messages.list.iter())
     }
 
+    /// The oldest message kept for a channel: what to ask for the messages
+    /// before, to read further back.
+    #[must_use]
+    pub fn earliest(&self, channel: Snowflake) -> Option<Snowflake> {
+        self.messages
+            .get(&channel)
+            .and_then(|messages| messages.list.front())
+            .map(|message| message.id)
+    }
+
+    /// Whether the channel holds as many messages as it ever will ([`WINDOW`]):
+    /// older ones that arrived would be dropped, so there is no use asking.
+    #[must_use]
+    pub fn is_full(&self, channel: Snowflake) -> bool {
+        self.messages
+            .get(&channel)
+            .is_some_and(|messages| messages.list.len() >= WINDOW)
+    }
+
     /// How many messages are kept in all channels.
     #[must_use]
     pub fn stored_messages(&self) -> usize {
@@ -164,6 +183,9 @@ impl State {
                 self.note_latest(message);
                 Change::Messages(message.channel_id)
             }
+            Event::MessageUpdate(edit) => self.edit(edit),
+            Event::MessageDelete { channel_id, id } => self.remove(*channel_id, &[*id]),
+            Event::MessageDeleteBulk { channel_id, ids } => self.remove(*channel_id, ids),
             Event::ChannelCreate(channel) => {
                 if channel.is_direct() {
                     self.put_direct(channel);
@@ -173,6 +195,51 @@ impl State {
                 }
             }
             Event::Resumed | Event::Other(_) => Change::Nothing,
+        }
+    }
+
+    /// Applies an edit to a message that is held; one that is not held is none
+    /// of the window's business.
+    fn edit(&mut self, edit: &MessageEdit) -> Change {
+        let Some(messages) = self.messages.get_mut(&edit.channel_id) else {
+            return Change::Nothing;
+        };
+        let at = messages.list.partition_point(|kept| kept.id < edit.id);
+        let Some(message) = messages
+            .list
+            .get_mut(at)
+            .filter(|message| message.id == edit.id)
+        else {
+            return Change::Nothing;
+        };
+        if let Some(content) = &edit.content {
+            message.content.clone_from(content);
+        }
+        if edit.edited.is_some() {
+            message.edited = edit.edited;
+        }
+        if let Some(embeds) = &edit.embeds {
+            message.embeds.clone_from(embeds);
+        }
+        Change::Messages(edit.channel_id)
+    }
+
+    /// Forgets messages that were deleted.
+    fn remove(&mut self, channel: Snowflake, ids: &[Snowflake]) -> Change {
+        let Some(messages) = self.messages.get_mut(&channel) else {
+            return Change::Nothing;
+        };
+        let before = messages.list.len();
+        messages.list.retain(|message| !ids.contains(&message.id));
+        let removed = before - messages.list.len();
+        self.stored -= removed;
+        if messages.list.is_empty() {
+            self.messages.remove(&channel);
+        }
+        if removed == 0 {
+            Change::Nothing
+        } else {
+            Change::Messages(channel)
         }
     }
 
@@ -371,6 +438,109 @@ mod tests {
 
     fn ids(state: &State, channel: u64) -> Vec<u64> {
         state.messages(id(channel)).map(|m| m.id.get()).collect()
+    }
+
+    fn edit(channel: u64, message: u64, data: &str) -> Event {
+        event(&format!(
+            r#"{{"op":0,"s":4,"t":"MESSAGE_UPDATE","d":{{"id":"{message}","channel_id":"{channel}"{data}}}}}"#
+        ))
+    }
+
+    fn deleted(channel: u64, message: u64) -> Event {
+        event(&format!(
+            r#"{{"op":0,"s":4,"t":"MESSAGE_DELETE","d":{{"id":"{message}","channel_id":"{channel}"}}}}"#
+        ))
+    }
+
+    fn texts(state: &State, channel: u64) -> Vec<String> {
+        state
+            .messages(id(channel))
+            .map(|m| m.content.clone())
+            .collect()
+    }
+
+    #[test]
+    fn an_edit_changes_the_text_and_says_when() {
+        let mut state = State::default();
+        for n in [100, 101, 102] {
+            state.apply(&message(5, n, "old"));
+        }
+        let change = state.apply(&edit(
+            5,
+            101,
+            r#","content":"new","edited_timestamp":"2021-03-04T06:00:00+00:00""#,
+        ));
+        assert_eq!(change, Change::Messages(id(5)));
+        assert_eq!(texts(&state, 5), ["old", "new", "old"]);
+        let edited: Vec<bool> = state.messages(id(5)).map(|m| m.edited.is_some()).collect();
+        assert_eq!(edited, [false, true, false]);
+    }
+
+    #[test]
+    fn a_card_arriving_leaves_the_text_alone() {
+        let mut state = State::default();
+        state.apply(&message(5, 100, "look: https://x"));
+        state.apply(&edit(5, 100, r#","embeds":[{"title":"A page"}]"#));
+        let kept = state.messages(id(5)).next().unwrap();
+        assert_eq!(kept.content, "look: https://x");
+        assert_eq!(kept.edited, None);
+        assert_eq!(kept.embeds.len(), 1);
+    }
+
+    #[test]
+    fn an_edit_of_a_message_that_is_not_held_changes_nothing() {
+        let mut state = State::default();
+        state.apply(&message(5, 100, "old"));
+        // Another message, another channel, a channel never seen.
+        assert_eq!(
+            state.apply(&edit(5, 99, r#","content":"x""#)),
+            Change::Nothing
+        );
+        assert_eq!(
+            state.apply(&edit(6, 100, r#","content":"x""#)),
+            Change::Nothing
+        );
+        assert_eq!(texts(&state, 5), ["old"]);
+        assert_eq!(state.stored_messages(), 1);
+    }
+
+    #[test]
+    fn a_deleted_message_is_forgotten_and_not_counted() {
+        let mut state = State::default();
+        for n in [100, 101, 102] {
+            state.apply(&message(5, n, "x"));
+        }
+        assert_eq!(state.apply(&deleted(5, 101)), Change::Messages(id(5)));
+        assert_eq!(ids(&state, 5), [100, 102]);
+        assert_eq!(state.stored_messages(), 2);
+        // Deleting it again, or one never held, is nothing.
+        assert_eq!(state.apply(&deleted(5, 101)), Change::Nothing);
+        assert_eq!(state.apply(&deleted(9, 1)), Change::Nothing);
+        assert_eq!(state.stored_messages(), 2);
+    }
+
+    #[test]
+    fn deleting_the_last_message_frees_the_channel() {
+        let mut state = State::default();
+        state.apply(&message(5, 100, "x"));
+        state.apply(&deleted(5, 100));
+        assert_eq!(state.stored_messages(), 0);
+        assert_eq!(state.messages(id(5)).count(), 0);
+    }
+
+    #[test]
+    fn a_bulk_deletion_forgets_the_ones_it_names() {
+        let mut state = State::default();
+        for n in 100..110 {
+            state.apply(&message(5, n, "x"));
+        }
+        let bulk = event(
+            r#"{"op":0,"s":4,"t":"MESSAGE_DELETE_BULK",
+                "d":{"ids":["101","103","999"],"channel_id":"5"}}"#,
+        );
+        assert_eq!(state.apply(&bulk), Change::Messages(id(5)));
+        assert_eq!(ids(&state, 5), [100, 102, 104, 105, 106, 107, 108, 109]);
+        assert_eq!(state.stored_messages(), 8);
     }
 
     #[test]
@@ -608,6 +778,33 @@ mod tests {
         assert_eq!(ids(&state, 6), Vec::<u64>::new());
         assert_eq!(state.add_history(id(7), &history), Change::Nothing);
         assert_eq!(state.add_history(id(5), &[]), Change::Nothing);
+    }
+
+    #[test]
+    fn the_earliest_message_is_where_older_ones_are_asked_from() {
+        let mut state = State::default();
+        assert_eq!(state.earliest(id(5)), None);
+        assert!(!state.is_full(id(5)));
+        state.add_history(id(5), &[plain_message(5, 300), plain_message(5, 200)]);
+        assert_eq!(state.earliest(id(5)), Some(id(200)));
+        state.add_history(id(5), &[plain_message(5, 100)]);
+        assert_eq!(state.earliest(id(5)), Some(id(100)));
+        assert_eq!(state.earliest(id(6)), None);
+    }
+
+    #[test]
+    fn a_channel_is_full_at_the_window() {
+        let mut state = State::default();
+        let total = u64::try_from(WINDOW).unwrap() + 10;
+        let history: Vec<Message> = (11..total).map(|number| plain_message(5, number)).collect();
+        state.add_history(id(5), &history);
+        assert!(!state.is_full(id(5)));
+        state.add_history(id(5), &[plain_message(5, total)]);
+        assert!(state.is_full(id(5)));
+        // Older ones are not kept at the cost of the newer ones.
+        state.add_history(id(5), &[plain_message(5, 5)]);
+        assert_eq!(state.earliest(id(5)), Some(id(11)));
+        assert_eq!(state.messages(id(5)).count(), WINDOW);
     }
 
     #[test]

@@ -260,6 +260,9 @@ impl Link {
                     Event::GuildCreate(_)
                     | Event::MessageCreate(_)
                     | Event::ChannelCreate(_)
+                    | Event::MessageUpdate(_)
+                    | Event::MessageDelete { .. }
+                    | Event::MessageDeleteBulk { .. }
                     | Event::Other(_) => {}
                 }
                 vec![Action::Event(event)]

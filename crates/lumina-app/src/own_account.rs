@@ -559,7 +559,12 @@ pub(crate) trait Network {
     fn text(&self, challenge: &Challenge) -> Result<Option<String>, SessionError>;
     fn account(&self, token: &Token) -> Result<(User, Vec<Guild>), SessionError>;
     fn sign_out(&self, token: &Token) -> Result<(), SessionError>;
-    fn history(&self, token: &Token, channel: Snowflake) -> Result<Vec<Message>, SessionError>;
+    fn history(
+        &self,
+        token: &Token,
+        channel: Snowflake,
+        before: Option<Snowflake>,
+    ) -> Result<Vec<Message>, SessionError>;
 }
 
 impl Network for HttpsClient {
@@ -592,8 +597,13 @@ impl Network for HttpsClient {
         Self::sign_out(self, token)
     }
 
-    fn history(&self, token: &Token, channel: Snowflake) -> Result<Vec<Message>, SessionError> {
-        self.channel_history(token, channel)
+    fn history(
+        &self,
+        token: &Token,
+        channel: Snowflake,
+        before: Option<Snowflake>,
+    ) -> Result<Vec<Message>, SessionError> {
+        self.channel_history(token, channel, before)
     }
 }
 
@@ -647,7 +657,12 @@ impl Network for Offline {
         Err(Self::down())
     }
 
-    fn history(&self, _: &Token, _: Snowflake) -> Result<Vec<Message>, SessionError> {
+    fn history(
+        &self,
+        _: &Token,
+        _: Snowflake,
+        _: Option<Snowflake>,
+    ) -> Result<Vec<Message>, SessionError> {
         Err(Self::down())
     }
 }
@@ -672,15 +687,16 @@ fn send(network: &impl Network, job: Job) -> Update {
     }
 }
 
-/// The newest messages of a channel, for a channel that is opened, with the token
-/// of the signed-in account.
+/// The newest messages of a channel, for a channel that is opened, or the ones
+/// just older than `before`, with the token of the signed-in account.
 fn history_with(
     network: &impl Network,
     token: &Token,
     channel: Snowflake,
+    before: Option<Snowflake>,
 ) -> Result<Vec<Message>, String> {
     network
-        .history(token, channel)
+        .history(token, channel, before)
         .map_err(|error| words(&error))
 }
 
@@ -688,9 +704,10 @@ fn history_with(
 pub(crate) fn history(
     token: Token,
     channel: Snowflake,
+    before: Option<Snowflake>,
 ) -> impl Future<Output = Result<Vec<Message>, String>> {
     let work = in_thread("lumina-history", move || {
-        history_with(&network(), &token, channel)
+        history_with(&network(), &token, channel, before)
     });
     async move {
         work.await
@@ -1317,8 +1334,16 @@ mod tests {
             self.sign_out.lock().unwrap().take().unwrap_or(Ok(()))
         }
 
-        fn history(&self, _: &Token, channel: Snowflake) -> Result<Vec<Message>, SessionError> {
-            self.said(&format!("history {channel}"));
+        fn history(
+            &self,
+            _: &Token,
+            channel: Snowflake,
+            before: Option<Snowflake>,
+        ) -> Result<Vec<Message>, SessionError> {
+            match before {
+                Some(before) => self.said(&format!("history {channel} before {before}")),
+                None => self.said(&format!("history {channel}")),
+            }
             self.history
                 .lock()
                 .unwrap()
@@ -1503,9 +1528,20 @@ mod tests {
         let fake = Fake::default();
         *fake.history.lock().unwrap() = Some(Ok(vec![old_message(5), old_message(6)]));
         let channel = Snowflake::new(77).unwrap();
-        let messages = history_with(&fake, &Token::new("a.b.c"), channel).unwrap();
+        let messages = history_with(&fake, &Token::new("a.b.c"), channel, None).unwrap();
         assert_eq!(messages.len(), 2);
         assert_eq!(fake.log(), ["history 77"]);
+    }
+
+    #[test]
+    fn older_history_is_asked_for_before_a_message() {
+        let fake = Fake::default();
+        *fake.history.lock().unwrap() = Some(Ok(vec![old_message(3)]));
+        let channel = Snowflake::new(77).unwrap();
+        let before = Snowflake::new(5);
+        let messages = history_with(&fake, &Token::new("a.b.c"), channel, before).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(fake.log(), ["history 77 before 5"]);
     }
 
     #[test]
@@ -1528,7 +1564,7 @@ mod tests {
         ] {
             let fake = Fake::default();
             *fake.history.lock().unwrap() = Some(Err(error));
-            let words = history_with(&fake, &Token::new("a.b.c"), channel).unwrap_err();
+            let words = history_with(&fake, &Token::new("a.b.c"), channel, None).unwrap_err();
             assert!(words.contains(expected), "{words}");
             assert!(!words.contains("a.b.c"), "{words}");
         }

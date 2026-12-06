@@ -329,6 +329,10 @@ pub(crate) fn events(now: Timestamp) -> Vec<Event> {
                         Vec::new()
                     },
                     mention_everyone: false,
+                    kind: 0,
+                    edited: None,
+                    attachments: Vec::new(),
+                    embeds: Vec::new(),
                 })));
             }
         }

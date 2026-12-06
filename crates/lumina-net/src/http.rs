@@ -396,8 +396,9 @@ impl HttpsClient {
     }
 
     /// Asks for the newest messages of a channel ([`rest::HISTORY_LIMIT`] of
-    /// them, oldest first), with the token of a session-tier sign-in. The
-    /// official tier cannot read messages and has no use for this.
+    /// them, oldest first), or, with `before`, for the ones just older than that
+    /// message, with the token of a session-tier sign-in. The official tier
+    /// cannot read messages and has no use for this.
     ///
     /// # Errors
     ///
@@ -408,9 +409,13 @@ impl HttpsClient {
         &self,
         token: &Token,
         channel: Snowflake,
+        before: Option<Snowflake>,
     ) -> Result<Vec<Message>, SessionError> {
         let response = self
-            .get_url(&rest::history_url(channel), &rest::user_token(token))
+            .get_url(
+                &rest::history_url(channel, before),
+                &rest::user_token(token),
+            )
             .map_err(AskError::from)?;
         rest::check_status(response.status, response.retry_after.as_deref())?;
         Ok(rest::parse_history(&response.body)?)
@@ -987,15 +992,17 @@ mod tests {
         let token = Token::new("the.account.token");
         let channel: Snowflake = "77".parse().unwrap();
 
-        let messages = client.channel_history(&token, channel).unwrap();
+        let messages = client.channel_history(&token, channel, None).unwrap();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].content, "hello");
-        let error = client.channel_history(&token, channel).unwrap_err();
+        let error = client.channel_history(&token, channel, None).unwrap_err();
         assert!(
             matches!(error, SessionError::Rest(RestError::Refused(403))),
             "{error:?}"
         );
-        let error = client.channel_history(&token, channel).unwrap_err();
+        let error = client
+            .channel_history(&token, channel, Some(Snowflake::new(10).unwrap()))
+            .unwrap_err();
         assert!(
             matches!(error, SessionError::Rest(RestError::Malformed)),
             "{error:?}"
@@ -1006,6 +1013,11 @@ mod tests {
             seen[0].starts_with("GET /api/v10/channels/77/messages?limit=50 HTTP/1.1"),
             "{}",
             seen[0]
+        );
+        assert!(
+            seen[2].starts_with("GET /api/v10/channels/77/messages?limit=50&before=10 HTTP/1.1"),
+            "older messages are asked for by the one they come before: {}",
+            seen[2]
         );
         let lower = seen[0].to_ascii_lowercase();
         assert!(

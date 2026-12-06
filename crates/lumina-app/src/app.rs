@@ -13,7 +13,7 @@ use iced::{
 use lumina_core::ExtensionId;
 use lumina_discord::{
     Access, Change, Message as Chat, Snowflake, State, Timestamp, Token,
-    gateway::Event as GatewayEvent, login::Method, oauth,
+    gateway::Event as GatewayEvent, login::Method, oauth, rest::HISTORY_LIMIT,
 };
 use lumina_theme::{
     Backdrop, Color, Effects, InstalledTheme, Palette, Reload, Scheme, ThemeCatalog, ThemeReloader,
@@ -176,6 +176,12 @@ pub(crate) struct App {
     /// Why the history of a channel could not be read, to tell the user while
     /// they look at that channel.
     history_problem: Option<(ChannelId, String)>,
+    /// The channels whose beginning was read: there is nothing older to ask for.
+    start_reached: HashSet<ChannelId>,
+    /// The channels whose older messages are being asked for right now.
+    earlier_loading: HashSet<ChannelId>,
+    /// Why older messages of a channel could not be read.
+    earlier_problem: Option<(ChannelId, String)>,
     /// The theme the user chose, which may still be being prepared.
     active: Option<ExtensionId>,
     /// The theme being prepared in the background, if any.
@@ -193,6 +199,24 @@ pub(crate) struct App {
     reload_error: Option<String>,
     /// What the themes folder looked like at the last scan.
     folder_state: themes::FolderState,
+}
+
+/// How a channel stands for reading further back, drawn above its messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Earlier<'a> {
+    /// Nothing to say: no messages yet, not the account of the session tier, or
+    /// the connection is down.
+    Nothing,
+    /// Older messages can be asked for.
+    Offer,
+    /// They are being asked for.
+    Loading,
+    /// They could not be read, for this reason.
+    Failed(&'a str),
+    /// The beginning of the channel is on screen.
+    Start,
+    /// The channel holds as many messages as Lumina ever keeps of one.
+    Full,
 }
 
 /// Something that happened.
@@ -278,6 +302,10 @@ pub(crate) enum Message {
     History(u64, ChannelId, Result<Vec<Chat>, String>),
     /// The user asked to try again to read the messages of the channel open.
     HistoryRetry,
+    /// The user asked for older messages of the channel open.
+    LoadEarlier,
+    /// Older messages of a channel arrived, or why they could not.
+    EarlierHistory(u64, ChannelId, Result<Vec<Chat>, String>),
     /// A direct conversation was chosen in the sidebar of Home.
     OpenDirect(ChannelId),
     /// A key was pressed that means something.
@@ -349,6 +377,9 @@ impl App {
             live: Live::default(),
             asked: HashSet::new(),
             history_problem: None,
+            start_reached: HashSet::new(),
+            earlier_loading: HashSet::new(),
+            earlier_problem: None,
             switching: active.clone(),
             active,
             look,
@@ -429,6 +460,10 @@ impl App {
             Message::Live(run, report) => self.live_report(run, report),
             Message::History(run, channel, result) => self.history_arrived(run, channel, result),
             Message::HistoryRetry => self.history_retry(),
+            Message::LoadEarlier => return self.load_earlier(),
+            Message::EarlierHistory(run, channel, result) => {
+                self.earlier_arrived(run, channel, result);
+            }
             Message::OpenDirect(channel) => self.open_direct(channel),
             Message::Shortcut(shortcut) => return self.run_shortcut(shortcut),
             Message::FileDropped(file) => {
@@ -556,8 +591,7 @@ impl App {
     fn back_to_preview(&mut self) {
         // Ends the connection first: what it still reports is then ignored.
         self.live.stop();
-        self.asked.clear();
-        self.history_problem = None;
+        self.forget_history();
         let _ = self.data.sign_out();
         self.shell = Shell::new();
         self.start_preview(now());
@@ -792,8 +826,7 @@ impl App {
         let Some(token) = self.own.token().cloned() else {
             return Task::none();
         };
-        self.asked.clear();
-        self.history_problem = None;
+        self.forget_history();
         let (run, cancel) = self.live.begin();
         // The thread starts when the stream is first read, which is when the
         // window runs this task.
@@ -809,8 +842,7 @@ impl App {
         };
         if matches!(event, GatewayEvent::Ready(_)) {
             // A new session: what was asked of the old one is gone with it.
-            self.asked.clear();
-            self.history_problem = None;
+            self.forget_history();
         }
         self.gateway_event(&event);
     }
@@ -830,9 +862,100 @@ impl App {
         }
         let run = self.live.run();
         Some(
-            Task::future(own_account::history(token, id))
+            Task::future(own_account::history(token, id, None))
                 .map(move |result| Message::History(run, channel, result)),
         )
+    }
+
+    /// Forgets what was asked of Discord about messages: a new connection, or
+    /// none, starts over.
+    fn forget_history(&mut self) {
+        self.asked.clear();
+        self.history_problem = None;
+        self.start_reached.clear();
+        self.earlier_loading.clear();
+        self.earlier_problem = None;
+    }
+
+    /// How a channel stands for reading further back, to draw above its messages.
+    pub(crate) fn earlier(&self, channel: ChannelId) -> Earlier<'_> {
+        let Some(id) = Snowflake::new(channel.0) else {
+            return Earlier::Nothing;
+        };
+        if !self.own.is_signed_in() || self.data.earliest(id).is_none() {
+            return Earlier::Nothing;
+        }
+        if self.earlier_loading.contains(&channel) {
+            return Earlier::Loading;
+        }
+        if let Some((_, words)) = self
+            .earlier_problem
+            .as_ref()
+            .filter(|(known, _)| *known == channel)
+        {
+            return Earlier::Failed(words);
+        }
+        if self.start_reached.contains(&channel) {
+            Earlier::Start
+        } else if self.data.is_full(id) {
+            Earlier::Full
+        } else if self.live.status().is_online() {
+            Earlier::Offer
+        } else {
+            Earlier::Nothing
+        }
+    }
+
+    /// The user asked for the messages older than the ones shown.
+    fn load_earlier(&mut self) -> Task<Message> {
+        let Some(channel) = self.open_channel_now() else {
+            return Task::none();
+        };
+        // Only when the window offers it: a press that arrives late (the
+        // answer came meanwhile) asks for nothing.
+        if !matches!(self.earlier(channel), Earlier::Offer | Earlier::Failed(_)) {
+            return Task::none();
+        }
+        let Some(id) = Snowflake::new(channel.0) else {
+            return Task::none();
+        };
+        let (Some(before), Some(token)) = (self.data.earliest(id), self.own.token().cloned())
+        else {
+            return Task::none();
+        };
+        self.earlier_problem = None;
+        self.earlier_loading.insert(channel);
+        let run = self.live.run();
+        Task::future(own_account::history(token, id, Some(before)))
+            .map(move |result| Message::EarlierHistory(run, channel, result))
+    }
+
+    /// Takes in older messages of a channel.
+    fn earlier_arrived(&mut self, run: u64, channel: ChannelId, result: Result<Vec<Chat>, String>) {
+        if run != self.live.run() || !self.own.is_signed_in() {
+            return;
+        }
+        self.earlier_loading.remove(&channel);
+        let Some(id) = Snowflake::new(channel.0) else {
+            return;
+        };
+        match result {
+            Ok(messages) => {
+                self.earlier_problem = None;
+                self.note_page(channel, messages.len());
+                let _ = self.data.add_history(id, &messages);
+            }
+            Err(words) => self.earlier_problem = Some((channel, words)),
+        }
+    }
+
+    /// A page of history that is shorter than asked for is the beginning of the
+    /// channel. (One that had a message Lumina could not read looks shorter than
+    /// it was; the older messages then wait for the next connection.)
+    fn note_page(&mut self, channel: ChannelId, count: usize) {
+        if count < HISTORY_LIMIT {
+            self.start_reached.insert(channel);
+        }
     }
 
     /// The channel on screen, if the page shows one: the one open in the server,
@@ -858,6 +981,7 @@ impl App {
         match result {
             Ok(messages) => {
                 self.history_problem = None;
+                self.note_page(channel, messages.len());
                 let _ = self.data.add_history(id, &messages);
             }
             Err(words) => self.history_problem = Some((channel, words)),
@@ -3344,6 +3468,177 @@ danger = "#ff0000"
         assert!(app.history_wanted().is_some());
         let _ = app.update(Message::HistoryRetry);
         assert!(app.asked.contains(&ChannelId(11)), "asked again at once");
+    }
+
+    /// `count` messages of channel 11 with the numbers from `first` on.
+    fn page(first: u64, count: usize) -> Vec<Chat> {
+        (first..first + u64::try_from(count).unwrap())
+            .map(|number| history_entry(11, number, 9))
+            .collect()
+    }
+
+    fn earliest(app: &App) -> Option<u64> {
+        app.data()
+            .earliest(Snowflake::new(11).unwrap())
+            .map(Snowflake::get)
+    }
+
+    #[test]
+    fn older_messages_are_offered_after_a_full_page_and_asked_from_the_oldest_shown() {
+        let mut app = own_online_app();
+        assert_eq!(app.earlier(ChannelId(11)), Earlier::Nothing, "no messages");
+        let run = app.live.run();
+        let _ = app.update(Message::History(run, ChannelId(11), Ok(page(100, 50))));
+        assert_eq!(app.earlier(ChannelId(11)), Earlier::Offer);
+        drop(crate::view::view(&app));
+
+        let _ = app.update(Message::LoadEarlier);
+        assert_eq!(app.earlier(ChannelId(11)), Earlier::Loading);
+        drop(crate::view::view(&app));
+        // A second press while it is under way asks for nothing more.
+        let _ = app.update(Message::LoadEarlier);
+        assert_eq!(app.earlier_loading.len(), 1);
+
+        let _ = app.update(Message::EarlierHistory(
+            run,
+            ChannelId(11),
+            Ok(page(50, 50)),
+        ));
+        assert_eq!(earliest(&app), Some(50));
+        assert_eq!(
+            app.data().messages(Snowflake::new(11).unwrap()).count(),
+            100
+        );
+        assert_eq!(app.earlier(ChannelId(11)), Earlier::Offer);
+
+        // A short page is the beginning.
+        let _ = app.update(Message::LoadEarlier);
+        let _ = app.update(Message::EarlierHistory(
+            run,
+            ChannelId(11),
+            Ok(page(40, 10)),
+        ));
+        assert_eq!(earliest(&app), Some(40));
+        assert_eq!(app.earlier(ChannelId(11)), Earlier::Start);
+        drop(crate::view::view(&app));
+        // Nothing more is asked for.
+        let _ = app.update(Message::LoadEarlier);
+        assert!(app.earlier_loading.is_empty());
+    }
+
+    #[test]
+    fn a_first_page_that_is_short_is_already_the_whole_channel() {
+        let mut app = own_online_app();
+        let run = app.live.run();
+        let _ = app.update(Message::History(run, ChannelId(11), Ok(page(100, 3))));
+        assert_eq!(app.earlier(ChannelId(11)), Earlier::Start);
+    }
+
+    #[test]
+    fn older_messages_that_cannot_be_read_are_said_and_asked_for_again_on_request() {
+        let mut app = own_online_app();
+        let run = app.live.run();
+        let _ = app.update(Message::History(run, ChannelId(11), Ok(page(100, 50))));
+        let _ = app.update(Message::LoadEarlier);
+        let _ = app.update(Message::EarlierHistory(
+            run,
+            ChannelId(11),
+            Err("Lumina could not reach Discord.".to_owned()),
+        ));
+        assert_eq!(
+            app.earlier(ChannelId(11)),
+            Earlier::Failed("Lumina could not reach Discord.")
+        );
+        assert!(app.earlier_loading.is_empty());
+        assert_eq!(earliest(&app), Some(100), "nothing was added");
+        drop(crate::view::view(&app));
+        let _ = app.update(Message::LoadEarlier);
+        assert_eq!(app.earlier(ChannelId(11)), Earlier::Loading, "asked again");
+        assert_eq!(app.earlier_problem, None);
+    }
+
+    #[test]
+    fn older_messages_of_a_session_that_is_gone_are_dropped() {
+        let mut app = own_online_app();
+        let run = app.live.run();
+        let _ = app.update(Message::History(run, ChannelId(11), Ok(page(100, 50))));
+        let _ = app.update(Message::LoadEarlier);
+        let _ = app.update(Message::EarlierHistory(
+            run - 1,
+            ChannelId(11),
+            Ok(page(50, 50)),
+        ));
+        assert_eq!(earliest(&app), Some(100));
+        // The same after a new session of the connection: it starts over.
+        let _ = app.update(Message::Live(run, live::Report::Event(own_ready())));
+        assert!(app.earlier_loading.is_empty());
+        assert!(app.start_reached.is_empty());
+    }
+
+    #[test]
+    fn a_channel_at_its_window_offers_no_older_messages() {
+        let mut app = own_online_app();
+        let run = app.live.run();
+        let _ = app.update(Message::History(
+            run,
+            ChannelId(11),
+            Ok(page(1_000, lumina_discord::WINDOW)),
+        ));
+        assert_eq!(app.earlier(ChannelId(11)), Earlier::Full);
+        drop(crate::view::view(&app));
+        let _ = app.update(Message::LoadEarlier);
+        assert!(app.earlier_loading.is_empty());
+    }
+
+    #[test]
+    fn older_messages_are_not_offered_while_the_connection_is_down_or_in_the_preview() {
+        let mut app = own_online_app();
+        let run = app.live.run();
+        let _ = app.update(Message::History(run, ChannelId(11), Ok(page(100, 50))));
+        let _ = app.update(Message::Live(
+            run,
+            live::Report::Waiting(std::time::Duration::from_secs(5)),
+        ));
+        assert_eq!(app.earlier(ChannelId(11)), Earlier::Nothing);
+        let _ = app.update(Message::LoadEarlier);
+        assert!(app.earlier_loading.is_empty());
+        // The preview has no older messages to ask for.
+        let (mut preview, _task) = started(built_in_catalog(), Some(id("nocturne")));
+        let first = preview.shell().servers()[0].id;
+        let _ = preview.update(Message::Open(Page::Server(first)));
+        for channel in [11, 12, 1, 2] {
+            assert_eq!(preview.earlier(ChannelId(channel)), Earlier::Nothing);
+        }
+        let _ = preview.update(Message::LoadEarlier);
+        assert!(preview.earlier_loading.is_empty());
+    }
+
+    #[test]
+    fn what_is_edited_or_deleted_on_the_connection_changes_what_is_shown() {
+        let mut app = own_online_app();
+        let run = app.live.run();
+        let _ = app.update(Message::History(run, ChannelId(11), Ok(page(100, 3))));
+        let channel = Snowflake::new(11).unwrap();
+        let texts = |app: &App| -> Vec<String> {
+            app.data()
+                .messages(channel)
+                .map(|m| m.content.clone())
+                .collect()
+        };
+        let _ = app.update(Message::Gateway(from_gateway(
+            r#"{"op":0,"s":9,"t":"MESSAGE_UPDATE","d":{"id":"101","channel_id":"11",
+                "content":"fixed","edited_timestamp":"2026-12-06T11:00:00+00:00"}}"#,
+        )));
+        assert_eq!(texts(&app), ["earlier 100", "fixed", "earlier 102"]);
+        drop(crate::view::view(&app));
+        let _ = app.update(Message::Gateway(from_gateway(
+            r#"{"op":0,"s":10,"t":"MESSAGE_DELETE","d":{"id":"100","channel_id":"11"}}"#,
+        )));
+        let _ = app.update(Message::Gateway(from_gateway(
+            r#"{"op":0,"s":11,"t":"MESSAGE_DELETE_BULK","d":{"ids":["102"],"channel_id":"11"}}"#,
+        )));
+        assert_eq!(texts(&app), ["fixed"]);
+        drop(crate::view::view(&app));
     }
 
     fn direct_message(channel: u64, number: u64, author: u64) -> GatewayEvent {

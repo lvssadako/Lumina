@@ -5,7 +5,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use super::url::GatewayUrl;
-use crate::model::{Channel, Guild, Message, User};
+use crate::model::{Channel, Embed, Guild, Message, Timestamp, User};
 use crate::snowflake::Snowflake;
 
 /// The most bytes of one gateway message Lumina reads. A big server's
@@ -61,6 +61,23 @@ pub enum Event {
     GuildCreate(Box<Guild>),
     /// A message was sent in a channel the connection can see.
     MessageCreate(Box<Message>),
+    /// A message was edited, or Discord filled in more of it (the card of a link
+    /// that it has now looked at).
+    MessageUpdate(Box<MessageEdit>),
+    /// A message was deleted.
+    MessageDelete {
+        /// The channel it was in.
+        channel_id: Snowflake,
+        /// The message.
+        id: Snowflake,
+    },
+    /// Several messages were deleted at once.
+    MessageDeleteBulk {
+        /// The channel they were in.
+        channel_id: Snowflake,
+        /// The messages: at most [`MAX_BULK`], however many Discord names.
+        ids: Vec<Snowflake>,
+    },
     /// A channel was created, or the account was added to a conversation. Only
     /// direct messages are of use to Lumina; the event is [`Event::Other`] for
     /// anything else, and for a channel that is not understood.
@@ -68,6 +85,29 @@ pub enum Event {
     /// Any other event, by name. Lumina ignores events it has no use for yet.
     Other(String),
 }
+
+/// What changed in a message that was updated: Discord sends only the fields
+/// that changed, so each is optional.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct MessageEdit {
+    /// The message.
+    pub id: Snowflake,
+    /// The channel it is in.
+    pub channel_id: Snowflake,
+    /// The new text, if it changed.
+    #[serde(default)]
+    pub content: Option<String>,
+    /// When it was edited, if this update is an edit.
+    #[serde(default, rename = "edited_timestamp")]
+    pub edited: Option<Timestamp>,
+    /// The cards now on it, if they changed. At most
+    /// [`MAX_SHOWN`](crate::model::MAX_SHOWN) are kept.
+    #[serde(default)]
+    pub embeds: Option<Vec<Embed>>,
+}
+
+/// The most messages one bulk deletion is taken to name.
+pub const MAX_BULK: usize = 1_000;
 
 /// The ready message: the account, the session to resume later and the servers
 /// that will follow.
@@ -151,6 +191,18 @@ struct RawGuild {
 }
 
 #[derive(Deserialize)]
+struct RawDelete {
+    id: Snowflake,
+    channel_id: Snowflake,
+}
+
+#[derive(Deserialize)]
+struct RawDeleteBulk {
+    ids: Vec<Snowflake>,
+    channel_id: Snowflake,
+}
+
+#[derive(Deserialize)]
 struct RawHello {
     heartbeat_interval: u64,
 }
@@ -187,6 +239,31 @@ pub fn parse(text: &str) -> Result<Incoming, FrameError> {
                 "MESSAGE_CREATE" => Event::MessageCreate(Box::new(
                     serde_json::from_value(raw.d).map_err(|error| malformed(&error))?,
                 )),
+                // Edits and deletions are about messages Lumina may not hold;
+                // one that is not understood is not an error.
+                "MESSAGE_UPDATE" => match serde_json::from_value::<MessageEdit>(raw.d) {
+                    Ok(mut edit) => {
+                        if let Some(embeds) = &mut edit.embeds {
+                            embeds.truncate(crate::model::MAX_SHOWN);
+                        }
+                        Event::MessageUpdate(Box::new(edit))
+                    }
+                    Err(_) => Event::Other(name),
+                },
+                "MESSAGE_DELETE" => match serde_json::from_value::<RawDelete>(raw.d) {
+                    Ok(RawDelete { id, channel_id }) => Event::MessageDelete { channel_id, id },
+                    Err(_) => Event::Other(name),
+                },
+                "MESSAGE_DELETE_BULK" => match serde_json::from_value::<RawDeleteBulk>(raw.d) {
+                    Ok(mut bulk) => {
+                        bulk.ids.truncate(MAX_BULK);
+                        Event::MessageDeleteBulk {
+                            channel_id: bulk.channel_id,
+                            ids: bulk.ids,
+                        }
+                    }
+                    Err(_) => Event::Other(name),
+                },
                 // Channels come and go all the time and Lumina uses few of
                 // them: one that is not understood is not an error.
                 "CHANNEL_CREATE" => match serde_json::from_value::<Channel>(raw.d) {
@@ -488,6 +565,110 @@ mod tests {
                     })
                 ),
                 "{other}"
+            );
+        }
+    }
+
+    fn dispatch(name: &str, data: &str) -> Event {
+        let text = format!(r#"{{"op":0,"s":2,"t":"{name}","d":{data}}}"#);
+        match parse(&text) {
+            Ok(Incoming::Dispatch { event, .. }) => event,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_edit_carries_only_what_changed() {
+        let Event::MessageUpdate(edit) = dispatch(
+            "MESSAGE_UPDATE",
+            r#"{"id":"9","channel_id":"4","content":"new words",
+                "edited_timestamp":"2021-03-04T06:00:00+00:00","guild_id":"1"}"#,
+        ) else {
+            panic!("not an edit");
+        };
+        assert_eq!(edit.id.get(), 9);
+        assert_eq!(edit.channel_id.get(), 4);
+        assert_eq!(edit.content.as_deref(), Some("new words"));
+        assert!(edit.edited.is_some());
+        assert_eq!(edit.embeds, None);
+    }
+
+    #[test]
+    fn a_card_arriving_is_an_update_without_an_edit() {
+        let Event::MessageUpdate(edit) = dispatch(
+            "MESSAGE_UPDATE",
+            r#"{"id":"9","channel_id":"4","embeds":[{"title":"A page","url":"https://x"}]}"#,
+        ) else {
+            panic!("not an edit");
+        };
+        assert_eq!(edit.content, None);
+        assert_eq!(edit.edited, None);
+        assert_eq!(edit.embeds.map(|cards| cards.len()), Some(1));
+    }
+
+    #[test]
+    fn an_update_keeps_a_bounded_number_of_cards() {
+        let cards = vec![r#"{"title":"t"}"#; 40].join(",");
+        let Event::MessageUpdate(edit) = dispatch(
+            "MESSAGE_UPDATE",
+            &format!(r#"{{"id":"9","channel_id":"4","embeds":[{cards}]}}"#),
+        ) else {
+            panic!("not an edit");
+        };
+        assert_eq!(
+            edit.embeds.map(|cards| cards.len()),
+            Some(crate::model::MAX_SHOWN)
+        );
+    }
+
+    #[test]
+    fn deletions_name_the_channel_and_the_messages() {
+        assert_eq!(
+            dispatch("MESSAGE_DELETE", r#"{"id":"9","channel_id":"4"}"#),
+            Event::MessageDelete {
+                channel_id: Snowflake::new(4).unwrap(),
+                id: Snowflake::new(9).unwrap()
+            }
+        );
+        let Event::MessageDeleteBulk { channel_id, ids } = dispatch(
+            "MESSAGE_DELETE_BULK",
+            r#"{"ids":["7","8","9"],"channel_id":"4"}"#,
+        ) else {
+            panic!("not a bulk deletion");
+        };
+        assert_eq!(channel_id.get(), 4);
+        assert_eq!(ids.iter().map(|id| id.get()).collect::<Vec<_>>(), [7, 8, 9]);
+    }
+
+    #[test]
+    fn a_bulk_deletion_is_capped() {
+        let many = (1..=MAX_BULK + 50)
+            .map(|n| format!(r#""{n}""#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let Event::MessageDeleteBulk { ids, .. } = dispatch(
+            "MESSAGE_DELETE_BULK",
+            &format!(r#"{{"ids":[{many}],"channel_id":"4"}}"#),
+        ) else {
+            panic!("not a bulk deletion");
+        };
+        assert_eq!(ids.len(), MAX_BULK);
+    }
+
+    #[test]
+    fn edits_and_deletions_that_are_not_understood_are_not_errors() {
+        for (name, data) in [
+            ("MESSAGE_UPDATE", r#"{"id":"9"}"#),
+            ("MESSAGE_UPDATE", r#"{"id":"x","channel_id":"4"}"#),
+            ("MESSAGE_UPDATE", "null"),
+            ("MESSAGE_DELETE", r#"{"id":"9"}"#),
+            ("MESSAGE_DELETE", "[]"),
+            ("MESSAGE_DELETE_BULK", r#"{"channel_id":"4"}"#),
+            ("MESSAGE_DELETE_BULK", r#"{"ids":"7","channel_id":"4"}"#),
+        ] {
+            assert!(
+                matches!(dispatch(name, data), Event::Other(_)),
+                "{name} {data}"
             );
         }
     }

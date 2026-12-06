@@ -83,10 +83,15 @@ impl Endpoint {
     }
 }
 
-/// The address of the request for the newest messages of `channel`.
+/// The address of the request for the newest messages of `channel`, or, with
+/// `before`, for the ones just older than that message.
 #[must_use]
-pub fn history_url(channel: Snowflake) -> String {
-    format!("{API_BASE}/channels/{channel}/messages?limit={HISTORY_LIMIT}")
+pub fn history_url(channel: Snowflake, before: Option<Snowflake>) -> String {
+    let base = format!("{API_BASE}/channels/{channel}/messages?limit={HISTORY_LIMIT}");
+    match before {
+        Some(before) => format!("{base}&before={before}"),
+        None => base,
+    }
 }
 
 /// The route of that request, for the [`crate::RateLimiter`]: limits are counted
@@ -388,8 +393,12 @@ mod tests {
     #[test]
     fn history_is_asked_for_a_page_of_one_channel() {
         assert_eq!(
-            history_url(channel()),
+            history_url(channel(), None),
             "https://discord.com/api/v10/channels/41771983423143937/messages?limit=50"
+        );
+        assert_eq!(
+            history_url(channel(), Some("5".parse().unwrap())),
+            "https://discord.com/api/v10/channels/41771983423143937/messages?limit=50&before=5"
         );
         let other: Snowflake = "5".parse().unwrap();
         assert_ne!(history_route(channel()), history_route(other));

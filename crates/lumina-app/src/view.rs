@@ -17,7 +17,8 @@ use lumina_theme::{InstalledTheme, Scheme};
 
 use crate::{
     account::{self, SignIn},
-    app::{App, Message, now},
+    app::{App, Earlier, Message, now},
+    body::body,
     import::State,
     keys,
     live::Status,
@@ -750,13 +751,18 @@ fn conversation(app: &App, open: Option<ChannelId>) -> Element<'_, Message> {
 
     let now = now();
     let me = app.data().me().map(|me| me.id);
+    let earlier = open.map_or_else(|| space().into(), |open| earlier_row(app, open));
     let messages = scrollable(
-        column(
-            channel
-                .into_iter()
-                .flat_map(|channel| app.data().messages(channel))
-                .map(|message| message_row(app, message, now, me)),
-        )
+        column![
+            earlier,
+            column(
+                channel
+                    .into_iter()
+                    .flat_map(|channel| app.data().messages(channel))
+                    .map(|message| message_row(app, message, now, me)),
+            )
+            .spacing(6)
+        ]
         .spacing(6)
         .padding(Padding::from([4.0, 12.0])),
     )
@@ -786,6 +792,42 @@ fn conversation(app: &App, open: Option<ChannelId>) -> Element<'_, Message> {
         .into()
 }
 
+/// What stands above the first message: the way to older ones, or why there are
+/// none to ask for.
+fn earlier_row(app: &App, channel: ChannelId) -> Element<'_, Message> {
+    let look = app.look();
+    let line = |words: String| -> Element<'_, Message> {
+        container(text(words).size(12).color(look.muted()))
+            .padding(Padding::from([4.0, 8.0]))
+            .into()
+    };
+    let ask = |label: &'static str| -> Element<'_, Message> {
+        button(text(label).size(12))
+            .padding(Padding::from([4.0, 10.0]))
+            .on_press(Message::LoadEarlier)
+            .style(move |_theme, status| look.control(Control::Bar, status))
+            .into()
+    };
+    match app.earlier(channel) {
+        Earlier::Nothing => space().into(),
+        Earlier::Offer => ask("Load earlier messages"),
+        Earlier::Loading => line("Loading earlier messages…".to_owned()),
+        Earlier::Failed(words) => column![
+            text(format!("Earlier messages could not be read. {words}"))
+                .size(12)
+                .color(look.warning()),
+            ask("Try again"),
+        ]
+        .spacing(4)
+        .into(),
+        Earlier::Start => line("This is the start of the conversation.".to_owned()),
+        Earlier::Full => line(format!(
+            "Lumina keeps the newest {} messages of a channel; older ones are not loaded.",
+            lumina_discord::WINDOW
+        )),
+    }
+}
+
 /// The id of a channel as the data knows it.
 fn channel_id(channel: ChannelId) -> Option<Snowflake> {
     Snowflake::new(channel.0)
@@ -811,7 +853,8 @@ fn message_row<'a>(
         .height(36)
         .center(36)
         .style(move |_| look.avatar(author));
-    let who = row![
+    let shown = body(message);
+    let mut who = row![
         text(author).font(bold()).size(14),
         text(when(message.timestamp, now, &Local))
             .size(12)
@@ -819,9 +862,19 @@ fn message_row<'a>(
     ]
     .spacing(8)
     .align_y(Alignment::Center);
-    let body = column![who, text(message.content.as_str()).size(14)]
-        .spacing(2)
-        .width(Length::Fill);
+    if shown.edited {
+        who = who.push(text("(edited)").size(11).color(look.muted()));
+    }
+    let mut body = column![who].spacing(2).width(Length::Fill);
+    if shown.note {
+        // What the system wrote is told apart from what people say.
+        body = body.push(text(shown.text).size(13).color(look.muted()));
+    } else if !shown.text.is_empty() {
+        body = body.push(text(shown.text).size(14));
+    }
+    for line in shown.extras {
+        body = body.push(text(line).size(12).color(look.muted()));
+    }
     let content = row![picture, body].spacing(12);
 
     if me.is_some_and(|me| message.mentions(me)) {

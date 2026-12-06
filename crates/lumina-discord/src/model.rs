@@ -233,9 +233,112 @@ pub struct Message {
     /// Whether it mentions everyone.
     #[serde(default)]
     pub mention_everyone: bool,
+    /// What kind of message it is, by Discord's number: 0 is an ordinary one,
+    /// the others are replies, commands and the notes the system writes (a
+    /// pin, someone joining).
+    #[serde(default, rename = "type")]
+    pub kind: u8,
+    /// When it was last edited, if it was.
+    #[serde(default, rename = "edited_timestamp")]
+    pub edited: Option<Timestamp>,
+    /// The files attached to it. At most [`MAX_SHOWN`] are kept.
+    #[serde(default, deserialize_with = "bounded")]
+    pub attachments: Vec<Attachment>,
+    /// The cards Discord made from links in it. At most [`MAX_SHOWN`] are kept.
+    #[serde(default, deserialize_with = "bounded")]
+    pub embeds: Vec<Embed>,
+}
+
+/// The most attachments and embeds of one message that are kept: Discord allows
+/// ten of each.
+pub const MAX_SHOWN: usize = 10;
+
+/// How long a file name or the title of a card is kept at most.
+const MAX_LABEL_CHARS: usize = 200;
+
+/// Keeps the first [`MAX_SHOWN`] of a list, so that a message cannot carry an
+/// arbitrary number of them into memory.
+fn bounded<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let mut all = Vec::<T>::deserialize(deserializer)?;
+    all.truncate(MAX_SHOWN);
+    Ok(all)
+}
+
+/// Cuts a name from the network to a showable length.
+fn short<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    Ok(text.chars().take(MAX_LABEL_CHARS).collect())
+}
+
+/// A file attached to a message. Only what the window shows is read: the file
+/// is not fetched.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Attachment {
+    /// The file's name.
+    #[serde(deserialize_with = "short")]
+    pub filename: String,
+    /// Its size in bytes.
+    #[serde(default)]
+    pub size: u64,
+}
+
+/// A card Discord made from a link (or that an application sent). Only what the
+/// window shows is read.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Embed {
+    /// Its title, if it has one.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// The address it is about, if it has one.
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+impl Embed {
+    /// What to call the card: its title, else its address, else nothing.
+    #[must_use]
+    pub fn label(&self) -> Option<String> {
+        self.title
+            .as_deref()
+            .filter(|title| !title.is_empty())
+            .or(self.url.as_deref().filter(|url| !url.is_empty()))
+            .map(|label| label.chars().take(MAX_LABEL_CHARS).collect())
+    }
 }
 
 impl Message {
+    /// Whether the message is a note the system wrote (someone joined, a pin)
+    /// rather than something a person said. Replies, commands and thread
+    /// starters are people's.
+    #[must_use]
+    pub fn is_system(&self) -> bool {
+        !matches!(self.kind, 0 | 19..=21 | 23)
+    }
+
+    /// What a system note says of its author, in words, or `None` for a message
+    /// that is not a note.
+    #[must_use]
+    pub fn system_text(&self) -> Option<&'static str> {
+        if !self.is_system() {
+            return None;
+        }
+        Some(match self.kind {
+            1 => "added someone to the conversation",
+            2 => "removed someone from the conversation",
+            3 => "started a call",
+            4 => "changed the channel name",
+            5 => "changed the channel icon",
+            6 => "pinned a message to this channel",
+            7 => "joined the server",
+            8..=11 => "boosted the server",
+            _ => "sent a message that Lumina does not show",
+        })
+    }
+
     /// Whether the message calls for `user`'s attention: it mentions them by
     /// name, or everyone.
     #[must_use]
@@ -881,5 +984,129 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<Message>(&text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn an_ordinary_message_has_no_extras() {
+        let message: Message = serde_json::from_str(MESSAGE).unwrap();
+        assert_eq!(message.kind, 0);
+        assert!(!message.is_system());
+        assert_eq!(message.system_text(), None);
+        assert_eq!(message.edited, None);
+        assert_eq!(message.attachments, Vec::new());
+        assert_eq!(message.embeds, Vec::new());
+    }
+
+    #[test]
+    fn a_message_with_none_of_the_new_fields_is_still_read() {
+        // What older tests and fakes send: no type, no edit time, no lists.
+        let text = r#"{"id":"1","channel_id":"2","author":{"id":"3","username":"a"},
+            "timestamp":"2021-03-04T05:06:07+00:00"}"#;
+        let message: Message = serde_json::from_str(text).unwrap();
+        assert_eq!(message.kind, 0);
+        assert!(!message.is_system());
+    }
+
+    #[test]
+    fn an_edit_time_is_kept() {
+        let text = MESSAGE.replace(
+            r#""edited_timestamp":null"#,
+            r#""edited_timestamp":"2021-03-04T06:00:00+00:00""#,
+        );
+        let message: Message = serde_json::from_str(&text).unwrap();
+        // 06:00:00 is 53 minutes and 53 seconds after the message's 05:06:07.
+        assert_eq!(
+            message.edited.map(Timestamp::unix_seconds),
+            Some(1_614_834_367 + 53 * 60 + 53)
+        );
+    }
+
+    #[test]
+    fn replies_and_commands_are_people_and_the_rest_are_notes() {
+        for (kind, system) in [
+            (0, false),
+            (19, false),
+            (20, false),
+            (21, false),
+            (1, true),
+            (6, true),
+            (7, true),
+            (8, true),
+            (18, true),
+            (255, true),
+        ] {
+            let text = MESSAGE.replace(r#""type":0"#, &format!(r#""type":{kind}"#));
+            let message: Message = serde_json::from_str(&text).unwrap();
+            assert_eq!(message.is_system(), system, "type {kind}");
+            assert_eq!(message.system_text().is_some(), system, "type {kind}");
+        }
+    }
+
+    #[test]
+    fn every_note_says_something() {
+        for kind in 1..=255_u8 {
+            let text = MESSAGE.replace(r#""type":0"#, &format!(r#""type":{kind}"#));
+            let message: Message = serde_json::from_str(&text).unwrap();
+            if let Some(words) = message.system_text() {
+                assert!(!words.is_empty(), "type {kind}");
+                assert_eq!(words, words.trim());
+            }
+        }
+    }
+
+    #[test]
+    fn attachments_and_cards_are_read_and_bounded() {
+        let many = vec![r#"{"filename":"a.png","size":5}"#; MAX_SHOWN + 5].join(",");
+        let cards = vec![r#"{"title":"T","url":"https://x"}"#; MAX_SHOWN + 5].join(",");
+        let text = MESSAGE.replace(
+            r#""attachments":[],"embeds":[]"#,
+            &format!(r#""attachments":[{many}],"embeds":[{cards}]"#),
+        );
+        let message: Message = serde_json::from_str(&text).unwrap();
+        assert_eq!(message.attachments.len(), MAX_SHOWN);
+        assert_eq!(message.embeds.len(), MAX_SHOWN);
+        assert_eq!(message.attachments[0].filename, "a.png");
+        assert_eq!(message.attachments[0].size, 5);
+    }
+
+    #[test]
+    fn a_long_file_name_is_cut() {
+        let name = "x".repeat(MAX_LABEL_CHARS * 3);
+        let text = MESSAGE.replace(
+            r#""attachments":[]"#,
+            &format!(r#""attachments":[{{"filename":"{name}","size":1}}]"#),
+        );
+        let message: Message = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            message.attachments[0].filename.chars().count(),
+            MAX_LABEL_CHARS
+        );
+    }
+
+    #[test]
+    fn an_attachment_needs_a_name() {
+        let text = MESSAGE.replace(r#""attachments":[]"#, r#""attachments":[{"size":1}]"#);
+        assert!(serde_json::from_str::<Message>(&text).is_err());
+    }
+
+    #[test]
+    fn a_card_is_called_by_its_title_then_its_address() {
+        let card = |json: &str| serde_json::from_str::<Embed>(json).unwrap().label();
+        assert_eq!(
+            card(r#"{"title":"T","url":"https://x"}"#).as_deref(),
+            Some("T")
+        );
+        assert_eq!(card(r#"{"url":"https://x"}"#).as_deref(), Some("https://x"));
+        assert_eq!(
+            card(r#"{"title":"","url":"https://x"}"#).as_deref(),
+            Some("https://x")
+        );
+        assert_eq!(card(r#"{"description":"d"}"#), None);
+        assert_eq!(card(r"{}"), None);
+        let long = format!(r#"{{"title":"{}"}}"#, "y".repeat(MAX_LABEL_CHARS * 2));
+        assert_eq!(
+            card(&long).map(|label| label.chars().count()),
+            Some(MAX_LABEL_CHARS)
+        );
     }
 }

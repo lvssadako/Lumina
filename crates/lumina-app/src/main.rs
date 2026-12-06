@@ -10,6 +10,7 @@
 mod account;
 mod app;
 mod blocking;
+mod body;
 mod import;
 mod keep;
 mod keys;

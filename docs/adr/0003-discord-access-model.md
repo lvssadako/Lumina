@@ -197,7 +197,15 @@ its own, over `lumina_discord::connection::run`). What it does and does not do:
 - The newest messages of a channel are read over REST the first time the
   channel is opened in a run (`rest::history_url`, `parse_history`), under the
   same bounded window and budget as live messages. A failure says why in
-  words, with a button to try again.
+  words, with a button to try again. A button above the first message reads the
+  ones just older (`before=` the oldest held), until a short page says the
+  beginning was reached or the channel holds its whole window (`WINDOW`):
+  older messages are never kept at the cost of newer ones. Edits and deletions
+  that the gateway reports (`MESSAGE_UPDATE`, `MESSAGE_DELETE`,
+  `MESSAGE_DELETE_BULK`) are applied to the messages held and ignored for the
+  ones that are not. A message shows its attachments and link cards by name
+  only (nothing is fetched), says "(edited)", and a note of the system (a
+  pin, someone joining) is written as what its author did.
 - It **only reads**. Nothing is sent but the protocol's keep-alive; there is no
   composer, no reply, no reaction and no automatic answer (requirement 5 of
   `CLAUDE.md`).

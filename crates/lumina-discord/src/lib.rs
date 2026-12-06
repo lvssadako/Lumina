@@ -64,7 +64,10 @@ pub use credentials::{CredentialStore, MemoryStore, StoreError};
 pub use gateway::{
     Action, GatewayUrl, GatewayUrlError, Intents, Link, LinkError, Outbound, Retry, Stop,
 };
-pub use model::{Channel, ChannelKind, Guild, Message, Timestamp, TimestampError, User};
+pub use model::{
+    Attachment, Channel, ChannelKind, Embed, Guild, MAX_SHOWN, Message, Timestamp, TimestampError,
+    User,
+};
 pub use rate_limit::{Limits, MAX_WAIT, RateLimiter, Route, parse_seconds};
 pub use snowflake::{Snowflake, SnowflakeError};
 pub use state::{BUDGET, Change, State, WINDOW};
