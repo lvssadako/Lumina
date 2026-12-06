@@ -214,7 +214,9 @@ its own, over `lumina_discord::connection::run`). What it does and does not do:
   a run that was ended still reports is ignored.
 - **Not built:** subscriptions (for large servers a user's account is sent only
   the events of the servers it asks to follow, so live messages may not arrive
-  for them until it does; history over REST still works), presence, typing,
+  for them until it does; history over REST still works. The community's notes
+  name the commands (opcode 37, and 14, deprecated) but give neither their
+  payload nor the events that are withheld, so no frame is built from memory), presence, typing,
   and everything that sends. Like the sign-in, it was written
   from the community's notes and **has never been run against Discord**.
 

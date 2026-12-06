@@ -137,7 +137,13 @@ the session tier only behind its opt-in.
       It ends when the user signs out or turns the tier off. **Never run against
       Discord.** Open: for the servers of a large account Discord may send a
       user's account only the events of servers it asks to follow (a
-      subscription), which is not built
+      subscription), which is not built, and not guessed: the community's notes
+      (docs.discord.food, read 2026-12-06) list the commands (opcode 37, and 14,
+      deprecated) and say a user's identify may ask Discord to "stop sending
+      non-stateful events for guilds without a subscription", but give no
+      payload and do not say which events are withheld. A frame invented from
+      memory and sent from a real account could get the connection closed on
+      every large server, so it waits for a source that states it
       (`lumina-discord::{gateway, rest, State}`, `lumina-net`, `lumina-app::live`)
 - [ ] The session tier's QR code sign-in. Waits for the maintainer: the gateway
       behind it is documented as accepting only the `Origin` of Discord's own
