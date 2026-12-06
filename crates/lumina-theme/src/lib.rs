@@ -14,6 +14,7 @@
 //! assert_eq!(theme.meta.id.as_str(), "nocturne");
 //! ```
 
+mod backdrop;
 mod builtin;
 mod catalog;
 mod color;
@@ -28,6 +29,7 @@ mod test_util;
 mod theme;
 mod wallpaper;
 
+pub use backdrop::Backdrop;
 pub use builtin::{BuiltInTheme, Credit, License, builtin_themes};
 pub use catalog::{InstalledTheme, ThemeCatalog};
 pub use color::{Color, ColorParseError};

@@ -14,7 +14,9 @@ use std::{
 
 use lumina_core::{ExtensionId, is_safe_relative_path};
 
-use crate::{Palette, Theme, ThemeError, WallpaperError, WallpaperImage, extract_palette};
+use crate::{
+    Backdrop, Palette, Theme, ThemeError, WallpaperError, WallpaperImage, extract_palette,
+};
 
 /// Name of the manifest inside a theme folder.
 pub const THEME_FILE_NAME: &str = "theme.toml";
@@ -193,6 +195,30 @@ impl LoadedTheme {
         };
         let image = WallpaperImage::read(&file)?;
         Ok(extract_palette(&image.pixels, wallpaper.scheme)?)
+    }
+
+    /// The wallpaper as pixels ready to draw: blurred and dimmed as the theme
+    /// asks, and no bigger than `max_dimension` on its longer side. See
+    /// [`Backdrop::render`].
+    ///
+    /// Returns `Ok(None)` if the theme has no wallpaper. This reads the file and
+    /// does real work, so call it off the interface thread and keep the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`WallpaperError`] if the wallpaper is missing, outside the
+    /// theme folder, too large or not a usable image.
+    pub fn backdrop(&self, max_dimension: u32) -> Result<Option<Backdrop>, WallpaperError> {
+        let Some(wallpaper) = self.theme.wallpaper.as_ref() else {
+            return Ok(None);
+        };
+        let Some(file) = self.wallpaper_file()? else {
+            return Ok(None);
+        };
+        let image = WallpaperImage::read(&file)?;
+        Backdrop::render(&image.bytes, wallpaper, max_dimension)
+            .map(Some)
+            .map_err(|source| WallpaperError::Image { path: file, source })
     }
 }
 
@@ -533,6 +559,41 @@ mod tests {
         // A wallpaper that is not used for the palette is not even opened.
         let off = themed(&tmp, "\n[wallpaper]\npath = \"missing.png\"\n");
         assert_eq!(off.effective_palette().unwrap(), off.theme.palette);
+    }
+
+    #[test]
+    fn a_backdrop_is_made_from_the_wallpaper() {
+        let tmp = TempDir::new();
+        tmp.write("t/bg.png", png(64, 32, [200, 100, 50, 255]));
+        let loaded = themed(&tmp, "\n[wallpaper]\npath = \"bg.png\"\ndim = 0.5\n");
+
+        let backdrop = loaded.backdrop(32).unwrap().unwrap();
+
+        assert_eq!((backdrop.width, backdrop.height), (32, 16));
+        assert_eq!(&backdrop.rgba[..4], &[100, 50, 25, 255], "dimmed by half");
+    }
+
+    #[test]
+    fn no_wallpaper_means_no_backdrop_and_a_bad_one_is_an_error() {
+        let tmp = TempDir::new();
+        assert!(themed(&tmp, "").backdrop(100).unwrap().is_none());
+
+        tmp.write("u/bad.png", "not an image");
+        let broken = LoadedTheme::load(&tmp.path().join("u"));
+        // No theme.toml there yet: the folder is not a theme.
+        assert!(broken.is_err());
+        tmp.write(
+            "u/theme.toml",
+            manifest("user-theme", "\n[wallpaper]\npath = \"bad.png\"\n"),
+        );
+        let broken = LoadedTheme::load(&tmp.path().join("u")).unwrap();
+        assert!(matches!(
+            broken.backdrop(100),
+            Err(WallpaperError::Image { .. })
+        ));
+
+        let missing = themed(&tmp, "\n[wallpaper]\npath = \"missing.png\"\n");
+        assert!(missing.backdrop(100).is_err());
     }
 
     #[test]

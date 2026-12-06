@@ -1,6 +1,8 @@
 use lumina_core::ExtensionId;
 
-use crate::{BuiltInTheme, LoadError, LoadedTheme, Palette, Theme, ThemeScan, WallpaperError};
+use crate::{
+    Backdrop, BuiltInTheme, LoadError, LoadedTheme, Palette, Theme, ThemeScan, WallpaperError,
+};
 
 /// A theme that is available to the user.
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +41,20 @@ impl InstalledTheme {
         match self {
             Self::BuiltIn(built_in) => built_in.effective_palette(),
             Self::User(loaded) => loaded.effective_palette(),
+        }
+    }
+
+    /// The wallpaper as pixels ready to draw, or `None` if the theme has none.
+    /// See [`LoadedTheme::backdrop`] and [`BuiltInTheme::backdrop`]. This does
+    /// real work: call it off the interface thread and keep the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`WallpaperError`] if the wallpaper cannot be used.
+    pub fn backdrop(&self, max_dimension: u32) -> Result<Option<Backdrop>, WallpaperError> {
+        match self {
+            Self::BuiltIn(built_in) => built_in.backdrop(max_dimension),
+            Self::User(loaded) => loaded.backdrop(max_dimension),
         }
     }
 }

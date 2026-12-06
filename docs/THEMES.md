@@ -234,6 +234,20 @@ impostor is left out and reported (`LoadError::ShadowsBuiltIn`).
 `InstalledTheme::effective_palette()` gives the palette to draw with, for either
 kind.
 
+### Drawing the wallpaper
+
+Neither iced nor the software renderer blurs, so `lumina-theme` prepares the
+picture instead. `InstalledTheme::backdrop(max_dimension)` (also on
+`LoadedTheme` and `BuiltInTheme`) decodes the wallpaper with the same limits as
+everything else, scales it down so that neither side passes `max_dimension`,
+blurs it by the wallpaper's `blur` (a radius in pixels on a 1920 pixel wide
+image, proportionally less on a smaller one) and darkens it by its `dim`, and
+returns a `Backdrop`: plain RGBA pixels with a width and a height, no rendering
+type. It is real work, so the application calls it once per theme on a worker
+thread and keeps the result; a theme without a wallpaper gives `None`. The
+application draws the pixels to cover the window and puts translucent "glass"
+panels over them when the theme's `[effects]` ask for `glass`.
+
 ### Importing a wallpaper
 
 `import_wallpaper(image, themes_dir, name, scheme)` turns an image into a theme

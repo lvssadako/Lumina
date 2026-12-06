@@ -188,33 +188,7 @@ impl WallpaperImage {
     /// Returns a [`DecodeError`] if the bytes are not a PNG, JPEG or WebP image,
     /// are too large once decoded, or are damaged.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, DecodeError> {
-        let kind = match image::guess_format(&bytes) {
-            Ok(ImageFormat::Png) => ImageKind::Png,
-            Ok(ImageFormat::Jpeg) => ImageKind::Jpeg,
-            Ok(ImageFormat::WebP) => ImageKind::WebP,
-            _ => return Err(DecodeError::UnsupportedFormat),
-        };
-
-        let mut reader = image::ImageReader::with_format(Cursor::new(&bytes), kind.format());
-        // `Limits` is non-exhaustive, so it cannot be built with a struct
-        // literal outside its crate.
-        let mut limits = Limits::default();
-        limits.max_image_width = Some(MAX_WALLPAPER_DIMENSION);
-        limits.max_image_height = Some(MAX_WALLPAPER_DIMENSION);
-        limits.max_alloc = Some(MAX_DECODE_BYTES);
-        reader.limits(limits);
-
-        let decoded = reader.decode().map_err(|e| match e {
-            ImageError::Limits(limit)
-                if matches!(
-                    limit.kind(),
-                    LimitErrorKind::DimensionError | LimitErrorKind::InsufficientMemory
-                ) =>
-            {
-                DecodeError::TooLarge
-            }
-            other => DecodeError::Corrupt(other.to_string()),
-        })?;
+        let (kind, decoded) = decode(&bytes)?;
 
         let sample = if decoded.width().max(decoded.height()) > WALLPAPER_SAMPLE_SIZE {
             decoded.thumbnail(WALLPAPER_SAMPLE_SIZE, WALLPAPER_SAMPLE_SIZE)
@@ -233,6 +207,41 @@ impl WallpaperImage {
             pixels,
         })
     }
+}
+
+/// Identifies the image from its header and decodes it within the limits above.
+///
+/// Every route from untrusted bytes to pixels goes through here, so the limits
+/// cannot be forgotten by a caller.
+pub(crate) fn decode(bytes: &[u8]) -> Result<(ImageKind, image::DynamicImage), DecodeError> {
+    let kind = match image::guess_format(bytes) {
+        Ok(ImageFormat::Png) => ImageKind::Png,
+        Ok(ImageFormat::Jpeg) => ImageKind::Jpeg,
+        Ok(ImageFormat::WebP) => ImageKind::WebP,
+        _ => return Err(DecodeError::UnsupportedFormat),
+    };
+
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), kind.format());
+    // `Limits` is non-exhaustive, so it cannot be built with a struct
+    // literal outside its crate.
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_WALLPAPER_DIMENSION);
+    limits.max_image_height = Some(MAX_WALLPAPER_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits);
+
+    let decoded = reader.decode().map_err(|e| match e {
+        ImageError::Limits(limit)
+            if matches!(
+                limit.kind(),
+                LimitErrorKind::DimensionError | LimitErrorKind::InsufficientMemory
+            ) =>
+        {
+            DecodeError::TooLarge
+        }
+        other => DecodeError::Corrupt(other.to_string()),
+    })?;
+    Ok((kind, decoded))
 }
 
 #[cfg(test)]

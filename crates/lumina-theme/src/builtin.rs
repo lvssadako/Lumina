@@ -4,7 +4,9 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::{Palette, Theme, ThemeError, WallpaperError, WallpaperImage, extract_palette};
+use crate::{
+    Backdrop, Palette, Theme, ThemeError, WallpaperError, WallpaperImage, extract_palette,
+};
 
 /// A built-in theme as it exists in the repository: its manifest and, for a
 /// wallpaper-driven theme, the image and the record of where it came from.
@@ -88,6 +90,15 @@ impl License {
         match self {
             Self::Cc0 => "CC0-1.0",
             Self::PublicDomain => "LicenseRef-Public-Domain",
+        }
+    }
+
+    /// The licence's name as a person would write it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Cc0 => "CC0 1.0",
+            Self::PublicDomain => "Public domain",
         }
     }
 }
@@ -206,6 +217,30 @@ impl BuiltInTheme {
             }
         })?;
         Ok(extract_palette(&image.pixels, wallpaper.scheme)?)
+    }
+}
+
+impl BuiltInTheme {
+    /// The wallpaper as pixels ready to draw. See
+    /// [`LoadedTheme::backdrop`](crate::LoadedTheme::backdrop); this is the same
+    /// for the embedded image.
+    ///
+    /// Returns `Ok(None)` for a theme with no wallpaper.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`WallpaperError`] if the embedded wallpaper cannot be decoded.
+    /// That is a bug in the repository, which the tests would have caught.
+    pub fn backdrop(&self, max_dimension: u32) -> Result<Option<Backdrop>, WallpaperError> {
+        let (Some(wallpaper), Some(artwork)) = (&self.theme.wallpaper, &self.artwork) else {
+            return Ok(None);
+        };
+        Backdrop::render(artwork.bytes, wallpaper, max_dimension)
+            .map(Some)
+            .map_err(|source| WallpaperError::Image {
+                path: wallpaper.path.clone(),
+                source,
+            })
     }
 }
 
@@ -413,6 +448,28 @@ mod tests {
                 credit.license.spdx()
             );
         }
+    }
+
+    #[test]
+    fn wallpaper_themes_make_a_backdrop_and_palette_only_ones_do_not() {
+        let mut with = 0;
+        for built_in in builtin_themes().unwrap() {
+            let id = built_in.theme().meta.id.as_str();
+            let backdrop = built_in.backdrop(640).unwrap();
+            if built_in.wallpaper_bytes().is_some() {
+                with += 1;
+                let backdrop = backdrop.unwrap_or_else(|| panic!("{id}: no backdrop"));
+                assert!(backdrop.width.max(backdrop.height) <= 640, "{id}");
+                assert_eq!(
+                    backdrop.rgba.len(),
+                    backdrop.width as usize * backdrop.height as usize * 4,
+                    "{id}"
+                );
+            } else {
+                assert!(backdrop.is_none(), "{id}");
+            }
+        }
+        assert!(with > 0);
     }
 
     #[test]
