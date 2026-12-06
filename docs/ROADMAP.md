@@ -22,7 +22,9 @@ decisions are made; nothing here is a promise.
       session access only as a labelled opt-in (accepted 2026-12-06); the
       user-facing notice is drafted in [`DISCORD-ACCESS.md`](DISCORD-ACCESS.md) and
       still needs a maintainer's review against Discord's current terms
-- [ ] [ADR 0002](adr/0002-plugin-runtime.md): choose the plugin runtime
+- [x] [ADR 0002](adr/0002-plugin-runtime.md): the plugin runtime is WebAssembly
+      (wasmi), every permission a host function linked only if granted
+      (accepted 2026-12-06)
 
 ## M2: Theme engine
 

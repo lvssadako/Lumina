@@ -1,6 +1,6 @@
 # ADR 0002: Plugin runtime
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-12-06), WebAssembly
 - **Deciders:** project maintainers
 
 ## Context
@@ -37,16 +37,61 @@ The runtime therefore has to be a real security boundary, not a convenience.
 
 ## Decision
 
-**Not decided.** The leading idea is a capability-based sandbox where each
-permission maps to a host function that is only linked if the permission was
-granted. That maps most naturally to WebAssembly, with an embedded scripting
-language as the friendlier alternative for simple plugins.
+**WebAssembly, accepted 2026-12-06** (the maintainer's choice among the options
+above). A plugin is a Wasm module and the permission model is a capability
+model: every permission maps to host functions that are **linked only if the
+permission was requested and granted**. A module that imports a function of a
+permission it does not have does not load; it is not given a stub that fails
+later.
 
-Decide after the UI framework (ADR 0001) and the Discord access model (ADR 0003),
-because both limit what the host API can offer.
+### Rules for the runtime
+
+1. **No ambient authority.** There is no WASI and no function that is always
+   present beyond a logging call. A plugin has no file, socket, clock or
+   environment of its own: what it can touch is what the host links in.
+2. **Permissions are imports.** `messages.read`, `messages.send`, `ui.style`,
+   `ui.panels`, `storage`, `network` and `notifications` each own a set of host
+   functions in the import module `lumina`. A plugin's imports are checked
+   against its granted permissions before it is instantiated, and the error
+   names the permission that is missing.
+3. **No credential on the other side.** The runtime crate does not depend on
+   `lumina-discord` and has no function that returns, derives or proxies a
+   credential. Network access, when granted, is made by the host with the
+   plugin's own requests and never with the user's session.
+4. **Acting as the user is a user's act.** `messages.send` works only while the
+   plugin is handling something the user just did (a click on its own button, a
+   command) and never from a timer, an incoming message or any other event,
+   and it is rate-limited. This is how the rule against automation
+   ([ADR 0003](0003-discord-access-model.md), requirement 3) holds for
+   plugins: a plugin cannot be a self-bot or an auto-reply.
+5. **Bounded.** Every call into a plugin gets a fixed amount of fuel, and its
+   memory, tables and instances are capped. A plugin that runs out of fuel, traps or
+   exceeds a limit is stopped and reported; it never blocks or crashes the
+   application, which calls plugins from a thread of its own.
+6. **Private storage.** `storage` is a folder per plugin that the host opens
+   and the plugin never names a path into.
+
+### The engine
+
+The engine is **wasmi**, a pure-Rust Wasm interpreter, chosen over Wasmtime. Plugins
+here are small event handlers, not number crunching, so an interpreter is fast
+enough; in exchange it has no code generator, is small, builds quickly, meters
+execution exactly (fuel) and needs no `unsafe` of its own beyond what the
+dependency decides. If a real plugin turns out too slow, switching to Wasmtime
+behind the same host API is a change of engine only, and a new record.
+
+The runtime lives in its own crate, `lumina-plugin-host`, which depends on
+`lumina-plugin` (manifests and permissions), `lumina-core` and the engine, and
+on no UI, theme or Discord code. The application hands it plain data and takes
+plain data back.
 
 ## Consequences
 
-- `entry` in `plugin.toml` is an opaque relative path until this is decided.
-- Do not ship plugin execution in a release before this record is Accepted, and
-  never run plugin code without the permission model being enforced.
+- `entry` in `plugin.toml` is a `.wasm` file.
+- The plugin runtime may be built and used from now on; it still may not be
+  shipped in a release without the maintainer's go-ahead, and plugin code never
+  runs without the permission model being enforced.
+- Plugins and themes keep being third-party input: the module is untrusted bytes
+  and is validated by the engine before anything of it runs.
+- A plugin API for authors (what the host functions are and how to build a
+  module) is documented in [PLUGINS.md](../PLUGINS.md) as it appears.

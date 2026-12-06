@@ -91,9 +91,11 @@ These need the maintainer before the matching code is written:
 - **The notice text.** The draft was written without legal advice and has to be
   checked by a maintainer.
 - **How the session tier identifies itself to Discord.** Lumina is an unofficial
-  client and should not present itself as Discord's own application. If that
-  stops the session tier from working at all, the maintainer decides what to do;
-  nobody picks a disguise silently.
+  client and does not present itself as Discord's own application: it says what
+  it is (`Lumina`, its version, "unofficial") wherever the interface lets a
+  client say so, and copying the identity of Discord's own apps is not built.
+  If that stops the session tier from working at all, the maintainer decides
+  what to do; nobody picks a disguise silently.
 - **Registering the `OAuth2` application.** Decided (see below), but only the
   maintainer can do it: the code cannot sign in until the application exists
   and its client id is put in the program.
@@ -122,6 +124,29 @@ that the user supplies. So:
   the client id (which is public, not a secret) in `OAUTH_CLIENT_ID` in
   `crates/lumina-discord/src/oauth.rs`. Until then the sign-in screen says that
   sign-in is not set up in this build.
+
+### The session tier signs in with the account's credentials or a QR code (decided 2026-12-06)
+
+The maintainer chose how the session credential is obtained: the user signs in
+**with their account's own credentials** (email, password and whichever
+second-factor method the account has) **or with a QR code** scanned in Discord's
+mobile app. Pasting a token is not offered. So:
+
+- The password, the second-factor code and any ticket in between are held only
+  for the sign-in itself, in types that print as redacted and are wiped when
+  dropped. They are never logged, never written to a file and never put in an
+  error message. What a successful sign-in produces, the session `Token`, is the
+  only thing kept, in the operating system's credential store (requirement 2).
+- The window shows the notice first and the form only after the consent record
+  exists. The notice says that Lumina asks for the password itself and sends it
+  to Discord and nowhere else; this changed its meaning, so `NOTICE_VERSION` was
+  raised.
+- If Discord answers with a captcha or a check Lumina cannot answer, Lumina says
+  so and points to the QR code; it does not try to get round the check.
+- The QR code needs no password in Lumina at all, so it is the first thing offered.
+- Everything here is written against what is publicly known of an interface
+  Discord does not document, and has never been tried against Discord. The sign-in
+  may stop working at any time, and the window says it is unofficial.
 
 ## Consequences
 

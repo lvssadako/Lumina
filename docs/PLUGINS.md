@@ -4,10 +4,10 @@ A Lumina plugin is a folder containing a `plugin.toml` manifest and the entry
 file it points to. The manifest format and the permission model are implemented
 and validated by the `lumina-plugin` crate.
 
-> **The plugin runtime does not exist yet.** How plugins are executed and
-> sandboxed is an open decision, see
-> [ADR 0002](adr/0002-plugin-runtime.md). The manifest below is stable enough to
-> build tooling around, but the `entry` file type depends on that decision.
+> **The plugin runtime is being built.** Plugins are WebAssembly modules, see
+> [ADR 0002](adr/0002-plugin-runtime.md); `entry` is a `.wasm` file. The
+> manifest below is stable enough to build tooling around. Nothing runs
+> plugins in a release yet.
 
 ## Example
 
@@ -74,9 +74,14 @@ the declared `schema` refuses to load the plugin.
 
 ## Design intent for the runtime
 
-Whatever runtime is chosen, it must:
+The runtime ([ADR 0002](adr/0002-plugin-runtime.md)) must:
 
 - enforce the permission model technically, not just by convention;
 - keep plugins unable to read the user's credentials;
 - isolate plugin crashes from the application;
 - keep each plugin's storage private to it.
+- link a host function only if the plugin was granted its permission (a plugin
+  that imports one it was not granted does not load);
+- let a plugin send a message only while it handles something the user just did,
+  never from a timer or an incoming message, so a plugin cannot be an auto-reply;
+- bound every call (fuel, memory), so a runaway plugin is stopped, not waited for.

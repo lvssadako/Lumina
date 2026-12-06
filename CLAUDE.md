@@ -131,6 +131,8 @@ Dependency rules (details in ARCHITECTURE.md):
    The session tier of ADR 0003 is never enabled by default, an update, a
    settings file, a plugin or a flag: only by the user, in the window, after the
    notice.
+   A password or a second-factor code is held only for the sign-in, in a
+   redacting type, and never logged or written anywhere.
 7. No `unsafe` code.
 
 ## Open decisions: do not assume the answer
@@ -138,8 +140,8 @@ Dependency rules (details in ARCHITECTURE.md):
 | Decision | Record | What it blocks |
 | --- | --- | --- |
 | ~~UI framework~~ | [ADR 0001](docs/adr/0001-ui-framework.md): **iced**, accepted 2026-12-05 | nothing; UI work may start |
-| Plugin runtime | [ADR 0002](docs/adr/0002-plugin-runtime.md) | Running plugin code |
-| ~~How Lumina talks to Discord~~ | [ADR 0003](docs/adr/0003-discord-access-model.md): **official APIs by default, session access only as a labelled opt-in** (option C), accepted 2026-12-06 | nothing, except the points it leaves open (distribution, notice text, how the session tier identifies itself, registering the `OAuth2` application and its client id; the official tier itself signs in with an `OAuth2` application, decided 2026-12-06): ask the maintainer |
+| ~~Plugin runtime~~ | [ADR 0002](docs/adr/0002-plugin-runtime.md): **WebAssembly (wasmi)**, accepted 2026-12-06 | nothing; the runtime may be built, but not shipped in a release without the maintainer's go-ahead |
+| ~~How Lumina talks to Discord~~ | [ADR 0003](docs/adr/0003-discord-access-model.md): **official APIs by default, session access only as a labelled opt-in** (option C), accepted 2026-12-06 | nothing, except the points it leaves open (distribution, notice text, registering the `OAuth2` application and its client id; the official tier itself signs in with an `OAuth2` application, decided 2026-12-06; the session tier signs in with the account's credentials or a QR code, decided 2026-12-06, and identifies itself honestly as Lumina, never as Discord's own app): ask the maintainer |
 
 If a task needs one of these, **stop and ask the maintainer** rather than picking
 silently. If the maintainer decides, update the ADR (status, decision,
@@ -161,8 +163,9 @@ In order, see [docs/ROADMAP.md](docs/ROADMAP.md) for the full list:
    (see "What was found"): keep a bounded window of rows.
 3. M4, Discord, follows [ADR 0003](docs/adr/0003-discord-access-model.md): the
    official tier first, the session tier only behind its labelled opt-in. Stop
-   and ask on the points the ADR leaves open. Anything that runs plugins still
-   needs ADR 0002 first.
+   and ask on the points the ADR leaves open. Plugins follow
+   [ADR 0002](docs/adr/0002-plugin-runtime.md): WebAssembly, every permission
+   a host function linked only if granted.
 
 ## Definition of done
 
