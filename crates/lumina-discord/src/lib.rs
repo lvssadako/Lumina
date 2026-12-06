@@ -23,6 +23,8 @@
 //! - [`login`]: the session tier's sign-in with the account's own credentials
 //!   (email, password, second-factor code), as rules with no network, and the
 //!   types that hold a password and a code so that they cannot be logged.
+//! - [`cdn`]: the addresses of pictures (avatars, server icons, attached images)
+//!   on Discord's content network, checked so that nothing else can be fetched.
 //! - [`CredentialStore`] and [`MemoryStore`]: where a [`Token`] is kept between
 //!   runs. The store backed by the operating system lives in the application.
 //! - [`State`]: the account, the servers and a bounded window of recent messages
@@ -47,6 +49,7 @@
 //! - Keep the crate UI-free so it can be tested without a window.
 
 mod access;
+pub mod cdn;
 pub mod connection;
 mod credentials;
 pub mod gateway;

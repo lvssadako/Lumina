@@ -55,6 +55,21 @@ sign-in (ADR 0003, "What is not built, and why"). If Discord
 asks for a captcha, Lumina says it does not solve them and stops. None of this
 has been run against Discord yet.
 
+**Pictures.** Once you are signed in, Lumina asks Discord's picture servers
+(`cdn.discordapp.com` and `media.discordapp.net`) for the avatars, the server
+icons and the PNG, JPEG or WebP pictures attached to the messages on screen,
+which tells Discord your internet address, as any chat program does. Nothing
+about your account goes with the request (no token), a picture larger than 8 MiB
+is refused, and every picture is decoded with limits and shrunk before it is
+kept in memory (never on disk). Pictures are asked for only on the addresses
+those hosts use, whatever a message says. Settings, "Pictures", turns this off,
+and nothing is asked for while it is off.
+
+**Links.** A web address in a message (only `http` and `https`) can be clicked,
+but Lumina only asks: it shows the whole address and opens your browser if you
+say yes. `[words](address)` is not turned into a link, so that words cannot hide
+where a click goes.
+
 ## What Lumina will never do, in either tier
 
 - Show, log or write your credential in plain text. It is kept in your operating

@@ -11,6 +11,7 @@ use std::str::FromStr;
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::cdn::ImageUrl;
 use crate::snowflake::Snowflake;
 
 /// An account.
@@ -274,8 +275,38 @@ fn short<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D:
     Ok(text.chars().take(MAX_LABEL_CHARS).collect())
 }
 
-/// A file attached to a message. Only what the window shows is read: the file
-/// is not fetched.
+/// What Discord may send in place of a text: anything else is read as nothing,
+/// so that one odd field does not lose the whole message.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Loose {
+    Text(String),
+    Other(serde::de::IgnoredAny),
+}
+
+/// The address of a file, if it is a text that [`ImageUrl::parse`] takes:
+/// anything else is no address.
+fn image_address<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ImageUrl>, D::Error> {
+    Ok(match Option::<Loose>::deserialize(deserializer)? {
+        Some(Loose::Text(text)) => ImageUrl::parse(&text).ok(),
+        _ => None,
+    })
+}
+
+/// A text cut to a showable length, if it is one.
+fn short_text<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match Option::<Loose>::deserialize(deserializer)? {
+        Some(Loose::Text(text)) => Some(text.chars().take(MAX_LABEL_CHARS).collect()),
+        _ => None,
+    })
+}
+
+/// A file attached to a message. Only what the window shows is read: a file is
+/// fetched only if it is a picture (see [`Attachment::picture`]).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Attachment {
     /// The file's name.
@@ -284,6 +315,39 @@ pub struct Attachment {
     /// Its size in bytes.
     #[serde(default)]
     pub size: u64,
+    /// Where it is, if that is on Discord's content network. Any other address
+    /// is dropped here, so that nothing else is ever fetched.
+    #[serde(default, deserialize_with = "image_address")]
+    pub url: Option<ImageUrl>,
+    /// What Discord says the file is, such as `image/png`.
+    #[serde(default, deserialize_with = "short_text")]
+    pub content_type: Option<String>,
+}
+
+impl Attachment {
+    /// The address of the file if it is a picture Lumina can show: a PNG, a
+    /// JPEG or a WebP, by its type or, if Discord gave none, its name.
+    #[must_use]
+    pub fn picture(&self) -> Option<&ImageUrl> {
+        let url = self.url.as_ref()?;
+        let shown = match self.content_type.as_deref() {
+            Some(kind) => {
+                let kind = kind.split(';').next().unwrap_or_default().trim();
+                ["image/png", "image/jpeg", "image/webp"]
+                    .iter()
+                    .any(|known| kind.eq_ignore_ascii_case(known))
+            }
+            None => self
+                .filename
+                .rsplit_once('.')
+                .is_some_and(|(_, extension)| {
+                    ["png", "jpg", "jpeg", "webp"]
+                        .iter()
+                        .any(|known| extension.eq_ignore_ascii_case(known))
+                }),
+        };
+        shown.then_some(url)
+    }
 }
 
 /// A card Discord made from a link (or that an application sent). Only what the
@@ -1081,6 +1145,89 @@ mod tests {
             message.attachments[0].filename.chars().count(),
             MAX_LABEL_CHARS
         );
+    }
+
+    fn attachment(json: &str) -> Attachment {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn only_pictures_on_the_content_network_are_pictures() {
+        let on = "https://cdn.discordapp.com/attachments/1/2/cat.png?ex=1&hm=ab";
+        let picture = |json: String| {
+            attachment(&json)
+                .picture()
+                .map(|url| url.as_str().to_owned())
+        };
+        // By the type Discord gives.
+        for kind in [
+            "image/png",
+            "image/jpeg",
+            "image/webp",
+            "IMAGE/PNG",
+            "image/png; charset=binary",
+        ] {
+            assert_eq!(
+                picture(format!(
+                    r#"{{"filename":"cat","url":"{on}","content_type":"{kind}"}}"#
+                )),
+                Some(on.to_owned()),
+                "{kind}"
+            );
+        }
+        for kind in [
+            "image/gif",
+            "image/svg+xml",
+            "text/html",
+            "video/mp4",
+            "application/pdf",
+            "",
+        ] {
+            assert_eq!(
+                picture(format!(
+                    r#"{{"filename":"cat.png","url":"{on}","content_type":"{kind}"}}"#
+                )),
+                None,
+                "{kind}"
+            );
+        }
+        // By its name if there is no type.
+        for name in ["cat.png", "CAT.JPG", "a.b.jpeg", "x.webp"] {
+            assert!(
+                picture(format!(r#"{{"filename":"{name}","url":"{on}"}}"#)).is_some(),
+                "{name}"
+            );
+        }
+        for name in ["cat.gif", "cat", "png", "cat.png.exe", ".bin"] {
+            assert!(
+                picture(format!(r#"{{"filename":"{name}","url":"{on}"}}"#)).is_none(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_address_that_is_not_on_the_content_network_is_dropped_not_fetched() {
+        for url in [
+            r#""http://cdn.discordapp.com/a/b.png""#,
+            r#""https://evil.test/cat.png""#,
+            r#""https://cdn.discordapp.com@evil.test/cat.png""#,
+            r#""file:///etc/passwd""#,
+            r#""https://cdn.discordapp.com/a b.png""#,
+            "42",
+            "null",
+            r#"["https://cdn.discordapp.com/a.png"]"#,
+            r#"{"x":1}"#,
+        ] {
+            let found = attachment(&format!(
+                r#"{{"filename":"cat.png","content_type":"image/png","url":{url}}}"#
+            ));
+            assert_eq!(found.url, None, "{url}");
+            assert_eq!(found.picture(), None, "{url}");
+        }
+        // No address at all is fine too, and an odd type is no type.
+        let bare = attachment(r#"{"filename":"cat.png","content_type":7}"#);
+        assert_eq!((bare.url, bare.content_type), (None, None));
     }
 
     #[test]

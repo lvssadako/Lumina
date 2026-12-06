@@ -20,6 +20,7 @@ mod markdown;
 mod os_store;
 mod own_account;
 mod paths;
+mod pictures;
 mod plugin_run;
 mod plugins;
 mod preview;

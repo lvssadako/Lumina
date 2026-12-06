@@ -12,8 +12,12 @@ use iced::{
 };
 use lumina_core::ExtensionId;
 use lumina_discord::{
-    Access, Change, Message as Chat, Snowflake, State, Timestamp, Token,
-    gateway::Event as GatewayEvent, login::Method, oauth, rest::HISTORY_LIMIT,
+    Access, Attachment, Change, Message as Chat, Snowflake, State, Timestamp, Token, User,
+    cdn::{self, ImageUrl},
+    gateway::Event as GatewayEvent,
+    login::Method,
+    oauth,
+    rest::HISTORY_LIMIT,
 };
 use lumina_plugin::Permission;
 use lumina_theme::{
@@ -22,6 +26,7 @@ use lumina_theme::{
 
 use crate::{
     account::{self, Account, How, Next, Progress, SignIn},
+    blocking,
     import::{ImportForm, Request},
     keep::{self, Keeper, Opened, Vault},
     keys::{self, Shortcut, Step},
@@ -29,7 +34,9 @@ use crate::{
     look::Look,
     markdown,
     own_account::{self, Field, OwnAccount, Typed},
-    paths, plugin_run, plugins, preview,
+    paths,
+    pictures::{self, Pictures},
+    plugin_run, plugins, preview,
     session::{self, Session},
     settings::{PluginChoice, Settings},
     shell::{ChannelId, Page, ServerId, Shell},
@@ -147,6 +154,10 @@ const MAX_REVEALED: usize = 1000;
 pub(crate) struct App {
     catalog: ThemeCatalog,
     user_dir: Option<PathBuf>,
+    /// The avatars and server icons that came, and what is on its way.
+    pictures: Pictures,
+    /// Fetches and decodes one picture, on the thread it is called on.
+    get_picture: fn(&ImageUrl) -> Result<pictures::Decoded, String>,
     /// A web address from a message that the user clicked and is being asked
     /// about: it is opened only if they say yes.
     link_asked: Option<String>,
@@ -331,6 +342,10 @@ pub(crate) enum Message {
     EarlierHistory(u64, ChannelId, Result<Vec<Chat>, String>),
     /// A direct conversation was chosen in the sidebar of Home.
     OpenDirect(ChannelId),
+    /// A picture that was asked for came, or why it did not.
+    PictureArrived(ImageUrl, Result<pictures::Decoded, String>),
+    /// The user turned showing pictures from Discord on or off.
+    PicturesToggled(bool),
     /// The user clicked a web address in a message.
     LinkClicked(String),
     /// The user said to open the address they were asked about.
@@ -405,6 +420,8 @@ impl App {
         let app = Self {
             catalog,
             user_dir: None,
+            pictures: Pictures::default(),
+            get_picture: pictures::fetch_from_discord,
             link_asked: None,
             revealed: BTreeSet::new(),
             open_link: account::open_in_browser,
@@ -451,7 +468,15 @@ impl App {
         // Or changed which plugins are to run, or what is on screen for them.
         let plugins = self.plugins_wanted();
         self.feed_plugins();
-        Task::batch([task].into_iter().chain(history).chain(plugins))
+        // Or put avatars and icons on screen that were never asked for.
+        let pictures = self.pictures_wanted();
+        Task::batch(
+            [task]
+                .into_iter()
+                .chain(history)
+                .chain(plugins)
+                .chain([pictures]),
+        )
     }
 
     fn dispatch(&mut self, message: Message) -> Task<Message> {
@@ -523,6 +548,8 @@ impl App {
                 self.earlier_arrived(run, channel, result);
             }
             Message::OpenDirect(channel) => self.open_direct(channel),
+            Message::PictureArrived(url, result) => self.pictures.arrived(&url, result),
+            Message::PicturesToggled(on) => self.pictures_toggled(on),
             Message::LinkClicked(address) => self.link_clicked(address),
             Message::LinkOpen => self.link_open(),
             Message::LinkDismissed => self.link_asked = None,
@@ -630,6 +657,7 @@ impl App {
             self.save_settings("whether the session tier's sign-in is kept");
         }
         self.shell = Shell::new();
+        self.pictures.clear();
         let _ = self.data.sign_in(user, guilds);
         self.shell.sync(&self.data);
         let _ = self.shell.open(Page::Settings);
@@ -660,6 +688,7 @@ impl App {
         // Ends the connection first: what it still reports is then ignored.
         self.live.stop();
         self.forget_history();
+        self.pictures.clear();
         let _ = self.data.sign_out();
         self.shell = Shell::new();
         self.start_preview(now());
@@ -680,10 +709,12 @@ impl App {
     }
 
     /// Fills the window with the made-up session of [`preview`], as `now`: every
-    /// event goes through [`Message::Gateway`] like a real one would.
+    /// event goes through [`Message::Gateway`] like a real one would. This is
+    /// not [`update`](Self::update), which would mark pictures as asked for and
+    /// hand back the tasks that ask: here there is nobody to run them.
     fn start_preview(&mut self, now: Timestamp) {
         for event in preview::events(now) {
-            let _ = self.update(Message::Gateway(event));
+            let _ = self.dispatch(Message::Gateway(event));
         }
         preview::mark_unread(&mut self.shell);
     }
@@ -827,6 +858,7 @@ impl App {
         }
         // Nothing of the preview may stay: the places it had do not exist.
         self.shell = Shell::new();
+        self.pictures.clear();
         let _ = self.data.sign_in(user, guilds);
         self.shell.sync(&self.data);
         let _ = self.shell.open(Page::Settings);
@@ -872,6 +904,7 @@ impl App {
             return None;
         }
         self.keep_problem = None;
+        self.pictures.clear();
         let _ = self.data.sign_out();
         self.shell = Shell::new();
         self.start_preview(now());
@@ -1524,6 +1557,126 @@ impl App {
     /// How a plugin that was asked to run is going.
     pub(crate) fn plugin_status(&self, id: &ExtensionId) -> Option<&plugin_run::Status> {
         self.running.status(id)
+    }
+
+    /// Whether avatars and server icons are fetched from Discord.
+    pub(crate) fn pictures_on(&self) -> bool {
+        self.settings.pictures()
+    }
+
+    /// The avatar of `user`, if it has come.
+    pub(crate) fn avatar(&self, user: &User) -> Option<&image::Handle> {
+        let hash = user.avatar.as_deref()?;
+        let picture = self.pictures.get(&cdn::avatar(user.id, hash)?)?;
+        Some(&picture.handle)
+    }
+
+    /// The icon of the server, if it has one and it has come.
+    pub(crate) fn icon(&self, server: ServerId) -> Option<&image::Handle> {
+        let guild = self.data.guild(Snowflake::new(server.0)?)?;
+        let picture = self
+            .pictures
+            .get(&cdn::icon(guild.id, guild.icon.as_deref()?)?)?;
+        Some(&picture.handle)
+    }
+
+    /// The picture attached to a message, if it is one that can be shown and it
+    /// has come, with the address it was fetched from.
+    pub(crate) fn thumbnail<'a>(
+        &'a self,
+        attachment: &'a Attachment,
+    ) -> Option<(&'a pictures::Picture, &'a ImageUrl)> {
+        let url = attachment.picture()?;
+        Some((self.pictures.get(url)?, url))
+    }
+
+    /// What is on screen that has a picture to fetch: the user's own avatar,
+    /// the icons of the servers, and the avatars of the authors and the pictures
+    /// attached to the messages of the channel open, newest first. Never more
+    /// than a bounded number.
+    fn pictures_on_screen(&self) -> Vec<ImageUrl> {
+        /// Server icons, and avatars of authors, asked for at most.
+        const MAX_ICONS: usize = 100;
+        const MAX_AUTHORS: usize = 200;
+        /// Pictures attached to messages, asked for at most: they are the
+        /// biggest, and what is asked for must fit in the cache together.
+        const MAX_THUMBNAILS: usize = 24;
+        if !self.settings.pictures() {
+            return Vec::new();
+        }
+        let mut urls = Vec::new();
+        if let Some(me) = self.data.me() {
+            urls.extend(
+                me.avatar
+                    .as_deref()
+                    .and_then(|hash| cdn::avatar(me.id, hash)),
+            );
+        }
+        for guild in self.data.guilds().iter().take(MAX_ICONS) {
+            urls.extend(
+                guild
+                    .icon
+                    .as_deref()
+                    .and_then(|hash| cdn::icon(guild.id, hash)),
+            );
+        }
+        if let Some(channel) = self
+            .open_channel_now()
+            .and_then(|channel| Snowflake::new(channel.0))
+        {
+            let mut seen = HashSet::new();
+            let mut thumbnails = 0;
+            let newest_first: Vec<&Chat> = self.data.messages(channel).collect();
+            for message in newest_first.into_iter().rev() {
+                let author = &message.author;
+                if seen.len() < MAX_AUTHORS && seen.insert(author.id) {
+                    urls.extend(
+                        author
+                            .avatar
+                            .as_deref()
+                            .and_then(|hash| cdn::avatar(author.id, hash)),
+                    );
+                }
+                for attachment in &message.attachments {
+                    if thumbnails < MAX_THUMBNAILS
+                        && let Some(url) = attachment.picture()
+                    {
+                        urls.push(url.clone());
+                        thumbnails += 1;
+                    }
+                }
+            }
+        }
+        urls
+    }
+
+    /// Asks for the pictures that are on screen and not known yet, each on a
+    /// thread of its own.
+    fn pictures_wanted(&mut self) -> Task<Message> {
+        let urls = self.pictures_on_screen();
+        if urls.is_empty() {
+            return Task::none();
+        }
+        let fetch = self.get_picture;
+        Task::batch(self.pictures.wanted(urls).into_iter().map(|url| {
+            Task::future(async move {
+                let asked = url.clone();
+                let result = blocking::in_thread("lumina-picture", move || fetch(&asked))
+                    .await
+                    .unwrap_or_else(|| Err("no thread to fetch it on".to_owned()));
+                Message::PictureArrived(url, result)
+            })
+        }))
+    }
+
+    /// The user turned pictures on or off. Off forgets what came.
+    fn pictures_toggled(&mut self, on: bool) {
+        if self.settings.set_pictures(on) {
+            self.save_settings("whether pictures are shown");
+        }
+        if !on {
+            self.pictures.clear();
+        }
     }
 
     /// The address the user clicked and is being asked about.
@@ -4226,6 +4379,265 @@ danger = "#ff0000"
         }
         let last = Snowflake::new(u64::try_from(MAX_REVEALED + 50).unwrap()).unwrap();
         assert!(app.is_revealed(last));
+    }
+
+    std::thread_local! {
+        /// The pictures the test window was asked to fetch.
+        static FETCHED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Stands in for the network: records the address and gives a 2 by 2
+    /// picture, except for the account 666, whose avatar is not to be had.
+    fn fake_fetch(url: &ImageUrl) -> Result<pictures::Decoded, String> {
+        FETCHED.with(|fetched| fetched.borrow_mut().push(url.as_str().to_owned()));
+        if url.as_str().contains("/avatars/666/") {
+            return Err("the server answered 404".to_owned());
+        }
+        Ok(pictures::Decoded {
+            width: 2,
+            height: 2,
+            rgba: vec![255; 16],
+        })
+    }
+
+    fn fetched() -> Vec<String> {
+        FETCHED.with(|fetched| fetched.borrow().clone())
+    }
+
+    /// A message of channel 11 by `author`, who has an avatar.
+    fn with_avatar(number: u64, author: u64) -> Chat {
+        serde_json::from_value(serde_json::json!({
+            "id": number.to_string(),
+            "channel_id": "11",
+            "author": {"id": author.to_string(), "username": "bo", "avatar": "abc123"},
+            "content": "hello",
+            "timestamp": "2026-12-06T10:00:00+00:00",
+        }))
+        .unwrap()
+    }
+
+    /// Does what the runtime would: `update` marked the pictures on screen as
+    /// asked for, and the fetching is done here, on this thread, and handed back.
+    fn settle_pictures(app: &mut App) {
+        for url in app.pictures_on_screen() {
+            if app.pictures.is_loading(&url) {
+                let result = (app.get_picture)(&url);
+                let _ = app.update(Message::PictureArrived(url, result));
+            }
+        }
+    }
+
+    #[test]
+    fn the_pictures_on_screen_are_the_authors_avatars_asked_for_once_each() {
+        let mut app = own_online_app();
+        app.get_picture = fake_fetch;
+        let run = app.live.run();
+        let page = vec![
+            with_avatar(101, 9),
+            with_avatar(102, 8),
+            with_avatar(103, 9),
+        ];
+        let _ = app.update(Message::History(run, ChannelId(11), Ok(page)));
+        let wanted: Vec<String> = app
+            .pictures_on_screen()
+            .iter()
+            .map(|url| url.as_str().to_owned())
+            .collect();
+        // Newest first, one for each author.
+        assert_eq!(
+            wanted,
+            [
+                "https://cdn.discordapp.com/avatars/9/abc123.png?size=128",
+                "https://cdn.discordapp.com/avatars/8/abc123.png?size=128",
+            ]
+        );
+        settle_pictures(&mut app);
+        assert_eq!(fetched().len(), 2);
+        let author = app
+            .data()
+            .messages(Snowflake::new(11).unwrap())
+            .next()
+            .unwrap()
+            .author
+            .clone();
+        assert!(app.avatar(&author).is_some());
+        drop(crate::view::view(&app));
+        // Nothing is asked for twice.
+        settle_pictures(&mut app);
+        assert_eq!(fetched().len(), 2);
+    }
+
+    #[test]
+    fn an_avatar_that_cannot_be_had_leaves_the_letter_and_is_not_asked_for_again() {
+        let mut app = own_online_app();
+        app.get_picture = fake_fetch;
+        let run = app.live.run();
+        let _ = app.update(Message::History(
+            run,
+            ChannelId(11),
+            Ok(vec![with_avatar(101, 666)]),
+        ));
+        settle_pictures(&mut app);
+        let author = app
+            .data()
+            .messages(Snowflake::new(11).unwrap())
+            .next()
+            .unwrap()
+            .author
+            .clone();
+        assert!(app.avatar(&author).is_none());
+        drop(crate::view::view(&app));
+        let before = fetched().len();
+        settle_pictures(&mut app);
+        let _ = app.update(Message::LoadEarlier);
+        settle_pictures(&mut app);
+        assert_eq!(fetched().len(), before);
+    }
+
+    /// A message of channel 11 with `files`, each a JSON attachment.
+    fn with_files(number: u64, files: &[String]) -> Chat {
+        serde_json::from_value(serde_json::json!({
+            "id": number.to_string(),
+            "channel_id": "11",
+            "author": {"id": "9", "username": "bo"},
+            "content": "see",
+            "timestamp": "2026-12-06T10:00:00+00:00",
+            "attachments": files
+                .iter()
+                .map(|file| serde_json::from_str::<serde_json::Value>(file).unwrap())
+                .collect::<Vec<_>>(),
+        }))
+        .unwrap()
+    }
+
+    fn file(name: &str, kind: &str, host: &str) -> String {
+        format!(
+            r#"{{"filename":"{name}","size":9,"content_type":"{kind}",
+                "url":"https://{host}/attachments/1/2/{name}?ex=1&hm=ab"}}"#
+        )
+    }
+
+    #[test]
+    fn pictures_attached_to_messages_are_fetched_and_shown_and_nothing_else_is() {
+        let mut app = own_online_app();
+        app.get_picture = fake_fetch;
+        let run = app.live.run();
+        let files = [
+            file("cat.png", "image/png", "cdn.discordapp.com"),
+            file("dog.webp", "image/webp", "media.discordapp.net"),
+            file("clip.gif", "image/gif", "cdn.discordapp.com"),
+            file("movie.mp4", "video/mp4", "cdn.discordapp.com"),
+            file("evil.png", "image/png", "evil.example"),
+        ];
+        let _ = app.update(Message::History(
+            run,
+            ChannelId(11),
+            Ok(vec![with_files(101, &files)]),
+        ));
+        settle_pictures(&mut app);
+        let asked: Vec<String> = fetched()
+            .into_iter()
+            .filter(|address| address.contains("/attachments/"))
+            .collect();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(asked.iter().all(|address| {
+            address.starts_with("https://cdn.discordapp.com/")
+                || address.starts_with("https://media.discordapp.net/")
+        }));
+        let message = app
+            .data()
+            .messages(Snowflake::new(11).unwrap())
+            .next()
+            .unwrap()
+            .clone();
+        let shown: Vec<bool> = message
+            .attachments
+            .iter()
+            .map(|attachment| app.thumbnail(attachment).is_some())
+            .collect();
+        assert_eq!(shown, [true, true, false, false, false]);
+        drop(crate::view::view(&app));
+        // Turning pictures off takes them away.
+        let _ = app.update(Message::PicturesToggled(false));
+        assert!(app.thumbnail(&message.attachments[0]).is_none());
+        drop(crate::view::view(&app));
+    }
+
+    #[test]
+    fn only_so_many_attached_pictures_are_asked_for_at_a_time() {
+        let mut app = own_online_app();
+        app.get_picture = fake_fetch;
+        let run = app.live.run();
+        let many: Vec<String> = (0..10)
+            .map(|n| file(&format!("p{n}.png"), "image/png", "cdn.discordapp.com"))
+            .collect();
+        let page: Vec<Chat> = (0..5).map(|n| with_files(200 + n, &many)).collect();
+        let _ = app.update(Message::History(run, ChannelId(11), Ok(page)));
+        let wanted = app.pictures_on_screen();
+        let attachments = wanted
+            .iter()
+            .filter(|url| url.path().starts_with("/attachments/"))
+            .count();
+        assert_eq!(attachments, 24);
+    }
+
+    #[test]
+    fn nothing_is_fetched_when_the_user_turned_pictures_off() {
+        let mut app = own_online_app();
+        app.get_picture = fake_fetch;
+        let run = app.live.run();
+        let _ = app.update(Message::History(
+            run,
+            ChannelId(11),
+            Ok(vec![with_avatar(101, 9)]),
+        ));
+        settle_pictures(&mut app);
+        assert_eq!(app.pictures.len(), 1);
+        let _ = app.update(Message::PicturesToggled(false));
+        assert!(!app.pictures_on());
+        assert_eq!(app.pictures.len(), 0, "what came is forgotten");
+        assert_eq!(app.pictures_on_screen(), []);
+        drop(crate::view::view(&app));
+        let _ = app.update(Message::PicturesToggled(true));
+        assert_eq!(app.pictures_on_screen().len(), 1);
+    }
+
+    #[test]
+    fn signing_out_forgets_the_pictures() {
+        let mut app = own_online_app();
+        app.get_picture = fake_fetch;
+        let run = app.live.run();
+        let _ = app.update(Message::History(
+            run,
+            ChannelId(11),
+            Ok(vec![with_avatar(101, 9)]),
+        ));
+        settle_pictures(&mut app);
+        assert_eq!(app.pictures.len(), 1);
+        let _ = app.update(Message::OwnSignedOut);
+        assert_eq!(app.pictures.len(), 0);
+    }
+
+    #[test]
+    fn a_picture_that_arrives_late_or_bad_does_no_harm() {
+        let mut app = own_online_app();
+        let url =
+            ImageUrl::parse("https://cdn.discordapp.com/avatars/9/abc123.png?size=128").unwrap();
+        // Nobody asked for it.
+        let _ = app.update(Message::PictureArrived(
+            url.clone(),
+            Ok(pictures::Decoded {
+                width: 1,
+                height: 1,
+                rgba: vec![0; 4],
+            }),
+        ));
+        assert_eq!(app.pictures.len(), 0);
+        let _ = app.update(Message::PictureArrived(
+            url,
+            Err("it is damaged".to_owned()),
+        ));
+        drop(crate::view::view(&app));
     }
 
     #[test]

@@ -164,11 +164,18 @@ the session tier only behind its opt-in.
 - [x] Older messages on request: a button above the first message reads the
       ones before it, until the beginning of the channel or the window of a
       channel (`WINDOW`) is reached
+- [x] Pictures: avatars and server icons (cut round on the pixels), and the
+      PNG, JPEG and WebP pictures attached to messages as thumbnails that open
+      the original after a question. Fetched from Discord's content network
+      only (`lumina-discord::cdn::ImageUrl`), with no credential, no redirect,
+      8 MiB at most, decoded with limits on a thread of their own and kept in a
+      bounded cache; Settings, "Pictures" turns it off
+      (`lumina-net::PictureClient`, `lumina-app::pictures`). **Never run
+      against Discord.**
 - [ ] Message list that keeps a bounded window of rows (a few hundred to about
       1,000) and drops the far end when paging back, and does not rebuild on
       every scroll step ([ADR 0001](adr/0001-ui-framework.md), "What was
-      found"); images, and drawing embeds and attachments instead of naming
-      them
+      found"); drawing embeds (link cards) instead of naming them
 
 ## M5: Messaging
 

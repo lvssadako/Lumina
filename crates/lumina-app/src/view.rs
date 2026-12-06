@@ -12,7 +12,7 @@ use iced::{
         text, text::IntoFragment, text_input,
     },
 };
-use lumina_discord::{Access, Message as Chat, Snowflake, Timestamp, login::Method};
+use lumina_discord::{Access, Message as Chat, Snowflake, Timestamp, cdn::ImageUrl, login::Method};
 use lumina_theme::{InstalledTheme, Scheme};
 
 use crate::{
@@ -25,6 +25,7 @@ use crate::{
     look::{Control, Look, Surface, color},
     markdown::{self, Block, Kind, Run},
     own_account::{Field, Step, Typed},
+    pictures,
     plugin_run::{Status as PluginStatus, is_offered},
     shell::{ChannelId, Entry, Page, Presence, Server, ServerId},
     when::{Local, when},
@@ -67,6 +68,7 @@ fn rail(app: &App) -> Element<'_, Message> {
     let (home_unread, home_mentions) = app.shell().home_unread();
     let home = rail_entry(
         "L",
+        None,
         page == Page::Home,
         home_unread,
         home_mentions,
@@ -77,6 +79,7 @@ fn rail(app: &App) -> Element<'_, Message> {
         let selected = page == Page::Server(server.id);
         rail_entry(
             &server.initials(),
+            app.icon(server.id),
             selected,
             server.unread,
             server.mentions,
@@ -118,6 +121,7 @@ fn rail(app: &App) -> Element<'_, Message> {
 /// it is open or has something new, and a badge for mentions.
 fn rail_entry<'a>(
     label: &str,
+    icon: Option<&image::Handle>,
     selected: bool,
     unread: bool,
     mentions: u32,
@@ -144,19 +148,23 @@ fn rail_entry<'a>(
             ..container::Style::default()
         });
 
-    let face = button(
-        text(label.to_owned())
+    // The server's icon if it has one and it came, else its letters.
+    let content: Element<'a, Message> = match icon {
+        Some(handle) => round_picture(handle, RAIL_BUTTON),
+        None => text(label.to_owned())
             .font(bold())
             .size(16)
             .width(Length::Fill)
             .height(Length::Fill)
-            .center(),
-    )
-    .width(RAIL_BUTTON)
-    .height(RAIL_BUTTON)
-    .padding(0)
-    .on_press(on_press)
-    .style(move |_theme, status| look.control(Control::Rail { selected }, status));
+            .center()
+            .into(),
+    };
+    let face = button(content)
+        .width(RAIL_BUTTON)
+        .height(RAIL_BUTTON)
+        .padding(0)
+        .on_press(on_press)
+        .style(move |_theme, status| look.control(Control::Rail { selected }, status));
 
     let button: Element<'a, Message> = if mentions > 0 {
         let badge = container(text(mentions_label(mentions)).size(11).font(bold()))
@@ -423,29 +431,33 @@ fn user_bar(app: &App) -> Element<'_, Message> {
         .take(1)
         .flat_map(char::to_uppercase)
         .collect();
-    let avatar = container(
-        text(initial)
-            .font(bold())
-            .size(15)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .center(),
-    )
-    .width(36)
-    .height(36)
-    .style(move |_| container::Style {
-        text_color: Some(
-            look.surface(Surface::Badge)
-                .text_color
-                .unwrap_or(look.text()),
-        ),
-        background: Some(Background::Color(look.accent())),
-        border: Border {
-            radius: Radius::new(18.0),
-            ..Border::default()
-        },
-        ..container::Style::default()
-    });
+    let avatar: Element<'_, Message> = match app.data().me().and_then(|me| app.avatar(me)) {
+        Some(handle) => round_picture(handle, 36.0),
+        None => container(
+            text(initial)
+                .font(bold())
+                .size(15)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center(),
+        )
+        .width(36)
+        .height(36)
+        .style(move |_| container::Style {
+            text_color: Some(
+                look.surface(Surface::Badge)
+                    .text_color
+                    .unwrap_or(look.text()),
+            ),
+            background: Some(Background::Color(look.accent())),
+            border: Border {
+                radius: Radius::new(18.0),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        })
+        .into(),
+    };
 
     let presence_color = match user.presence {
         Presence::Online => look.success(),
@@ -927,11 +939,15 @@ fn message_row<'a>(
         .take(1)
         .flat_map(char::to_uppercase)
         .collect();
-    let picture = container(text(initial).font(bold()).size(15).center())
-        .width(36)
-        .height(36)
-        .center(36)
-        .style(move |_| look.avatar(author));
+    let picture: Element<'a, Message> = match app.avatar(&message.author) {
+        Some(handle) => round_picture(handle, 36.0),
+        None => container(text(initial).font(bold()).size(15).center())
+            .width(36)
+            .height(36)
+            .center(36)
+            .style(move |_| look.avatar(author))
+            .into(),
+    };
     let channel_name = |id| channel_name(app, message, id);
     let time = |seconds| when(Timestamp::from_unix_seconds(seconds), now, &Local);
     let shown = body(
@@ -967,6 +983,13 @@ fn message_row<'a>(
     for line in shown.extras {
         body = body.push(text(line).size(12).color(look.muted()));
     }
+    // The pictures that came, under the words; a click offers to open the
+    // original in the browser, like any link.
+    for attachment in &message.attachments {
+        if let Some((picture, address)) = app.thumbnail(attachment) {
+            body = body.push(thumbnail(picture, address));
+        }
+    }
     let content = row![picture, body].spacing(12);
 
     if me.is_some_and(|me| message.mentions(me)) {
@@ -981,6 +1004,34 @@ fn message_row<'a>(
             .width(Length::Fill)
             .into()
     }
+}
+
+/// A picture attached to a message, no more than 320 pixels on a side. Pressing
+/// it asks whether to open the original in the browser.
+fn thumbnail<'a>(picture: &pictures::Picture, address: &ImageUrl) -> Element<'a, Message> {
+    const LARGEST: f32 = 320.0;
+    let side = |pixels: u32| f32::from(u16::try_from(pixels).unwrap_or(u16::MAX));
+    let (width, height) = (side(picture.width), side(picture.height));
+    let scale = (LARGEST / width.max(height).max(1.0)).min(1.0);
+    button(
+        image(picture.handle.clone())
+            .width(width * scale)
+            .height(height * scale),
+    )
+    .padding(0)
+    .on_press(Message::LinkClicked(address.as_str().to_owned()))
+    .style(|_theme, _status| button::Style::default())
+    .into()
+}
+
+/// A picture `size` pixels across. Avatars and icons come already cut round
+/// (see `pictures::Shape`), so that they look the same on every renderer.
+fn round_picture<'a>(handle: &image::Handle, size: f32) -> Element<'a, Message> {
+    image(handle.clone())
+        .width(size)
+        .height(size)
+        .content_fit(ContentFit::Cover)
+        .into()
 }
 
 /// What a click on part of a message means.
@@ -1147,6 +1198,27 @@ fn styled<'a>(
 
 // Settings: choosing a theme.
 
+/// Whether avatars and server icons are fetched from Discord, and what that
+/// tells Discord.
+fn pictures_section(app: &App) -> Element<'_, Message> {
+    let look = app.look();
+    column![
+        checkbox(app.pictures_on())
+            .label("Show avatars, server icons and attached pictures")
+            .on_toggle(Message::PicturesToggled),
+        text(
+            "When this is on, Lumina asks Discord's picture servers (cdn.discordapp.com) \
+             for the pictures on screen (PNG, JPEG and WebP only), which tells Discord your internet address, as \
+             any chat program does. Nothing is asked for when it is off, or when you are \
+             not signed in."
+        )
+        .size(12)
+        .color(look.muted()),
+    ]
+    .spacing(6)
+    .into()
+}
+
 fn settings_page(app: &App) -> Element<'_, Message> {
     let look = app.look();
     let active = app.active();
@@ -1163,6 +1235,8 @@ fn settings_page(app: &App) -> Element<'_, Message> {
         account_section(app),
         heading("Your own account"),
         session_section(app),
+        heading("Pictures"),
+        pictures_section(app),
         heading("Appearance"),
         text("Pick a theme. It changes straight away.")
             .size(14)

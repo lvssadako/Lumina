@@ -51,11 +51,13 @@ crates/lumina-discord   Discord layer, no sockets: redacting `Token`, access tie
                         PKCE, scopes, callback checks, token parsing; `rest`:
                         account and server list), the session tier's sign-in
                         rules (`login`: redacting `Password`/`SecondFactorCode`,
-                        requests, answers) and `State`, the bounded read
+                        requests, answers) `cdn`: checked addresses of avatars, icons and
+                        attached pictures, and `State`, the bounded read
                         model the window shows
 crates/lumina-net       the network, the only crate with sockets and TLS (rustls, ring):
                         the gateway WebSocket, the HTTPS client of the official
-                        tier, the loopback listener for the sign-in's return
+                        tier, the loopback listener for the sign-in's return,
+                        the picture fetcher (no credential)
 crates/lumina-app       binary `lumina`; the only crate that knows iced: window state
                         (`app`, `shell`, made-up `preview` session fed in as gateway events, `when`
                         for message times in the user's own time zone, via
@@ -75,7 +77,8 @@ crates/lumina-app       binary `lumina`; the only crate that knows iced: window 
                         gateway on a thread of its own, read only), what a
                         message shows (`body`: mentions and emoji as words;
                         `markdown`: bold, italic, code, spoilers, quotes,
-                        lists, links, all bounded).
+                        lists, links, all bounded; `pictures`: decoded
+                        within limits, round, in a bounded cache).
                         Runs on made-up preview data until the user signs in; the
                         official sign-in shows the account and the server list
                         only, the session tier also channels and messages

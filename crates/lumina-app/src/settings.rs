@@ -86,6 +86,10 @@ pub(crate) struct Settings {
     /// the default, which is to keep the sign-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     keep_signed_in: Option<bool>,
+    /// `Some(false)` if the user asked not to have avatars and server icons
+    /// fetched from Discord. Absent means the default, which is to show them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pictures: Option<bool>,
     /// `Some(true)` while a sign-in is kept in the credential store. Absent
     /// means none is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -134,6 +138,7 @@ impl Default for Settings {
             schema: SCHEMA,
             theme: None,
             keep_signed_in: None,
+            pictures: None,
             saved_sign_in: None,
             saved_session: None,
             session_consent: None,
@@ -154,6 +159,22 @@ impl Settings {
             return false;
         }
         self.theme = Some(theme.clone());
+        true
+    }
+
+    /// Whether avatars and server icons are fetched from Discord. They are
+    /// unless the user said not.
+    pub(crate) fn pictures(&self) -> bool {
+        self.pictures.unwrap_or(true)
+    }
+
+    /// Remembers the choice of [`pictures`](Self::pictures). `true` if that
+    /// changed something.
+    pub(crate) fn set_pictures(&mut self, on: bool) -> bool {
+        if self.pictures() == on {
+            return false;
+        }
+        self.pictures = (!on).then_some(false);
         true
     }
 
@@ -407,6 +428,32 @@ mod tests {
         assert!(loaded.set_keep_signed_in(true));
         assert!(loaded.set_saved_sign_in(false));
         assert_eq!(loaded, Settings::default());
+    }
+
+    #[test]
+    fn pictures_are_shown_unless_the_user_says_otherwise_and_the_choice_is_kept() {
+        let tmp = TempDir::new();
+        let path = tmp.path().join("settings.toml");
+        let mut settings = Settings::default();
+        assert!(settings.pictures());
+        assert!(!settings.set_pictures(true), "already so");
+        assert!(settings.set_pictures(false));
+        assert!(!settings.set_pictures(false));
+        settings.save(&path).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "schema = 1\npictures = false\n"
+        );
+        let mut loaded = Settings::load(&path).unwrap();
+        assert!(!loaded.pictures());
+        assert!(loaded.set_pictures(true));
+        assert_eq!(loaded, Settings::default());
+        // Only yes or no.
+        let bad = file(&tmp, "schema = 1\npictures = \"sometimes\"\n");
+        assert!(matches!(
+            Settings::load(&bad),
+            Err(SettingsError::Invalid { .. })
+        ));
     }
 
     #[test]

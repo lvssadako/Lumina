@@ -142,7 +142,7 @@ impl Default for HttpsClient {
     }
 }
 
-fn agent(https_only: bool, timeout: Duration) -> Agent {
+pub(crate) fn agent(https_only: bool, timeout: Duration) -> Agent {
     let tls = TlsConfig::builder()
         .provider(TlsProvider::Rustls)
         .unversioned_rustls_crypto_provider(crate::tls::provider())
