@@ -77,6 +77,8 @@ the session tier only behind its opt-in.
       (`lumina-discord`: `Access`, `Consent`, `NOTICE`)
 - [x] The gateway protocol as a state machine without I/O: hello, identify,
       heartbeats, resume, close codes (`lumina-discord::Link`)
+- [x] Accounts, servers, channels and messages as checked plain data, with the
+      gateway events that carry them (`User`, `Guild`, `Channel`, `Message`)
 - [ ] Sign-in and secure credential storage in the OS credential store
       (official tier first)
 - [ ] Gateway connection: the WebSocket that drives `Link`, with backoff

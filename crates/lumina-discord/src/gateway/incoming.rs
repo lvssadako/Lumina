@@ -5,6 +5,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use super::url::GatewayUrl;
+use crate::model::{Guild, Message, User};
 use crate::snowflake::Snowflake;
 
 /// The most bytes of one gateway message Lumina reads. A big server's
@@ -55,26 +56,13 @@ pub enum Event {
     Ready(Box<Ready>),
     /// A resumed session has caught up.
     Resumed,
+    /// A server the account is in, with its channels. Sent for each server after
+    /// ready, and when the account joins one.
+    GuildCreate(Box<Guild>),
+    /// A message was sent in a channel the connection can see.
+    MessageCreate(Box<Message>),
     /// Any other event, by name. Lumina ignores events it has no use for yet.
     Other(String),
-}
-
-/// The account a connection is signed in as.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct CurrentUser {
-    /// The account's id.
-    pub id: Snowflake,
-    /// The login name.
-    pub username: String,
-    /// The name shown to others, if the account set one.
-    #[serde(default)]
-    pub global_name: Option<String>,
-    /// The hash of the avatar image, if there is one.
-    #[serde(default)]
-    pub avatar: Option<String>,
-    /// Whether the account is a bot.
-    #[serde(default)]
-    pub bot: bool,
 }
 
 /// The ready message: the account, the session to resume later and the servers
@@ -82,7 +70,7 @@ pub struct CurrentUser {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ready {
     /// The account this connection is signed in as.
-    pub user: CurrentUser,
+    pub user: User,
     /// The id of the session, needed to resume it.
     pub session_id: String,
     /// Where to resume, when Discord gave an address that passed the checks of
@@ -122,7 +110,7 @@ struct Raw {
 
 #[derive(Deserialize)]
 struct RawReady {
-    user: CurrentUser,
+    user: User,
     session_id: String,
     #[serde(default)]
     resume_gateway_url: Option<String>,
@@ -166,6 +154,12 @@ pub fn parse(text: &str) -> Result<Incoming, FrameError> {
                     Event::Ready(Box::new(ready.into()))
                 }
                 "RESUMED" => Event::Resumed,
+                "GUILD_CREATE" => Event::GuildCreate(Box::new(
+                    serde_json::from_value(raw.d).map_err(|error| malformed(&error))?,
+                )),
+                "MESSAGE_CREATE" => Event::MessageCreate(Box::new(
+                    serde_json::from_value(raw.d).map_err(|error| malformed(&error))?,
+                )),
                 _ => Event::Other(name),
             };
             Ok(Incoming::Dispatch { sequence, event })
@@ -351,6 +345,55 @@ mod tests {
                 event: Event::Other("TYPING_START".to_owned())
             })
         );
+    }
+
+    #[test]
+    fn a_server_with_its_channels_is_an_event() {
+        let text = r#"{"op":0,"s":2,"t":"GUILD_CREATE","d":{"id":"10","name":"Workshop",
+            "channels":[{"id":"12","type":0,"name":"general"}]}}"#;
+        match parse(text).unwrap() {
+            Incoming::Dispatch {
+                sequence: 2,
+                event: Event::GuildCreate(guild),
+            } => {
+                assert_eq!(guild.name, "Workshop");
+                assert_eq!(guild.channels.len(), 1);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_message_is_an_event() {
+        let text = r#"{"op":0,"s":7,"t":"MESSAGE_CREATE","d":{"id":"100","channel_id":"12",
+            "author":{"id":"2","username":"bo"},"content":"hi",
+            "timestamp":"2021-03-04T05:06:07.5+00:00"}}"#;
+        match parse(text).unwrap() {
+            Incoming::Dispatch {
+                sequence: 7,
+                event: Event::MessageCreate(message),
+            } => {
+                assert_eq!(message.content, "hi");
+                assert_eq!(message.timestamp.unix_seconds(), 1_614_834_367);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_server_or_message_that_cannot_be_read_is_malformed() {
+        for text in [
+            r#"{"op":0,"s":2,"t":"GUILD_CREATE","d":{"id":"10"}}"#,
+            r#"{"op":0,"s":2,"t":"GUILD_CREATE","d":null}"#,
+            r#"{"op":0,"s":2,"t":"GUILD_CREATE","d":{"id":"10","name":"x","channels":[{"id":"1"}]}}"#,
+            r#"{"op":0,"s":3,"t":"MESSAGE_CREATE","d":{}}"#,
+            r#"{"op":0,"s":3,"t":"MESSAGE_CREATE","d":[]}"#,
+        ] {
+            assert!(
+                matches!(parse(text), Err(FrameError::Malformed(_))),
+                "{text}"
+            );
+        }
     }
 
     #[test]

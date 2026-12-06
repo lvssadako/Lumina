@@ -1,0 +1,587 @@
+//! What Discord describes, as plain data: accounts, servers, channels and
+//! messages.
+//!
+//! Only the fields Lumina uses are read; Discord sends many more and adds new
+//! ones, which are ignored. All of it is untrusted input: ids are checked to be
+//! numbers ([`Snowflake`]) and times are parsed ([`Timestamp`]), so the rest of
+//! the program never handles a string that merely looks like one.
+
+use std::str::FromStr;
+
+use serde::Deserialize;
+use thiserror::Error;
+
+use crate::snowflake::Snowflake;
+
+/// An account.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct User {
+    /// The account's id.
+    pub id: Snowflake,
+    /// The login name.
+    pub username: String,
+    /// The name shown to others, if the account set one.
+    #[serde(default)]
+    pub global_name: Option<String>,
+    /// The hash of the avatar image, if there is one.
+    #[serde(default)]
+    pub avatar: Option<String>,
+    /// Whether the account is a bot.
+    #[serde(default)]
+    pub bot: bool,
+}
+
+impl User {
+    /// The name to show: the display name if there is one, else the login name.
+    #[must_use]
+    pub fn display_name(&self) -> &str {
+        self.global_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&self.username)
+    }
+}
+
+/// What a channel is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(from = "u8")]
+pub enum ChannelKind {
+    /// A text channel in a server.
+    Text,
+    /// A direct message with one person.
+    DirectMessage,
+    /// A voice channel in a server.
+    Voice,
+    /// A direct message with several people.
+    GroupDirectMessage,
+    /// A heading that groups channels.
+    Category,
+    /// A text channel whose messages can be followed from other servers.
+    Announcement,
+    /// A stage channel.
+    Stage,
+    /// A forum, whose posts are threads.
+    Forum,
+    /// A kind this version does not know, by Discord's number.
+    Other(u8),
+}
+
+impl From<u8> for ChannelKind {
+    fn from(number: u8) -> Self {
+        match number {
+            0 => Self::Text,
+            1 => Self::DirectMessage,
+            2 => Self::Voice,
+            3 => Self::GroupDirectMessage,
+            4 => Self::Category,
+            5 => Self::Announcement,
+            13 => Self::Stage,
+            15 => Self::Forum,
+            other => Self::Other(other),
+        }
+    }
+}
+
+impl ChannelKind {
+    /// Whether the channel is a plain list of messages that can be read.
+    #[must_use]
+    pub fn has_messages(self) -> bool {
+        matches!(
+            self,
+            Self::Text | Self::DirectMessage | Self::GroupDirectMessage | Self::Announcement
+        )
+    }
+}
+
+/// A channel of a server (or a direct message).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Channel {
+    /// The channel's id.
+    pub id: Snowflake,
+    /// What the channel is for.
+    #[serde(rename = "type")]
+    pub kind: ChannelKind,
+    /// The name; direct messages have none.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The category the channel is in, if any.
+    #[serde(default)]
+    pub parent_id: Option<Snowflake>,
+    /// Where the channel sits in the list.
+    #[serde(default)]
+    pub position: i32,
+}
+
+/// A server, as sent when the connection starts.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Guild {
+    /// The server's id.
+    pub id: Snowflake,
+    /// The name.
+    pub name: String,
+    /// The hash of the icon image, if there is one.
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// The channels, in no particular order.
+    #[serde(default)]
+    pub channels: Vec<Channel>,
+}
+
+/// A message.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Message {
+    /// The message's id.
+    pub id: Snowflake,
+    /// The channel it was sent in.
+    pub channel_id: Snowflake,
+    /// The server, for messages in one.
+    #[serde(default)]
+    pub guild_id: Option<Snowflake>,
+    /// Who sent it.
+    pub author: User,
+    /// The text. Empty when Discord withholds it: an application without the
+    /// message content intent gets no text.
+    #[serde(default)]
+    pub content: String,
+    /// When it was sent.
+    pub timestamp: Timestamp,
+    /// The accounts the text mentions by name.
+    #[serde(default)]
+    pub mentions: Vec<User>,
+    /// Whether it mentions everyone.
+    #[serde(default)]
+    pub mention_everyone: bool,
+}
+
+impl Message {
+    /// Whether the message calls for `user`'s attention: it mentions them by
+    /// name, or everyone.
+    #[must_use]
+    pub fn mentions(&self, user: Snowflake) -> bool {
+        self.mention_everyone || self.mentions.iter().any(|mentioned| mentioned.id == user)
+    }
+}
+
+/// A moment, to the second, in UTC.
+///
+/// Discord writes times as RFC 3339 text (`2021-03-04T05:06:07.123000+00:00`).
+/// Parsing turns that into a number of seconds, so comparing and sorting is
+/// plain arithmetic and the fraction of a second is dropped.
+///
+/// ```
+/// use lumina_discord::Timestamp;
+///
+/// let at: Timestamp = "2021-03-04T05:06:07.123000+00:00".parse().unwrap();
+/// assert_eq!(at.unix_seconds(), 1_614_834_367);
+/// assert_eq!(at.hour_and_minute(), (5, 6));
+/// // A time zone is folded into UTC.
+/// let same: Timestamp = "2021-03-04T07:06:07+02:00".parse().unwrap();
+/// assert_eq!(same, at);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Timestamp(i64);
+
+/// Why a string is not a [`Timestamp`].
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("not a time in the form 2021-03-04T05:06:07+00:00")]
+pub struct TimestampError;
+
+impl Timestamp {
+    /// Seconds since 1970-01-01 00:00:00 UTC.
+    #[must_use]
+    pub fn unix_seconds(self) -> i64 {
+        self.0
+    }
+
+    /// The same moment from a number of seconds since 1970 in UTC.
+    #[must_use]
+    pub fn from_unix_seconds(seconds: i64) -> Self {
+        Self(seconds)
+    }
+
+    /// The hour (0 to 23) and minute (0 to 59) of the day in UTC.
+    #[must_use]
+    pub fn hour_and_minute(self) -> (u8, u8) {
+        let seconds_of_day = self.0.rem_euclid(86_400);
+        // Both are under 24 and 60, which a `u8` holds.
+        (
+            u8::try_from(seconds_of_day / 3600).unwrap_or(0),
+            u8::try_from(seconds_of_day % 3600 / 60).unwrap_or(0),
+        )
+    }
+}
+
+/// The number of days from 1970-01-01 to a date of the proleptic Gregorian
+/// calendar.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month_from_march = (month + 9) % 12;
+    let day_of_year = (153 * month_from_march + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Reads exactly `count` ASCII digits from the front of `bytes`.
+fn digits(bytes: &mut &[u8], count: usize) -> Result<i64, TimestampError> {
+    if bytes.len() < count || !bytes[..count].iter().all(u8::is_ascii_digit) {
+        return Err(TimestampError);
+    }
+    let (head, rest) = bytes.split_at(count);
+    *bytes = rest;
+    Ok(head
+        .iter()
+        .fold(0, |number, digit| number * 10 + i64::from(digit - b'0')))
+}
+
+fn expect(bytes: &mut &[u8], byte: u8) -> Result<(), TimestampError> {
+    match bytes.split_first() {
+        Some((first, rest)) if *first == byte => {
+            *bytes = rest;
+            Ok(())
+        }
+        _ => Err(TimestampError),
+    }
+}
+
+impl FromStr for Timestamp {
+    type Err = TimestampError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let bytes = &mut text.as_bytes();
+        let year = digits(bytes, 4)?;
+        expect(bytes, b'-')?;
+        let month = digits(bytes, 2)?;
+        expect(bytes, b'-')?;
+        let day = digits(bytes, 2)?;
+        expect(bytes, b'T')?;
+        let hour = digits(bytes, 2)?;
+        expect(bytes, b':')?;
+        let minute = digits(bytes, 2)?;
+        expect(bytes, b':')?;
+        let second = digits(bytes, 2)?;
+        if bytes.first() == Some(&b'.') {
+            *bytes = &bytes[1..];
+            let fraction = bytes
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            if fraction == 0 {
+                return Err(TimestampError);
+            }
+            *bytes = &bytes[fraction..];
+        }
+        let offset = match bytes.first() {
+            Some(b'Z') => {
+                *bytes = &bytes[1..];
+                0
+            }
+            Some(sign @ (b'+' | b'-')) => {
+                let sign = if *sign == b'+' { 1 } else { -1 };
+                *bytes = &bytes[1..];
+                let hours = digits(bytes, 2)?;
+                expect(bytes, b':')?;
+                let minutes = digits(bytes, 2)?;
+                if hours > 23 || minutes > 59 {
+                    return Err(TimestampError);
+                }
+                sign * (hours * 3600 + minutes * 60)
+            }
+            _ => return Err(TimestampError),
+        };
+        if !bytes.is_empty()
+            || year == 0
+            || !(1..=12).contains(&month)
+            || !(1..=days_in_month(year, month)).contains(&day)
+            || hour > 23
+            || minute > 59
+            || second > 59
+        {
+            return Err(TimestampError);
+        }
+        let seconds =
+            days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second;
+        Ok(Self(seconds - offset))
+    }
+}
+
+impl TryFrom<String> for Timestamp {
+    type Error = TimestampError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(text: &str) -> i64 {
+        text.parse::<Timestamp>()
+            .unwrap_or_else(|_| panic!("{text}"))
+            .unix_seconds()
+    }
+
+    #[test]
+    fn known_moments_come_out_right() {
+        assert_eq!(at("1970-01-01T00:00:00Z"), 0);
+        assert_eq!(at("1970-01-01T00:00:01+00:00"), 1);
+        assert_eq!(at("2000-02-29T12:00:00Z"), 951_825_600);
+        assert_eq!(at("2021-03-04T05:06:07.123000+00:00"), 1_614_834_367);
+        assert_eq!(at("2015-05-13T00:00:00Z"), 1_431_475_200); // around Discord's start
+        assert_eq!(at("2038-01-19T03:14:08Z"), 2_147_483_648); // past 32 bits
+        assert_eq!(at("1969-12-31T23:59:59Z"), -1);
+    }
+
+    #[test]
+    fn a_zone_is_folded_into_utc() {
+        assert_eq!(at("2021-03-04T07:06:07+02:00"), at("2021-03-04T05:06:07Z"));
+        assert_eq!(at("2021-03-03T22:36:07-06:30"), at("2021-03-04T05:06:07Z"));
+    }
+
+    #[test]
+    fn the_fraction_of_a_second_is_dropped_whatever_its_length() {
+        for text in [
+            "2021-03-04T05:06:07.1Z",
+            "2021-03-04T05:06:07.999999999Z",
+            "2021-03-04T05:06:07.000000Z",
+        ] {
+            assert_eq!(at(text), 1_614_834_367, "{text}");
+        }
+    }
+
+    #[test]
+    fn leap_days_exist_in_leap_years_only() {
+        assert!("2024-02-29T00:00:00Z".parse::<Timestamp>().is_ok());
+        assert!("2000-02-29T00:00:00Z".parse::<Timestamp>().is_ok());
+        assert!("2023-02-29T00:00:00Z".parse::<Timestamp>().is_err());
+        assert!("1900-02-29T00:00:00Z".parse::<Timestamp>().is_err());
+        assert_eq!(
+            at("2024-03-01T00:00:00Z") - at("2024-02-28T00:00:00Z"),
+            2 * 86_400
+        );
+    }
+
+    #[test]
+    fn months_have_the_right_number_of_days() {
+        for (month, days) in [
+            (1, 31),
+            (3, 31),
+            (4, 30),
+            (6, 30),
+            (9, 30),
+            (11, 30),
+            (12, 31),
+        ] {
+            assert!(
+                format!("2023-{month:02}-{days:02}T00:00:00Z")
+                    .parse::<Timestamp>()
+                    .is_ok(),
+                "{month}"
+            );
+            assert!(
+                format!("2023-{month:02}-{:02}T00:00:00Z", days + 1)
+                    .parse::<Timestamp>()
+                    .is_err(),
+                "{month}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_that_is_not_a_time_is_refused() {
+        for text in [
+            "",
+            "2021-03-04",
+            "2021-03-04T05:06:07",
+            "2021-03-04 05:06:07Z",
+            "2021-03-04t05:06:07Z",
+            "2021-3-4T05:06:07Z",
+            "2021-03-04T05:06:07.Z",
+            "2021-03-04T05:06:07+0200",
+            "2021-03-04T05:06:07+2:00",
+            "2021-03-04T05:06:07+24:00",
+            "2021-03-04T05:06:07+02:60",
+            "2021-03-04T05:06:07ZZ",
+            "2021-03-04T05:06:07Z ",
+            "2021-13-04T05:06:07Z",
+            "2021-00-04T05:06:07Z",
+            "2021-03-00T05:06:07Z",
+            "2021-03-32T05:06:07Z",
+            "2021-03-04T24:06:07Z",
+            "2021-03-04T05:60:07Z",
+            "2021-03-04T05:06:60Z",
+            "0000-03-04T05:06:07Z",
+            "+021-03-04T05:06:07Z",
+            "２０２１-03-04T05:06:07Z",
+            "2021-03-04T05:06:07\u{0}Z",
+        ] {
+            assert_eq!(text.parse::<Timestamp>(), Err(TimestampError), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_hour_and_minute_are_in_utc_even_before_1970() {
+        assert_eq!(
+            Timestamp::from_unix_seconds(1_614_834_367).hour_and_minute(),
+            (5, 6)
+        );
+        assert_eq!(Timestamp::from_unix_seconds(-1).hour_and_minute(), (23, 59));
+        assert_eq!(Timestamp::from_unix_seconds(0).hour_and_minute(), (0, 0));
+    }
+
+    #[test]
+    fn times_sort_in_time_order() {
+        assert!(at("2021-03-04T05:06:07Z") < at("2021-03-04T05:06:08Z"));
+        assert!(at("2020-12-31T23:59:59Z") < at("2021-01-01T00:00:00Z"));
+    }
+
+    fn user(json: &str) -> User {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn a_user_shows_the_display_name_when_there_is_one() {
+        let plain = user(r#"{"id":"1","username":"ana"}"#);
+        assert_eq!(plain.display_name(), "ana");
+        assert!(!plain.bot);
+        let named = user(r#"{"id":"1","username":"ana","global_name":"Ana M."}"#);
+        assert_eq!(named.display_name(), "Ana M.");
+        let blank = user(r#"{"id":"1","username":"ana","global_name":""}"#);
+        assert_eq!(blank.display_name(), "ana");
+        let null = user(r#"{"id":"1","username":"ana","global_name":null,"avatar":null}"#);
+        assert_eq!(null.display_name(), "ana");
+    }
+
+    #[test]
+    fn a_user_needs_an_id_and_a_name() {
+        assert!(serde_json::from_str::<User>(r#"{"username":"ana"}"#).is_err());
+        assert!(serde_json::from_str::<User>(r#"{"id":"1"}"#).is_err());
+        assert!(serde_json::from_str::<User>(r#"{"id":1,"username":"ana"}"#).is_err());
+    }
+
+    #[test]
+    fn channel_kinds_follow_discords_numbers() {
+        let kinds: Vec<ChannelKind> = [0_u8, 1, 2, 3, 4, 5, 13, 15, 99]
+            .into_iter()
+            .map(ChannelKind::from)
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ChannelKind::Text,
+                ChannelKind::DirectMessage,
+                ChannelKind::Voice,
+                ChannelKind::GroupDirectMessage,
+                ChannelKind::Category,
+                ChannelKind::Announcement,
+                ChannelKind::Stage,
+                ChannelKind::Forum,
+                ChannelKind::Other(99),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_some_channels_are_lists_of_messages() {
+        let readable: Vec<bool> = [0_u8, 1, 2, 3, 4, 5, 13, 15, 99]
+            .into_iter()
+            .map(|number| ChannelKind::from(number).has_messages())
+            .collect();
+        assert_eq!(
+            readable,
+            [true, true, false, true, false, true, false, false, false]
+        );
+    }
+
+    #[test]
+    fn a_guild_with_channels_is_read_and_unknown_fields_are_ignored() {
+        let guild: Guild = serde_json::from_str(
+            r#"{"id":"10","name":"Workshop","icon":"abc","unknown":[1,2,3],
+                "members":[{"user":{}}],
+                "channels":[
+                  {"id":"11","type":4,"name":"Info","position":0},
+                  {"id":"12","type":0,"name":"general","parent_id":"11","position":2,"topic":"x"},
+                  {"id":"13","type":2,"name":"Voice","parent_id":null}
+                ]}"#,
+        )
+        .unwrap();
+        assert_eq!(guild.name, "Workshop");
+        assert_eq!(guild.icon.as_deref(), Some("abc"));
+        assert_eq!(guild.channels.len(), 3);
+        assert_eq!(guild.channels[1].kind, ChannelKind::Text);
+        assert_eq!(guild.channels[1].parent_id.map(Snowflake::get), Some(11));
+        assert_eq!(guild.channels[1].position, 2);
+        assert_eq!(guild.channels[2].parent_id, None);
+        assert_eq!(guild.channels[2].position, 0);
+    }
+
+    #[test]
+    fn a_guild_without_channels_is_fine_and_one_without_a_name_is_not() {
+        let guild: Guild = serde_json::from_str(r#"{"id":"10","name":"Empty"}"#).unwrap();
+        assert_eq!(guild.channels.len(), 0);
+        assert!(serde_json::from_str::<Guild>(r#"{"id":"10"}"#).is_err());
+    }
+
+    const MESSAGE: &str = r#"{
+        "id":"100","channel_id":"12","guild_id":"10","type":0,
+        "author":{"id":"2","username":"bo","global_name":"Bo"},
+        "content":"hello <@3>","timestamp":"2021-03-04T05:06:07.123000+00:00",
+        "edited_timestamp":null,"tts":false,"mention_everyone":false,
+        "mentions":[{"id":"3","username":"cy"}],"attachments":[],"embeds":[]
+    }"#;
+
+    #[test]
+    fn a_message_is_read() {
+        let message: Message = serde_json::from_str(MESSAGE).unwrap();
+        assert_eq!(message.id.get(), 100);
+        assert_eq!(message.channel_id.get(), 12);
+        assert_eq!(message.guild_id.map(Snowflake::get), Some(10));
+        assert_eq!(message.author.display_name(), "Bo");
+        assert_eq!(message.content, "hello <@3>");
+        assert_eq!(message.timestamp.unix_seconds(), 1_614_834_367);
+    }
+
+    #[test]
+    fn a_message_without_text_has_empty_content() {
+        let text = MESSAGE.replace(r#""content":"hello <@3>","#, "");
+        let message: Message = serde_json::from_str(&text).unwrap();
+        assert_eq!(message.content, "");
+    }
+
+    #[test]
+    fn a_message_names_who_it_mentions() {
+        let message: Message = serde_json::from_str(MESSAGE).unwrap();
+        assert!(message.mentions("3".parse().unwrap()));
+        assert!(!message.mentions("2".parse().unwrap()));
+        let everyone: Message = serde_json::from_str(
+            &MESSAGE.replace(r#""mention_everyone":false"#, r#""mention_everyone":true"#),
+        )
+        .unwrap();
+        assert!(everyone.mentions("2".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_message_with_a_bad_time_or_id_is_refused() {
+        for text in [
+            MESSAGE.replace("2021-03-04T05:06:07.123000+00:00", "yesterday"),
+            MESSAGE.replace(r#""id":"100""#, r#""id":"x""#),
+            MESSAGE.replace(r#""channel_id":"12""#, r#""channel_id":12"#),
+            MESSAGE.replace(r#""author""#, r#""writer""#),
+        ] {
+            assert!(serde_json::from_str::<Message>(&text).is_err(), "{text}");
+        }
+    }
+}

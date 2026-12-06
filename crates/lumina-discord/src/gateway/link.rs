@@ -244,7 +244,7 @@ impl Link {
                         self.phase = Phase::Ready;
                     }
                     Event::Resumed => self.phase = Phase::Ready,
-                    Event::Other(_) => {}
+                    Event::GuildCreate(_) | Event::MessageCreate(_) | Event::Other(_) => {}
                 }
                 vec![Action::Event(event)]
             }
@@ -495,12 +495,45 @@ mod tests {
     fn heartbeats_carry_the_latest_sequence() {
         let now = Instant::now();
         let mut link = ready_link(now);
-        link.handle(r#"{"op":0,"s":2,"t":"MESSAGE_CREATE","d":{}}"#, now, 0.0)
+        link.handle(r#"{"op":0,"s":2,"t":"TYPING_START","d":{}}"#, now, 0.0)
             .unwrap();
-        link.handle(r#"{"op":0,"s":3,"t":"MESSAGE_CREATE","d":{}}"#, now, 0.0)
+        link.handle(r#"{"op":0,"s":3,"t":"TYPING_START","d":{}}"#, now, 0.0)
             .unwrap();
         let actions = link.tick(now);
         assert_eq!(sent(&actions), [json!({"op": 1, "d": 3})]);
+    }
+
+    #[test]
+    fn servers_and_messages_are_passed_on_and_counted() {
+        let now = Instant::now();
+        let mut link = ready_link(now);
+        let guild = r#"{"op":0,"s":2,"t":"GUILD_CREATE","d":{"id":"10","name":"Workshop"}}"#;
+        let message = r#"{"op":0,"s":3,"t":"MESSAGE_CREATE","d":{"id":"100","channel_id":"12",
+            "author":{"id":"2","username":"bo"},"content":"hi",
+            "timestamp":"2021-03-04T05:06:07+00:00"}}"#;
+        let actions = link.handle(guild, now, 0.0).unwrap();
+        assert!(
+            matches!(&actions[..], [Action::Event(Event::GuildCreate(g))] if g.name == "Workshop")
+        );
+        let actions = link.handle(message, now, 0.0).unwrap();
+        assert!(
+            matches!(&actions[..], [Action::Event(Event::MessageCreate(m))] if m.content == "hi")
+        );
+        assert_eq!(sent(&link.tick(now)), [json!({"op": 1, "d": 3})]);
+    }
+
+    #[test]
+    fn an_event_that_cannot_be_read_is_an_error_and_the_link_carries_on() {
+        let now = Instant::now();
+        let mut link = ready_link(now);
+        let bad = r#"{"op":0,"s":2,"t":"MESSAGE_CREATE","d":{"id":"nope"}}"#;
+        assert!(matches!(
+            link.handle(bad, now, 0.0),
+            Err(LinkError::Frame(FrameError::Malformed(_)))
+        ));
+        assert!(link.is_ready());
+        // The sequence did not move, so a resume would deliver it again.
+        assert_eq!(sent(&link.tick(now)), [json!({"op": 1, "d": 1})]);
     }
 
     #[test]
@@ -522,7 +555,7 @@ mod tests {
     fn a_dropped_connection_is_resumed_where_it_stopped() {
         let now = Instant::now();
         let mut link = ready_link(now);
-        link.handle(r#"{"op":0,"s":2,"t":"MESSAGE_CREATE","d":{}}"#, now, 0.0)
+        link.handle(r#"{"op":0,"s":2,"t":"TYPING_START","d":{}}"#, now, 0.0)
             .unwrap();
         assert_eq!(link.url().host(), "gateway-eu.discord.gg");
         assert_eq!(

@@ -16,7 +16,7 @@ mod link;
 mod outgoing;
 mod url;
 
-pub use incoming::{CurrentUser, Event, FrameError, Incoming, MAX_FRAME_BYTES, Ready, parse};
+pub use incoming::{Event, FrameError, Incoming, MAX_FRAME_BYTES, Ready, parse};
 pub use intents::Intents;
 pub use link::{Action, Link, LinkError, Retry, Stop};
 pub use outgoing::Outbound;

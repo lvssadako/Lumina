@@ -14,6 +14,8 @@
 //! - [`gateway`]: the gateway protocol as a state machine ([`Link`]) over plain
 //!   text messages, with no socket and no clock, so it is tested offline.
 //! - [`Snowflake`]: an id that has been checked to be a number.
+//! - [`User`], [`Guild`], [`Channel`], [`Message`] and [`Timestamp`]: what Discord
+//!   describes, as plain data read from untrusted JSON.
 //!
 //! # Planned scope
 //!
@@ -31,6 +33,7 @@
 
 mod access;
 pub mod gateway;
+mod model;
 mod snowflake;
 mod token;
 
@@ -38,5 +41,6 @@ pub use access::{Access, Consent, ConsentError, NOTICE, NOTICE_VERSION, Notice};
 pub use gateway::{
     Action, GatewayUrl, GatewayUrlError, Intents, Link, LinkError, Outbound, Retry, Stop,
 };
+pub use model::{Channel, ChannelKind, Guild, Message, Timestamp, TimestampError, User};
 pub use snowflake::{Snowflake, SnowflakeError};
 pub use token::Token;
