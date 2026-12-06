@@ -78,6 +78,8 @@ crates/lumina-app       binary `lumina`; the only crate that knows iced: window 
                         only, the session tier also channels and messages
 themes/builtin/         built-in themes: `<id>.toml` (palette only) or `<id>/` with
                         theme.toml, wallpaper and PROVENANCE.toml (tests check all)
+examples/plugins/       two example plugins (`.wat` source and its `.wasm`), tested by
+                        `lumina-plugin-host/tests/examples.rs`
 docs/                   ARCHITECTURE, THEMES, PLUGINS, ROADMAP, adr/
 ```
 

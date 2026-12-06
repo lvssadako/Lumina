@@ -185,7 +185,12 @@ rules of the interface is **stopped for good** and reported; the application
 carries on, and loading the plugin again starts it afresh. A start function is
 not allowed: use `init`.
 
-### Example
+### Examples
+
+Two complete plugins are in [`examples/plugins`](../examples/plugins/README.md)
+(a word counter, and a counter that keeps its total between runs), with how to
+try and change them. They are tested against the runtime, so they cannot drift
+from the interface described here. The smallest possible plugin:
 
 ```wat
 (module

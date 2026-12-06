@@ -186,7 +186,9 @@ the session tier only behind its opt-in.
       fails is stopped and the window says so (`lumina-app::plugin_run`)
 - [ ] What a plugin may do that this build does not offer yet: styling,
       notifications, the network and, as a user's act only, sending
-- [ ] Example plugins and a developer guide
+- [x] Example plugins (`examples/plugins`, tested against the runtime) and the
+      guide to writing one ([`PLUGINS.md`](PLUGINS.md), "Writing a plugin"). Open:
+      a Rust toolchain recipe (no `wasm32` target was available to try it on)
 
 ## M7: Voice and video
 

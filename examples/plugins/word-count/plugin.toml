@@ -1,0 +1,12 @@
+[plugin]
+schema = 1
+id = "word-count"
+name = "Word Count"
+version = "0.1.0"
+entry = "main.wasm"
+authors = ["Lumina contributors"]
+description = "Counts the words of the messages you see and shows the total above the message box."
+license = "MIT OR Apache-2.0"
+
+[permissions]
+requested = ["messages.read", "ui.panels"]
