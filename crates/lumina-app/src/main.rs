@@ -16,6 +16,7 @@ mod keep;
 mod keys;
 mod live;
 mod look;
+mod markdown;
 mod os_store;
 mod own_account;
 mod paths;

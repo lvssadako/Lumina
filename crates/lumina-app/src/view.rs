@@ -1,15 +1,15 @@
 //! Drawing the window: server rail, sidebar with the user bar, and the main area.
 //!
 //! Everything here reads the [`App`] and builds widgets; nothing decides what
-//! happens. Colours and shapes come from the [`Look`](crate::look::Look).
+//! happens. Colours and shapes come from the [`Look`].
 
 use iced::{
-    Alignment, Background, Border, ContentFit, Element, Font, Length, Padding,
+    Alignment, Background, Border, Color, ContentFit, Element, Font, Length, Padding,
     border::Radius,
-    font::Weight,
+    font::{self, Weight},
     widget::{
-        button, checkbox, column, container, image, row, scrollable, space, stack, text,
-        text::IntoFragment, text_input,
+        button, checkbox, column, container, image, rich_text, row, scrollable, space, span, stack,
+        text, text::IntoFragment, text_input,
     },
 };
 use lumina_discord::{Access, Message as Chat, Snowflake, Timestamp, login::Method};
@@ -18,11 +18,12 @@ use lumina_theme::{InstalledTheme, Scheme};
 use crate::{
     account::{self, SignIn},
     app::{App, Earlier, Message, now},
-    body::body,
+    body::{Lookup, body},
     import::State,
     keys,
     live::Status as ChatStatus,
-    look::{Control, Surface, color},
+    look::{Control, Look, Surface, color},
+    markdown::{self, Run},
     own_account::{Field, Step, Typed},
     plugin_run::{Status as PluginStatus, is_offered},
     shell::{ChannelId, Entry, Page, Presence, Server, ServerId},
@@ -856,6 +857,21 @@ fn channel_id(channel: ChannelId) -> Option<Snowflake> {
     Snowflake::new(channel.0)
 }
 
+/// The name of a channel a message mentions: one of the server it is in, or one
+/// of the conversations.
+fn channel_name(app: &App, message: &Chat, id: Snowflake) -> Option<String> {
+    message
+        .guild_id
+        .and_then(|guild| app.data().guild(guild))
+        .and_then(|guild| guild.channels.iter().find(|channel| channel.id == id))
+        .and_then(|channel| channel.name.clone())
+        .or_else(|| {
+            app.data()
+                .direct_channel(id)
+                .map(lumina_discord::Channel::display_name)
+        })
+}
+
 /// One message: a round picture, who and when, and what was said. It stands
 /// out if it mentions `me`.
 fn message_row<'a>(
@@ -876,7 +892,15 @@ fn message_row<'a>(
         .height(36)
         .center(36)
         .style(move |_| look.avatar(author));
-    let shown = body(message);
+    let channel_name = |id| channel_name(app, message, id);
+    let time = |seconds| when(Timestamp::from_unix_seconds(seconds), now, &Local);
+    let shown = body(
+        message,
+        &Lookup {
+            channel: &channel_name,
+            time: &time,
+        },
+    );
     let mut who = row![
         text(author).font(bold()).size(14),
         text(when(message.timestamp, now, &Local))
@@ -893,7 +917,7 @@ fn message_row<'a>(
         // What the system wrote is told apart from what people say.
         body = body.push(text(shown.text).size(13).color(look.muted()));
     } else if !shown.text.is_empty() {
-        body = body.push(text(shown.text).size(14));
+        body = body.push(said(&shown.text, look));
     }
     for line in shown.extras {
         body = body.push(text(line).size(12).color(look.muted()));
@@ -912,6 +936,56 @@ fn message_row<'a>(
             .width(Length::Fill)
             .into()
     }
+}
+
+/// What somebody said, with the bold, italic, underline, strikethrough and code
+/// they wrote. Plain text, which is most of it, stays a plain text widget.
+fn said<'a>(words: &str, look: &Look) -> Element<'a, Message> {
+    let runs = markdown::parse(words);
+    if let [only] = runs.as_slice()
+        && only.style == markdown::Style::default()
+    {
+        return text(only.text.clone()).size(14).into();
+    }
+    let spans: Vec<_> = runs.into_iter().map(|run| styled(run, look)).collect();
+    rich_text::<(), Message, _, _>(spans).size(14).into()
+}
+
+/// One run of a message as a span.
+fn styled<'a>(run: Run, look: &Look) -> iced::widget::text::Span<'a, (), Font> {
+    let style = run.style;
+    let font = Font {
+        weight: if style.bold {
+            Weight::Bold
+        } else {
+            Weight::Normal
+        },
+        style: if style.italic {
+            font::Style::Italic
+        } else {
+            font::Style::Normal
+        },
+        family: if style.code {
+            font::Family::Monospace
+        } else {
+            Font::DEFAULT.family
+        },
+        ..Font::DEFAULT
+    };
+    let mut piece = span(run.text)
+        .font(font)
+        .underline(style.underline)
+        .strikethrough(style.strike);
+    if style.code {
+        // A faint plate behind code, in the theme's own quiet colour.
+        piece = piece
+            .background(Color {
+                a: 0.2,
+                ..look.muted()
+            })
+            .padding(Padding::from([1.0, 0.0]));
+    }
+    piece
 }
 
 // Settings: choosing a theme.

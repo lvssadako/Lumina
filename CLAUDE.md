@@ -72,7 +72,9 @@ crates/lumina-app       binary `lumina`; the only crate that knows iced: window 
                         remembered in Settings (`session`), the sign-in
                         with the account's credentials (`own_account`) and
                         the chat connection that follows it (`live`: the
-                        gateway on a thread of its own, read only).
+                        gateway on a thread of its own, read only), what a
+                        message shows (`body`: mentions and emoji as words;
+                        `markdown`: bold, italic, code, bounded).
                         Runs on made-up preview data until the user signs in; the
                         official sign-in shows the account and the server list
                         only, the session tier also channels and messages

@@ -2,10 +2,23 @@
 //! cards on it, or the note it is when the system wrote it.
 //!
 //! This is only words. Lumina does not fetch files or cards, so an attachment
-//! or a link preview is named, not drawn. The rules are plain functions so
-//! that tests can check them without a window.
+//! or a link preview is named, not drawn. What Discord writes into the text as
+//! `<@123>` or `<#456>` is turned into the name it stands for. The rules are
+//! plain functions so that tests can check them without a window.
 
-use lumina_discord::Message;
+use lumina_discord::{Message, Snowflake, User};
+
+/// What the text of a message needs to know that the message does not say.
+pub(crate) struct Lookup<'a> {
+    /// The name of a channel, if it is known.
+    pub(crate) channel: &'a dyn Fn(Snowflake) -> Option<String>,
+    /// A moment, in Unix seconds, written for the reader.
+    pub(crate) time: &'a dyn Fn(i64) -> String,
+}
+
+/// The most characters between `<` and `>` that are looked at, so that a text
+/// full of `<` is not read over and over.
+const MAX_TOKEN: usize = 120;
 
 /// What the window draws under the author and the time of a message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,7 +36,7 @@ pub(crate) struct Body {
 }
 
 /// Works out what to show for `message`.
-pub(crate) fn body(message: &Message) -> Body {
+pub(crate) fn body(message: &Message, lookup: &Lookup<'_>) -> Body {
     if let Some(says) = message.system_text() {
         return Body {
             text: format!("{} {says}", message.author.display_name()),
@@ -54,11 +67,90 @@ pub(crate) fn body(message: &Message) -> Body {
         extras.push("This message has nothing Lumina can show yet.".to_owned());
     }
     Body {
-        text: message.content.clone(),
+        text: readable(&message.content, &message.mentions, lookup),
         note: false,
         edited: message.edited.is_some(),
         extras,
     }
+}
+
+/// `text` with the markup Discord puts in it written as words: a mention as
+/// `@name`, a role as `@role`, a channel as `#name`, a custom emoji as `:name:`,
+/// a moment as its time, and a link with its angle brackets (which only keep
+/// Discord from making a card of it) without them. Anything else is left as
+/// it is.
+fn readable(text: &str, mentions: &[User], lookup: &Lookup<'_>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let inner = after
+            .char_indices()
+            .take(MAX_TOKEN)
+            .find(|(_, c)| matches!(c, '>' | '<') || c.is_whitespace())
+            .filter(|(_, c)| *c == '>')
+            .map(|(end, _)| &after[..end]);
+        let known = inner
+            .and_then(|inner| token(inner, mentions, lookup).map(|words| (inner.len(), words)));
+        if let Some((length, words)) = known {
+            out.push_str(&words);
+            // Past the `>` that closed it.
+            rest = &after[length + 1..];
+        } else {
+            out.push('<');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What one `<...>` stands for, if it is something Discord writes.
+fn token(inner: &str, mentions: &[User], lookup: &Lookup<'_>) -> Option<String> {
+    let id = |digits: &str| -> Option<Snowflake> {
+        digits
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| digits.parse().ok())
+            .flatten()
+    };
+    if let Some(role) = inner.strip_prefix("@&") {
+        return id(role).map(|_| "@role".to_owned());
+    }
+    if let Some(user) = inner.strip_prefix('@') {
+        let user = id(user.strip_prefix('!').unwrap_or(user))?;
+        let name = mentions
+            .iter()
+            .find(|candidate| candidate.id == user)
+            .map_or("unknown user", User::display_name);
+        return Some(format!("@{name}"));
+    }
+    if let Some(channel) = inner.strip_prefix('#') {
+        let channel = id(channel)?;
+        let name = (lookup.channel)(channel).unwrap_or_else(|| "unknown-channel".to_owned());
+        return Some(format!("#{name}"));
+    }
+    if let Some(emoji) = inner.strip_prefix("a:").or_else(|| inner.strip_prefix(':')) {
+        let (name, number) = emoji.split_once(':')?;
+        let named = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+        return (named && id(number).is_some()).then(|| format!(":{name}:"));
+    }
+    if let Some(moment) = inner.strip_prefix("t:") {
+        // `<t:seconds>` or `<t:seconds:style>`; the style (how Discord would
+        // write it) is not followed: the time is shown the way messages are.
+        let (seconds, style) = moment.split_once(':').unwrap_or((moment, ""));
+        let numeric = seconds.strip_prefix('-').unwrap_or(seconds);
+        let styled = style.len() <= 1 && style.chars().all(|c| c.is_ascii_alphabetic());
+        return (!numeric.is_empty() && numeric.bytes().all(|b| b.is_ascii_digit()) && styled)
+            .then(|| seconds.parse().ok())
+            .flatten()
+            .map(|seconds| (lookup.time)(seconds));
+    }
+    if inner.starts_with("https://") || inner.starts_with("http://") {
+        return Some(inner.to_owned());
+    }
+    None
 }
 
 /// A size in bytes, in the units a person reads (powers of a thousand).
@@ -93,9 +185,26 @@ mod tests {
         serde_json::from_str(&edit(BASE.to_owned())).unwrap()
     }
 
+    fn body_of(message: &Message) -> Body {
+        body(message, &LOOKUP)
+    }
+
+    fn channel_name(id: Snowflake) -> Option<String> {
+        (id.get() == 77).then(|| "general".to_owned())
+    }
+
+    fn time_words(seconds: i64) -> String {
+        format!("at {seconds}")
+    }
+
+    const LOOKUP: Lookup<'static> = Lookup {
+        channel: &channel_name,
+        time: &time_words,
+    };
+
     #[test]
     fn an_ordinary_message_shows_its_text_and_nothing_else() {
-        let shown = body(&message(|text| text));
+        let shown = body_of(&message(|text| text));
         assert_eq!(
             shown,
             Body {
@@ -109,7 +218,7 @@ mod tests {
 
     #[test]
     fn an_edited_message_says_so() {
-        let shown = body(&message(|text| {
+        let shown = body_of(&message(|text| {
             text.replace(
                 r#""attachments""#,
                 r#""edited_timestamp":"2021-03-04T06:00:00+00:00","attachments""#,
@@ -121,7 +230,7 @@ mod tests {
 
     #[test]
     fn files_and_cards_are_named() {
-        let shown = body(&message(|text| {
+        let shown = body_of(&message(|text| {
             text.replace(
                 r#""attachments":[],"embeds":[]"#,
                 r#""attachments":[{"filename":"cat.png","size":2500000},{"filename":"x.txt","size":0}],
@@ -141,7 +250,7 @@ mod tests {
 
     #[test]
     fn a_message_with_a_file_and_no_text_needs_no_apology() {
-        let shown = body(&message(|text| {
+        let shown = body_of(&message(|text| {
             text.replace(r#""content":"hello","#, "").replace(
                 r#""attachments":[]"#,
                 r#""attachments":[{"filename":"a","size":1}]"#,
@@ -153,7 +262,7 @@ mod tests {
 
     #[test]
     fn a_message_with_nothing_to_show_says_so() {
-        let shown = body(&message(|text| text.replace(r#""content":"hello","#, "")));
+        let shown = body_of(&message(|text| text.replace(r#""content":"hello","#, "")));
         assert_eq!(shown.text, "");
         assert_eq!(shown.extras.len(), 1);
         assert!(shown.extras[0].contains("nothing Lumina can show"));
@@ -161,7 +270,7 @@ mod tests {
 
     #[test]
     fn a_note_of_the_system_is_told_as_what_its_author_did() {
-        let shown = body(&message(|text| {
+        let shown = body_of(&message(|text| {
             text.replace(r#""type":0"#, r#""type":7"#)
                 .replace(r#""content":"hello","#, "")
         }));
@@ -173,7 +282,7 @@ mod tests {
 
     #[test]
     fn a_reply_is_what_its_author_wrote() {
-        let shown = body(&message(|text| text.replace(r#""type":0"#, r#""type":19"#)));
+        let shown = body_of(&message(|text| text.replace(r#""type":0"#, r#""type":19"#)));
         assert!(!shown.note);
         assert_eq!(shown.text, "hello");
     }
@@ -196,5 +305,99 @@ mod tests {
         ] {
             assert_eq!(size(bytes), words, "{bytes}");
         }
+    }
+
+    fn mentions() -> Vec<User> {
+        vec![
+            serde_json::from_str(r#"{"id":"3","username":"cy","global_name":"Cy"}"#).unwrap(),
+            serde_json::from_str(r#"{"id":"4","username":"dee"}"#).unwrap(),
+        ]
+    }
+
+    fn read(text: &str) -> String {
+        readable(text, &mentions(), &LOOKUP)
+    }
+
+    #[test]
+    fn mentions_channels_roles_and_emoji_are_written_as_words() {
+        assert_eq!(read("hi <@3>!"), "hi @Cy!");
+        assert_eq!(read("hi <@!4>"), "hi @dee");
+        assert_eq!(read("<@3> and <@4>"), "@Cy and @dee");
+        assert_eq!(read("see <#77>"), "see #general");
+        assert_eq!(read("see <#78>"), "see #unknown-channel");
+        assert_eq!(read("<@&99> meeting"), "@role meeting");
+        assert_eq!(
+            read("nice <:party_blob:1234> <a:dance:5678>"),
+            "nice :party_blob: :dance:"
+        );
+        // Nobody Lumina has been told about.
+        assert_eq!(read("<@999>"), "@unknown user");
+    }
+
+    #[test]
+    fn moments_are_written_the_way_messages_are() {
+        assert_eq!(read("at <t:1618953630>"), "at at 1618953630");
+        assert_eq!(read("<t:1618953630:R>"), "at 1618953630");
+        assert_eq!(read("<t:-5>"), "at -5");
+        // Not a moment: left as it is.
+        for text in ["<t:>", "<t:abc>", "<t:12:RR>", "<t:12:1>", "<t:1.5>"] {
+            assert_eq!(read(text), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_link_loses_the_brackets_that_only_hide_its_card() {
+        assert_eq!(
+            read("<https://example.com/a?b=c>"),
+            "https://example.com/a?b=c"
+        );
+        assert_eq!(read("<http://example.com>"), "http://example.com");
+        assert_eq!(read("<ftp://example.com>"), "<ftp://example.com>");
+    }
+
+    #[test]
+    fn what_is_not_markup_is_left_alone() {
+        for text in [
+            "",
+            "plain",
+            "a < b and c > d",
+            "<>",
+            "<",
+            ">",
+            "<@>",
+            "<@abc>",
+            "<@3",
+            "<#x>",
+            "<:name>",
+            "<:na me:1>",
+            "<::1>",
+            "<b>bold</b>",
+            "<<@3>>x",
+            "😀 <3 ünï",
+        ] {
+            let expected = text.replace("<@3>", "@Cy");
+            assert_eq!(read(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn markup_inside_a_long_text_and_a_hostile_one_is_read_in_bounded_time() {
+        let many = "<".repeat(100_000);
+        assert_eq!(read(&many), many);
+        let unclosed = format!("<@{}", "1".repeat(100_000));
+        assert_eq!(read(&unclosed), unclosed);
+        let spread = "x <@3> ".repeat(5000);
+        assert_eq!(read(&spread), "x @Cy ".repeat(5000));
+    }
+
+    #[test]
+    fn a_message_is_shown_with_its_mentions_read() {
+        let shown = body_of(&message(|text| {
+            text.replace(
+                r#""content":"hello","#,
+                r#""content":"hi <@3> see <#77>","mentions":[{"id":"3","username":"cy"}],"#,
+            )
+        }));
+        assert_eq!(shown.text, "hi @cy see #general");
     }
 }

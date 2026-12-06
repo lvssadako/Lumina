@@ -127,7 +127,7 @@ const GENERAL: [Line; 9] = [
     line(
         "Kenji",
         51,
-        "Quick reminder that the meetup is on Thursday. Bring a laptop or a notebook, whichever you prefer.",
+        "Quick reminder that the meetup is on **Thursday**. Bring a laptop or a notebook, whichever you prefer.",
         false,
     ),
     line(
@@ -163,7 +163,7 @@ const SHOWCASE: [Line; 5] = [
     line(
         "Ana",
         1494,
-        "Took it from the sunset in the wallpaper. Lumina does that for you.",
+        "Took it from the sunset in the wallpaper. *Lumina* does that for you.",
         false,
     ),
     line(
@@ -185,7 +185,7 @@ const QUESTIONS: [Line; 3] = [
     line(
         "Kenji",
         4301,
-        "Turn glass off in the theme's effects, or choose a darker wallpaper.",
+        "Set `glass = false` in the theme's effects, or choose a darker wallpaper.",
         false,
     ),
     line("Tobias", 4300, "That did it, thank you.", false),

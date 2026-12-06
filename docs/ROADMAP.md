@@ -151,14 +151,19 @@ the session tier only behind its opt-in.
       fetched), "(edited)", the notes of the system told as what the author did,
       edits and deletions followed live (`lumina-discord::State`,
       `lumina-app::body`)
+- [x] Mentions, channels, custom emoji, times and links written as words, not
+      as Discord's `<@123>` codes (`lumina-app::body`)
+- [x] Inline markdown: bold, italic, underline, strikethrough, code and code
+      blocks, read with a bounded parser; spoilers, quotes, lists and headings
+      stay as typed (`lumina-app::markdown`)
 - [x] Older messages on request: a button above the first message reads the
       ones before it, until the beginning of the channel or the window of a
       channel (`WINDOW`) is reached
 - [ ] Message list that keeps a bounded window of rows (a few hundred to about
       1,000) and drops the far end when paging back, and does not rebuild on
       every scroll step ([ADR 0001](adr/0001-ui-framework.md), "What was
-      found"); markdown, images, and drawing embeds and attachments instead of
-      naming them
+      found"); images, and drawing embeds and attachments instead of naming
+      them
 
 ## M5: Messaging
 
