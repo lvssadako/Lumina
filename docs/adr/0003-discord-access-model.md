@@ -188,7 +188,12 @@ its own, over `lumina_discord::connection::run`). What it does and does not do:
   Discord's own app.
 - The ready of a user's account describes the servers in full (name and
   channels), so `State` takes them in at once (`Ready::described`); a bot's
-  ready only names them and each follows as an event.
+  ready only names them and each follows as an event. It also lists the
+  account's direct and group conversations (`Ready::direct`, at most
+  `MAX_DIRECT`, the newest), which Home shows newest first; a new one arrives as
+  a `CHANNEL_CREATE` event and a message moves its conversation to the top.
+  Everything said to the user in a conversation counts as a mention, as in
+  Discord's own client.
 - The newest messages of a channel are read over REST the first time the
   channel is opened in a run (`rest::history_url`, `parse_history`), under the
   same bounded window and budget as live messages. A failure says why in
@@ -201,8 +206,8 @@ its own, over `lumina_discord::connection::run`). What it does and does not do:
   a run that was ended still reports is ignored.
 - **Not built:** subscriptions (for large servers a user's account is sent only
   the events of the servers it asks to follow, so live messages may not arrive
-  for them until it does; history over REST still works), direct messages,
-  presence, typing, and everything that sends. Like the sign-in, it was written
+  for them until it does; history over REST still works), presence, typing,
+  and everything that sends. Like the sign-in, it was written
   from the community's notes and **has never been run against Discord**.
 
 ## Consequences

@@ -250,6 +250,8 @@ fn guild(server: u64, name: &str) -> Guild {
             name: Some((*category).to_owned()),
             parent_id: None,
             position: i32::try_from(index).unwrap_or(0),
+            recipients: Vec::new(),
+            last_message_id: None,
         });
     }
     for room in &ROOMS {
@@ -259,6 +261,8 @@ fn guild(server: u64, name: &str) -> Guild {
             name: Some(room.name.to_owned()),
             parent_id: Some(id(server * 100 + 90 + room.category as u64)),
             position: i32::try_from(room.number).unwrap_or(0),
+            recipients: Vec::new(),
+            last_message_id: None,
         });
     }
     // A voice channel: the window lists text channels only, for now.
@@ -268,6 +272,8 @@ fn guild(server: u64, name: &str) -> Guild {
         name: Some("Lounge".to_owned()),
         parent_id: Some(id(server * 100 + 91)),
         position: 0,
+        recipients: Vec::new(),
+        last_message_id: None,
     });
     Guild {
         id: id(server),
@@ -290,6 +296,7 @@ pub(crate) fn events(now: Timestamp) -> Vec<Event> {
             .collect(),
         // The servers follow as events of their own, as a bot's do.
         described: Vec::new(),
+        direct: Vec::new(),
     }))];
     for (index, name) in SERVERS.iter().enumerate() {
         events.push(Event::GuildCreate(Box::new(guild(

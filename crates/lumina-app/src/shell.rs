@@ -67,6 +67,13 @@ pub(crate) struct ChannelEntry {
     pub name: String,
 }
 
+/// A direct message or group conversation, as the Home sidebar lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DirectEntry {
+    pub id: ChannelId,
+    pub name: String,
+}
+
 /// One line of the channel list of a server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Entry {
@@ -210,6 +217,13 @@ pub(crate) struct Shell {
     /// The channel last open in each server. A server not in here shows its
     /// first channel.
     channels: HashMap<ServerId, ChannelId>,
+    /// The direct conversations, the one with the newest message first.
+    direct: Vec<DirectEntry>,
+    /// The conversation open on Home, if the user chose one.
+    home_channel: Option<ChannelId>,
+    /// Whether a conversation has something new, and how many new messages
+    /// there are: what the Home button in the rail shows.
+    home_unread: (bool, u32),
     nav: Navigator,
 }
 
@@ -225,6 +239,9 @@ impl Shell {
             entries: HashMap::new(),
             unread: HashMap::new(),
             channels: HashMap::new(),
+            direct: Vec::new(),
+            home_channel: None,
+            home_unread: (false, 0),
             nav: Navigator::new(Page::Home),
         }
     }
@@ -275,6 +292,7 @@ impl Shell {
                 (ServerId(guild.id.get()), shown)
             })
             .collect();
+        self.direct = Self::direct_entries(data);
         let known = |channel: &ChannelId, entries: &HashMap<ServerId, Vec<Entry>>| {
             entries
                 .values()
@@ -282,7 +300,16 @@ impl Shell {
                 .any(|entry| matches!(entry, Entry::Channel(known) if known.id == *channel))
         };
         let entries = &self.entries;
-        self.unread.retain(|channel, _| known(channel, entries));
+        let direct = &self.direct;
+        self.unread.retain(|channel, _| {
+            known(channel, entries) || direct.iter().any(|d| d.id == *channel)
+        });
+        if self
+            .home_channel
+            .is_some_and(|open| !self.direct.iter().any(|d| d.id == open))
+        {
+            self.home_channel = None;
+        }
         self.channels.retain(|server, channel| {
             entries.get(server).is_some_and(|list| {
                 list.iter()
@@ -292,8 +319,38 @@ impl Shell {
         self.refresh_flags();
     }
 
-    /// Marks what the user has not looked at on the servers in the rail.
+    fn direct_entries(data: &State) -> Vec<DirectEntry> {
+        data.direct()
+            .iter()
+            .map(|channel| DirectEntry {
+                id: ChannelId(channel.id.get()),
+                name: channel.display_name(),
+            })
+            .collect()
+    }
+
+    /// Brings the list of direct conversations in line with `data`, and nothing
+    /// else: a new message there moves its conversation to the top, which is
+    /// no reason to rebuild the lists of every server.
+    pub(crate) fn sync_direct(&mut self, data: &State) {
+        self.direct = Self::direct_entries(data);
+        if self
+            .home_channel
+            .is_some_and(|open| !self.direct.iter().any(|d| d.id == open))
+        {
+            self.home_channel = None;
+        }
+        self.refresh_flags();
+    }
+
+    /// Marks what the user has not looked at on the servers in the rail and on
+    /// Home.
     fn refresh_flags(&mut self) {
+        self.home_unread = self
+            .direct
+            .iter()
+            .filter_map(|entry| self.unread.get(&entry.id))
+            .fold((false, 0), |(_, total), count| (true, total + count));
         for server in &mut self.servers {
             let (mut unread, mut mentions) = (false, 0);
             for entry in self.entries.get(&server.id).into_iter().flatten() {
@@ -309,11 +366,13 @@ impl Shell {
         }
     }
 
-    /// The channel the user is looking at: the one open in the server shown.
+    /// The channel the user is looking at: the one open in the server shown, or
+    /// the conversation open on Home.
     fn viewing(&self) -> Option<ChannelId> {
         match self.page() {
             Page::Server(server) => self.channel(server),
-            Page::Home | Page::Settings => None,
+            Page::Home => self.home_channel,
+            Page::Settings => None,
         }
     }
 
@@ -333,7 +392,8 @@ impl Shell {
             .entries
             .values()
             .flatten()
-            .any(|entry| matches!(entry, Entry::Channel(known) if known.id == channel));
+            .any(|entry| matches!(entry, Entry::Channel(known) if known.id == channel))
+            || self.direct.iter().any(|entry| entry.id == channel);
         if !known || self.viewing() == Some(channel) {
             return;
         }
@@ -364,6 +424,47 @@ impl Shell {
     /// Whether `channel` has something the user has not looked at.
     pub(crate) fn is_unread(&self, channel: ChannelId) -> bool {
         self.unread.contains_key(&channel)
+    }
+
+    /// The direct conversations, the one with the newest message first.
+    pub(crate) fn direct(&self) -> &[DirectEntry] {
+        &self.direct
+    }
+
+    /// The conversation open on Home, if the user chose one.
+    pub(crate) const fn home_channel(&self) -> Option<ChannelId> {
+        self.home_channel
+    }
+
+    /// The name of the conversation open on Home.
+    pub(crate) fn home_channel_name(&self) -> Option<&str> {
+        let open = self.home_channel?;
+        self.direct
+            .iter()
+            .find(|entry| entry.id == open)
+            .map(|entry| entry.name.as_str())
+    }
+
+    /// Whether a direct conversation has something new, and how many new
+    /// messages there are in them.
+    pub(crate) const fn home_unread(&self) -> (bool, u32) {
+        self.home_unread
+    }
+
+    /// Opens the direct conversation `channel` on Home. Showing Home is a
+    /// separate step ([`open`](Self::open)).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnknownPlace::Channel`] if there is no such conversation;
+    /// nothing changes.
+    pub(crate) fn select_direct(&mut self, channel: ChannelId) -> Result<(), UnknownPlace> {
+        if !self.direct.iter().any(|entry| entry.id == channel) {
+            return Err(UnknownPlace::Channel(channel));
+        }
+        self.home_channel = Some(channel);
+        self.mark_seen();
+        Ok(())
     }
 
     /// The channel list of `server`.
@@ -1053,5 +1154,77 @@ mod tests {
         for (index, server) in shell.servers().iter().enumerate() {
             assert_eq!(server.id, ServerId(server_number(index)));
         }
+    }
+
+    /// A state with these direct conversations (by id), newest first.
+    fn with_conversations(ids: &[u64]) -> State {
+        let channels: Vec<String> = ids
+            .iter()
+            .map(|id| {
+                format!(
+                    r#"{{"id":"{id}","type":1,"last_message_id":"{id}",
+                        "recipients":[{{"id":"1{id}","username":"person {id}"}}]}}"#
+                )
+            })
+            .collect();
+        let text = format!(
+            r#"{{"op":0,"s":1,"t":"READY","d":{{"user":{{"id":"7","username":"me"}},
+                "session_id":"s","guilds":[],"private_channels":[{}]}}}}"#,
+            channels.join(",")
+        );
+        let Ok(lumina_discord::gateway::Incoming::Dispatch { event, .. }) =
+            lumina_discord::gateway::parse(&text)
+        else {
+            panic!("not an event");
+        };
+        let mut state = State::default();
+        let _ = state.apply(&event);
+        state
+    }
+
+    #[test]
+    fn a_conversation_is_chosen_from_the_list_and_forgotten_when_it_leaves_it() {
+        let mut shell = Shell::new();
+        shell.sync(&with_conversations(&[5, 6]));
+        let names: Vec<&str> = shell.direct().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["person 6", "person 5"], "newest first");
+        assert_eq!(shell.home_channel(), None);
+
+        assert_eq!(
+            shell.select_direct(ChannelId(404)),
+            Err(UnknownPlace::Channel(ChannelId(404)))
+        );
+        assert_eq!(shell.home_channel(), None, "nothing changed");
+        shell.select_direct(ChannelId(5)).unwrap();
+        assert_eq!(shell.home_channel(), Some(ChannelId(5)));
+        assert_eq!(shell.home_channel_name(), Some("person 5"));
+
+        // The conversation goes away: so does the choice.
+        shell.sync_direct(&with_conversations(&[6]));
+        assert_eq!(shell.home_channel(), None);
+        assert_eq!(shell.home_channel_name(), None);
+    }
+
+    #[test]
+    fn unread_conversations_light_up_home_and_are_cleared_by_looking() {
+        let mut shell = Shell::new();
+        shell.sync(&with_conversations(&[5, 6]));
+        shell.note_message(ChannelId(5), true);
+        shell.note_message(ChannelId(5), true);
+        shell.note_message(ChannelId(6), true);
+        shell.note_message(ChannelId(404), true); // not listed: ignored
+        assert_eq!(shell.home_unread(), (true, 3));
+        assert!(shell.is_unread(ChannelId(5)));
+        shell.select_direct(ChannelId(5)).unwrap();
+        // Choosing it is not looking at it until Home is the page.
+        shell.open(Page::Home).unwrap();
+        shell.select_direct(ChannelId(5)).unwrap();
+        assert_eq!(shell.home_unread(), (true, 1));
+        // Something new in the one on screen is not unread.
+        shell.note_message(ChannelId(5), true);
+        assert!(!shell.is_unread(ChannelId(5)));
+        // The unread of a conversation that left the list is forgotten.
+        shell.sync(&with_conversations(&[5]));
+        assert_eq!(shell.home_unread(), (false, 0));
     }
 }

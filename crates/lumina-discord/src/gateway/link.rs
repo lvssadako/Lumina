@@ -257,7 +257,10 @@ impl Link {
                         self.phase = Phase::Ready;
                     }
                     Event::Resumed => self.phase = Phase::Ready,
-                    Event::GuildCreate(_) | Event::MessageCreate(_) | Event::Other(_) => {}
+                    Event::GuildCreate(_)
+                    | Event::MessageCreate(_)
+                    | Event::ChannelCreate(_)
+                    | Event::Other(_) => {}
                 }
                 vec![Action::Event(event)]
             }

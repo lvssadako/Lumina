@@ -10,8 +10,8 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::gateway::Event;
-use crate::model::{Guild, Message, User};
+use crate::gateway::{Event, MAX_DIRECT};
+use crate::model::{Channel, Guild, Message, User};
 use crate::snowflake::Snowflake;
 
 /// The most messages kept for one channel: the newest ones.
@@ -29,6 +29,8 @@ pub enum Change {
     Session,
     /// A server was added or replaced.
     Guild(Snowflake),
+    /// A direct conversation was added or replaced.
+    Direct(Snowflake),
     /// A message arrived in this channel.
     Messages(Snowflake),
 }
@@ -57,6 +59,8 @@ struct Messages {
 pub struct State {
     me: Option<User>,
     guilds: Vec<Guild>,
+    /// The direct conversations, the one with the newest message first.
+    direct: Vec<Channel>,
     messages: HashMap<Snowflake, Messages>,
     stored: usize,
     clock: u64,
@@ -73,6 +77,19 @@ impl State {
     #[must_use]
     pub fn guilds(&self) -> &[Guild] {
         &self.guilds
+    }
+
+    /// The direct messages and group conversations, the one with the newest
+    /// message first.
+    #[must_use]
+    pub fn direct(&self) -> &[Channel] {
+        &self.direct
+    }
+
+    /// One direct conversation.
+    #[must_use]
+    pub fn direct_channel(&self, id: Snowflake) -> Option<&Channel> {
+        self.direct.iter().find(|channel| channel.id == id)
     }
 
     /// One server.
@@ -133,6 +150,9 @@ impl State {
                 for guild in &ready.described {
                     self.put_guild(guild);
                 }
+                for channel in &ready.direct {
+                    self.put_direct(channel);
+                }
                 Change::Session
             }
             Event::GuildCreate(guild) => {
@@ -141,9 +161,53 @@ impl State {
             }
             Event::MessageCreate(message) => {
                 self.add(message);
+                self.note_latest(message);
                 Change::Messages(message.channel_id)
             }
+            Event::ChannelCreate(channel) => {
+                if channel.is_direct() {
+                    self.put_direct(channel);
+                    Change::Direct(channel.id)
+                } else {
+                    Change::Nothing
+                }
+            }
             Event::Resumed | Event::Other(_) => Change::Nothing,
+        }
+    }
+
+    /// Adds a direct conversation, or replaces the one with the same id, and
+    /// keeps the list in order and within [`MAX_DIRECT`].
+    fn put_direct(&mut self, channel: &Channel) {
+        if !channel.is_direct() {
+            return;
+        }
+        match self.direct.iter_mut().find(|known| known.id == channel.id) {
+            Some(known) => known.clone_from(channel),
+            None => self.direct.push(channel.clone()),
+        }
+        self.sort_direct();
+        self.direct.truncate(MAX_DIRECT);
+    }
+
+    fn sort_direct(&mut self) {
+        self.direct
+            .sort_by_key(|channel| std::cmp::Reverse((channel.last_message_id, channel.id)));
+    }
+
+    /// A message arrived in a conversation that is listed: it is now the
+    /// newest there.
+    fn note_latest(&mut self, message: &Message) {
+        let Some(channel) = self
+            .direct
+            .iter_mut()
+            .find(|channel| channel.id == message.channel_id)
+        else {
+            return;
+        };
+        if channel.last_message_id < Some(message.id) {
+            channel.last_message_id = Some(message.id);
+            self.sort_direct();
         }
     }
 
@@ -554,5 +618,103 @@ mod tests {
         state.add_history(id(5), &history);
         assert_eq!(ids(&state, 5).len(), WINDOW);
         assert_eq!(ids(&state, 5).last(), Some(&total));
+    }
+
+    fn direct_ready(channels: &str) -> Event {
+        event(&format!(
+            r#"{{"op":0,"s":1,"t":"READY","d":{{"user":{{"id":"7","username":"me"}},
+                "session_id":"s","guilds":[],"private_channels":[{channels}]}}}}"#
+        ))
+    }
+
+    fn conversation(id: u64, last: Option<u64>, name: &str) -> String {
+        let last = last.map_or("null".to_owned(), |last| format!("\"{last}\""));
+        format!(
+            r#"{{"id":"{id}","type":1,"last_message_id":{last},
+                "recipients":[{{"id":"{}","username":"{name}"}}]}}"#,
+            id + 1000
+        )
+    }
+
+    fn direct_ids(state: &State) -> Vec<u64> {
+        state.direct().iter().map(|c| c.id.get()).collect()
+    }
+
+    #[test]
+    fn the_conversations_of_a_ready_are_listed_newest_first() {
+        let mut state = State::default();
+        let channels = [
+            conversation(5, Some(300), "old"),
+            conversation(6, Some(900), "new"),
+            conversation(7, None, "never spoken"),
+        ]
+        .join(",");
+        assert_eq!(state.apply(&direct_ready(&channels)), Change::Session);
+        assert_eq!(direct_ids(&state), [6, 5, 7]);
+        assert_eq!(state.direct_channel(id(6)).unwrap().display_name(), "new");
+        assert!(state.direct_channel(id(99)).is_none());
+        // A new session forgets them, and a state with none shows none.
+        state.apply(&ready("again"));
+        assert_eq!(state.direct(), []);
+    }
+
+    #[test]
+    fn a_new_conversation_is_added_and_a_message_brings_its_conversation_to_the_top() {
+        let mut state = State::default();
+        state.apply(&direct_ready(
+            &[
+                conversation(5, Some(300), "a"),
+                conversation(6, Some(900), "b"),
+            ]
+            .join(","),
+        ));
+        let created = event(&format!(
+            r#"{{"op":0,"s":2,"t":"CHANNEL_CREATE","d":{}}}"#,
+            conversation(8, None, "c")
+        ));
+        assert_eq!(state.apply(&created), Change::Direct(id(8)));
+        assert_eq!(direct_ids(&state), [6, 5, 8]);
+        // The same channel again replaces it rather than doubling it.
+        state.apply(&created);
+        assert_eq!(direct_ids(&state), [6, 5, 8]);
+
+        state.apply(&message(8, 2000, "hello"));
+        assert_eq!(direct_ids(&state), [8, 6, 5]);
+        assert_eq!(
+            state.direct()[0].last_message_id.map(Snowflake::get),
+            Some(2000)
+        );
+        // An older message (history arriving late) does not move it back.
+        state.apply(&message(5, 100, "old news"));
+        assert_eq!(direct_ids(&state), [8, 6, 5]);
+        assert_eq!(
+            state.direct()[2].last_message_id.map(Snowflake::get),
+            Some(300)
+        );
+    }
+
+    #[test]
+    fn a_channel_of_a_server_is_not_a_conversation() {
+        let mut state = State::default();
+        let created = event(
+            r#"{"op":0,"s":2,"t":"CHANNEL_CREATE","d":{"id":"5","type":0,"name":"general"}}"#,
+        );
+        assert_eq!(state.apply(&created), Change::Nothing);
+        assert_eq!(state.direct(), []);
+    }
+
+    #[test]
+    fn conversations_are_bounded() {
+        let mut state = State::default();
+        let many = u64::try_from(MAX_DIRECT).unwrap() + 3;
+        for number in 1..=many {
+            let created = event(&format!(
+                r#"{{"op":0,"s":2,"t":"CHANNEL_CREATE","d":{}}}"#,
+                conversation(number, Some(number), "x")
+            ));
+            state.apply(&created);
+        }
+        assert_eq!(state.direct().len(), MAX_DIRECT);
+        assert_eq!(state.direct()[0].id.get(), many, "the newest are kept");
     }
 }

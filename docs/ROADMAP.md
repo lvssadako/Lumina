@@ -127,13 +127,15 @@ the session tier only behind its opt-in.
 - [x] The session tier's chat connection, read only: once signed in, the
       window opens the gateway (no intents, and still says "lumina" in the
       identify message; the ready of a user's account describes its servers in
-      full), shows the servers, their text channels and live messages, reads
+      full and lists its direct conversations), shows the servers, their text
+      channels, the direct messages (newest first, with unread marks on Home)
+      and live messages, reads
       the newest messages of a channel over REST the first time it is opened,
       and says in words how the connection is going (connecting, lost, refused).
       It ends when the user signs out or turns the tier off. **Never run against
       Discord.** Open: for the servers of a large account Discord may send a
       user's account only the events of servers it asks to follow (a
-      subscription), which is not built; direct messages are not shown
+      subscription), which is not built
       (`lumina-discord::{gateway, rest, State}`, `lumina-net`, `lumina-app::live`)
 - [ ] The session tier's QR code sign-in. Waits for the maintainer: the gateway
       behind it is documented as accepting only the `Origin` of Discord's own
@@ -142,7 +144,7 @@ the session tier only behind its opt-in.
 - [x] What the connection knows, built from events, with a bounded window of
       messages per channel and in total (`State`)
 - [x] Servers and their text channels (session tier; the official tier lists servers only)
-- [ ] Direct messages
+- [x] Direct messages and group conversations (session tier; read only)
 - [ ] Message list that keeps a bounded window of rows (a few hundred to about
       1,000), pages older messages in and drops the far end, and does not rebuild
       on every scroll step ([ADR 0001](adr/0001-ui-framework.md), "What was

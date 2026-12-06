@@ -42,12 +42,14 @@ and nowhere else and does not keep them; what Discord gives back to keep you
 signed in goes to your system's credential store if you left "Keep me signed
 in" on. While you are signed in this way the user bar says "Own account (not
 official)". Once signed in, Lumina opens a connection to Discord's chat as
-you, shows your servers, their text channels and the messages in them, and
+you, shows your servers, their text channels, your direct messages and the
+messages in them, and
 reads the newest messages of a channel when you open it. It only reads: it
 does not send messages, and it answers nothing for you. If the connection is
 lost it tries again and says so; if Discord refuses it, it says so and stops.
-Signing out or turning the tier off ends it. Not there yet: direct messages,
-and the QR code sign-in (ADR 0003, "What is not built, and why"). If Discord
+Signing out or turning the tier off ends it. Direct messages and group
+conversations are listed on Home, newest first. Not there yet: the QR code
+sign-in (ADR 0003, "What is not built, and why"). If Discord
 asks for a captcha, Lumina says it does not solve them and stops. None of this
 has been run against Discord yet.
 

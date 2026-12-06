@@ -117,6 +117,42 @@ pub struct Channel {
     /// Where the channel sits in the list.
     #[serde(default)]
     pub position: i32,
+    /// The people in a direct message, other than the account itself. Empty
+    /// for a channel of a server.
+    #[serde(default)]
+    pub recipients: Vec<User>,
+    /// The newest message of the channel, if Discord says: direct messages are
+    /// listed with the latest conversation first.
+    #[serde(default)]
+    pub last_message_id: Option<Snowflake>,
+}
+
+impl Channel {
+    /// Whether this is a conversation with people rather than a channel of a
+    /// server.
+    #[must_use]
+    pub fn is_direct(&self) -> bool {
+        matches!(
+            self.kind,
+            ChannelKind::DirectMessage | ChannelKind::GroupDirectMessage
+        )
+    }
+
+    /// The name to list the channel under: for a direct message the person's
+    /// name, for a group its name or else the names of its people, for a
+    /// channel of a server its name. Never empty.
+    #[must_use]
+    pub fn display_name(&self) -> String {
+        if let Some(name) = self.name.as_deref().filter(|name| !name.is_empty()) {
+            return name.to_owned();
+        }
+        let people: Vec<&str> = self.recipients.iter().map(User::display_name).collect();
+        if people.is_empty() {
+            "Unnamed conversation".to_owned()
+        } else {
+            people.join(", ")
+        }
+    }
 }
 
 /// A server, as sent when the connection starts.
@@ -432,6 +468,46 @@ impl TryFrom<String> for Timestamp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn channel(json: &str) -> Channel {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn a_direct_message_is_listed_under_the_person_and_a_group_under_its_name_or_people() {
+        let person = channel(
+            r#"{"id":"5","type":1,"last_message_id":"900","recipients":[
+                {"id":"2","username":"mira","global_name":"Mira"}]}"#,
+        );
+        assert!(person.is_direct());
+        assert_eq!(person.display_name(), "Mira");
+        assert_eq!(person.last_message_id.map(Snowflake::get), Some(900));
+
+        let named = channel(
+            r#"{"id":"6","type":3,"name":"Game night","recipients":[
+                {"id":"2","username":"a"},{"id":"3","username":"b"}]}"#,
+        );
+        assert_eq!(named.display_name(), "Game night");
+
+        let unnamed = channel(
+            r#"{"id":"7","type":3,"name":null,"recipients":[
+                {"id":"2","username":"a"},{"id":"3","username":"b","global_name":"Bo"}]}"#,
+        );
+        assert_eq!(unnamed.display_name(), "a, Bo");
+
+        let empty = channel(r#"{"id":"8","type":3,"name":"","recipients":[]}"#);
+        assert_eq!(empty.display_name(), "Unnamed conversation");
+    }
+
+    #[test]
+    fn a_channel_of_a_server_is_not_direct() {
+        let text = channel(r#"{"id":"5","type":0,"name":"general"}"#);
+        assert!(!text.is_direct());
+        assert_eq!(text.display_name(), "general");
+        assert_eq!(text.recipients, Vec::new());
+        assert_eq!(text.last_message_id, None);
+        assert!(!channel(r#"{"id":"5","type":2,"name":"Voice"}"#).is_direct());
+    }
 
     fn at(text: &str) -> i64 {
         text.parse::<Timestamp>()

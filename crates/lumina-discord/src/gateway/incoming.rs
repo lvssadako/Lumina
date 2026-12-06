@@ -5,7 +5,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use super::url::GatewayUrl;
-use crate::model::{Guild, Message, User};
+use crate::model::{Channel, Guild, Message, User};
 use crate::snowflake::Snowflake;
 
 /// The most bytes of one gateway message Lumina reads. A big server's
@@ -61,6 +61,10 @@ pub enum Event {
     GuildCreate(Box<Guild>),
     /// A message was sent in a channel the connection can see.
     MessageCreate(Box<Message>),
+    /// A channel was created, or the account was added to a conversation. Only
+    /// direct messages are of use to Lumina; the event is [`Event::Other`] for
+    /// anything else, and for a channel that is not understood.
+    ChannelCreate(Box<Channel>),
     /// Any other event, by name. Lumina ignores events it has no use for yet.
     Other(String),
 }
@@ -83,7 +87,14 @@ pub struct Ready {
     /// The servers that the ready described in full (name and channels), in the
     /// order it gave them. Empty for a bot.
     pub described: Vec<Guild>,
+    /// The direct messages and group conversations of a user's account, as the
+    /// ready lists them. Empty for a bot. At most [`MAX_DIRECT`]: the newest.
+    pub direct: Vec<Channel>,
 }
+
+/// The most direct conversations kept from a ready: Discord's own client shows
+/// a few hundred at most, and this keeps a hostile or odd answer bounded.
+pub const MAX_DIRECT: usize = 1_000;
 
 /// Why a message could not be understood.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -121,6 +132,8 @@ struct RawReady {
     resume_gateway_url: Option<String>,
     #[serde(default)]
     guilds: Vec<RawReadyGuild>,
+    #[serde(default)]
+    private_channels: Vec<Value>,
 }
 
 /// A server in the ready: described in full, or only named (as a bot's is, and
@@ -174,6 +187,12 @@ pub fn parse(text: &str) -> Result<Incoming, FrameError> {
                 "MESSAGE_CREATE" => Event::MessageCreate(Box::new(
                     serde_json::from_value(raw.d).map_err(|error| malformed(&error))?,
                 )),
+                // Channels come and go all the time and Lumina uses few of
+                // them: one that is not understood is not an error.
+                "CHANNEL_CREATE" => match serde_json::from_value::<Channel>(raw.d) {
+                    Ok(channel) if channel.is_direct() => Event::ChannelCreate(Box::new(channel)),
+                    _ => Event::Other(name),
+                },
                 _ => Event::Other(name),
             };
             Ok(Incoming::Dispatch { sequence, event })
@@ -222,12 +241,24 @@ impl From<RawReady> for Ready {
                 RawReadyGuild::Named(named) => guilds.push(named.id),
             }
         }
+        let mut direct: Vec<Channel> = raw
+            .private_channels
+            .into_iter()
+            .filter_map(|value| serde_json::from_value::<Channel>(value).ok())
+            .filter(Channel::is_direct)
+            .collect();
+        if direct.len() > MAX_DIRECT {
+            // The newest conversations are the ones worth keeping.
+            direct.sort_by_key(|channel| std::cmp::Reverse(channel.last_message_id));
+            direct.truncate(MAX_DIRECT);
+        }
         Self {
             user: raw.user,
             session_id: raw.session_id,
             resume_url,
             guilds,
             described,
+            direct,
         }
     }
 }
@@ -379,6 +410,86 @@ mod tests {
             workshop.channels[2].kind,
             crate::model::ChannelKind::Other(99)
         );
+    }
+
+    #[test]
+    fn a_users_ready_lists_its_direct_conversations_and_nothing_else_private() {
+        let text = r#"{"op":0,"s":1,"t":"READY","d":{
+            "user":{"id":"7","username":"me"},"session_id":"s","guilds":[],
+            "private_channels":[
+              {"id":"5","type":1,"last_message_id":"900",
+               "recipients":[{"id":"2","username":"mira"}]},
+              {"id":"6","type":3,"name":"Game night","recipients":[]},
+              {"id":"9","type":0,"name":"not a conversation"},
+              {"id":"nonsense","type":1},
+              "text"]}}"#;
+        let Ok(Incoming::Dispatch {
+            event: Event::Ready(ready),
+            ..
+        }) = parse(text)
+        else {
+            panic!("not ready");
+        };
+        let ids: Vec<u64> = ready.direct.iter().map(|c| c.id.get()).collect();
+        assert_eq!(ids, [5, 6]);
+        assert_eq!(ready.direct[0].display_name(), "mira");
+    }
+
+    #[test]
+    fn too_many_conversations_in_a_ready_keep_the_newest() {
+        let items: Vec<String> = (1..=u64::try_from(MAX_DIRECT).unwrap() + 5)
+            .map(|n| format!(r#"{{"id":"{n}","type":1,"last_message_id":"{n}"}}"#))
+            .collect();
+        let text = format!(
+            r#"{{"op":0,"s":1,"t":"READY","d":{{"user":{{"id":"7","username":"me"}},
+                "session_id":"s","guilds":[],"private_channels":[{}]}}}}"#,
+            items.join(",")
+        );
+        let Ok(Incoming::Dispatch {
+            event: Event::Ready(ready),
+            ..
+        }) = parse(&text)
+        else {
+            panic!("not ready");
+        };
+        assert_eq!(ready.direct.len(), MAX_DIRECT);
+        let newest = ready.direct.iter().map(|c| c.id.get()).max();
+        let oldest = ready.direct.iter().map(|c| c.id.get()).min();
+        assert_eq!(newest, Some(u64::try_from(MAX_DIRECT).unwrap() + 5));
+        assert_eq!(oldest, Some(6));
+    }
+
+    #[test]
+    fn a_new_conversation_is_an_event_and_other_channels_are_not() {
+        let dispatch = |data: &str| {
+            parse(&format!(
+                r#"{{"op":0,"s":2,"t":"CHANNEL_CREATE","d":{data}}}"#
+            ))
+        };
+        assert!(matches!(
+            dispatch(r#"{"id":"5","type":1,"recipients":[{"id":"2","username":"mira"}]}"#),
+            Ok(Incoming::Dispatch {
+                event: Event::ChannelCreate(_),
+                ..
+            })
+        ));
+        for other in [
+            r#"{"id":"5","type":0,"name":"general","guild_id":"1"}"#,
+            r#"{"id":"5","type":2,"name":"Voice"}"#,
+            r#"{"type":1}"#,
+            "null",
+        ] {
+            assert!(
+                matches!(
+                    dispatch(other),
+                    Ok(Incoming::Dispatch {
+                        event: Event::Other(_),
+                        ..
+                    })
+                ),
+                "{other}"
+            );
+        }
     }
 
     #[test]

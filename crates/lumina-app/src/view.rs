@@ -61,11 +61,12 @@ fn rail(app: &App) -> Element<'_, Message> {
     let look = app.look();
     let page = app.shell().page();
 
+    let (home_unread, home_mentions) = app.shell().home_unread();
     let home = rail_entry(
         "L",
         page == Page::Home,
-        false,
-        0,
+        home_unread,
+        home_mentions,
         Message::Open(Page::Home),
         app,
     );
@@ -194,19 +195,7 @@ fn mentions_label(mentions: u32) -> String {
 fn sidebar(app: &App) -> Element<'_, Message> {
     let look = app.look();
     let (title, body) = match app.shell().page() {
-        Page::Home => (
-            "Direct messages".to_owned(),
-            note(
-                if is_own(app) {
-                    "Direct messages are not shown yet."
-                } else if app.is_signed_in() {
-                    "Direct messages are not available with this sign-in."
-                } else {
-                    "No conversations in the preview."
-                },
-                app,
-            ),
-        ),
+        Page::Home => ("Direct messages".to_owned(), direct_list(app)),
         Page::Server(id) => (
             app.shell()
                 .server(id)
@@ -228,6 +217,74 @@ fn sidebar(app: &App) -> Element<'_, Message> {
     .width(SIDEBAR_WIDTH)
     .height(Length::Fill)
     .style(move |_| look.surface(Surface::Sidebar))
+    .into()
+}
+
+/// The direct conversations, one button each, newest first; or why there are none.
+fn direct_list(app: &App) -> Element<'_, Message> {
+    let look = app.look();
+    let shell = app.shell();
+    if shell.direct().is_empty() {
+        return note(
+            if is_own(app) {
+                if app.live_status().is_online() {
+                    "You have no direct messages."
+                } else {
+                    "Direct messages appear when Lumina is connected to Discord's chat."
+                }
+            } else if app.is_signed_in() {
+                "Direct messages are not available with this sign-in."
+            } else {
+                "No conversations in the preview."
+            },
+            app,
+        );
+    }
+    let open = shell.home_channel();
+    let entries = column(shell.direct().iter().map(|entry| {
+        let selected = Some(entry.id) == open;
+        let unread = shell.is_unread(entry.id);
+        let name = text(entry.name.as_str())
+            .size(14)
+            .font(if unread && !selected {
+                bold()
+            } else {
+                Font::DEFAULT
+            });
+        let dot: Element<'_, Message> = if unread {
+            container(space())
+                .width(8)
+                .height(8)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(look.accent())),
+                    border: Border {
+                        radius: Radius::new(4.0),
+                        ..Border::default()
+                    },
+                    ..container::Style::default()
+                })
+                .into()
+        } else {
+            space().into()
+        };
+        button(
+            row![name, space().width(Length::Fill), dot]
+                .align_y(Alignment::Center)
+                .spacing(8),
+        )
+        .width(Length::Fill)
+        .padding(Padding::from([7.0, 12.0]))
+        .on_press(Message::OpenDirect(entry.id))
+        .style(move |_theme, status| look.control(Control::Row { selected }, status))
+        .into()
+    }))
+    .spacing(2);
+    column![
+        scrollable(entries).height(Length::Fill),
+        connection_note(app)
+    ]
+    .spacing(10)
+    .padding(Padding::from([0.0, 8.0]))
     .into()
 }
 
@@ -462,7 +519,9 @@ fn main_area(app: &App) -> Element<'_, Message> {
     let shell = app.shell();
 
     let title = match shell.page() {
-        Page::Home => "Home".to_owned(),
+        Page::Home => shell
+            .home_channel_name()
+            .map_or_else(|| "Home".to_owned(), |name| format!("@ {name}")),
         Page::Server(id) => shell.server(id).map_or_else(
             || "Unknown server".to_owned(),
             |s| match shell.channel_name(id) {
@@ -512,6 +571,9 @@ fn main_area(app: &App) -> Element<'_, Message> {
     }
 
     let page: Element<'_, Message> = match shell.page() {
+        Page::Home if is_own(app) && shell.home_channel().is_some() => {
+            conversation(app, shell.home_channel())
+        }
         Page::Home => home_page(app),
         Page::Server(id) => shell.server(id).map_or_else(
             || note("This server is not in the list.", app),
@@ -546,8 +608,8 @@ fn home_page(app: &App) -> Element<'_, Message> {
                 .size(15),
             text(
                 "Lumina shows who you are, which servers you are in and, through the \
-                 connection to Discord's chat, their channels and messages. It only \
-                 reads: it does not send messages, and direct messages are not shown yet."
+                 connection to Discord's chat, their channels, your direct messages and \
+                 the messages in them. It only reads: it does not send messages."
             )
             .size(14)
             .color(look.muted()),
@@ -646,8 +708,14 @@ fn server_page<'a>(app: &'a App, server: &'a Server) -> Element<'a, Message> {
     if app.is_signed_in() && (!own || app.shell().channel(server.id).is_none()) {
         return official_server_page(app, server);
     }
+    conversation(app, app.shell().channel(server.id))
+}
+
+/// The messages of the channel `open`, under a line that says whose they are, with
+/// the field to write in (which cannot send yet) below.
+fn conversation(app: &App, open: Option<ChannelId>) -> Element<'_, Message> {
+    let own = is_own(app);
     let look = app.look();
-    let open = app.shell().channel(server.id);
     let channel = open.and_then(channel_id);
 
     let notice = container(

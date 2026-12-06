@@ -278,6 +278,8 @@ pub(crate) enum Message {
     History(u64, ChannelId, Result<Vec<Chat>, String>),
     /// The user asked to try again to read the messages of the channel open.
     HistoryRetry,
+    /// A direct conversation was chosen in the sidebar of Home.
+    OpenDirect(ChannelId),
     /// A key was pressed that means something.
     Shortcut(Shortcut),
 }
@@ -427,6 +429,7 @@ impl App {
             Message::Live(run, report) => self.live_report(run, report),
             Message::History(run, channel, result) => self.history_arrived(run, channel, result),
             Message::HistoryRetry => self.history_retry(),
+            Message::OpenDirect(channel) => self.open_direct(channel),
             Message::Shortcut(shortcut) => return self.run_shortcut(shortcut),
             Message::FileDropped(file) => {
                 let _ = self.shell.open(Page::Settings);
@@ -819,10 +822,7 @@ impl App {
         if !self.own.is_signed_in() || !self.live.status().is_online() {
             return None;
         }
-        let Page::Server(server) = self.shell.page() else {
-            return None;
-        };
-        let channel = self.shell.channel(server)?;
+        let channel = self.open_channel_now()?;
         let id = Snowflake::new(channel.0)?;
         let token = self.own.token()?.clone();
         if !self.asked.insert(channel) {
@@ -833,6 +833,16 @@ impl App {
             Task::future(own_account::history(token, id))
                 .map(move |result| Message::History(run, channel, result)),
         )
+    }
+
+    /// The channel on screen, if the page shows one: the one open in the server,
+    /// or the conversation open on Home.
+    fn open_channel_now(&self) -> Option<ChannelId> {
+        match self.shell.page() {
+            Page::Server(server) => self.shell.channel(server),
+            Page::Home => self.shell.home_channel(),
+            Page::Settings => None,
+        }
     }
 
     /// Takes in the history of a channel.
@@ -856,9 +866,7 @@ impl App {
 
     /// The user asked to read the messages of the channel open again.
     fn history_retry(&mut self) {
-        if let Page::Server(server) = self.shell.page()
-            && let Some(channel) = self.shell.channel(server)
-        {
+        if let Some(channel) = self.open_channel_now() {
             self.asked.remove(&channel);
             self.history_problem = None;
         }
@@ -868,13 +876,21 @@ impl App {
     fn gateway_event(&mut self, event: &GatewayEvent) {
         match self.data.apply(event) {
             Change::Session | Change::Guild(_) => self.shell.sync(&self.data),
+            Change::Direct(_) => self.shell.sync_direct(&self.data),
             Change::Messages(channel) => {
+                // A message in a conversation moves it to the top of the list.
+                let direct = self.data.direct_channel(channel).is_some();
+                if direct {
+                    self.shell.sync_direct(&self.data);
+                }
                 if let GatewayEvent::MessageCreate(message) = event {
                     let me = self.data.me();
                     // What the user wrote themselves, from another device, is
                     // not news to them.
                     let by_you = me.is_some_and(|me| me.id == message.author.id);
-                    let mentions_you = me.is_some_and(|me| message.mentions(me.id));
+                    // Everything said to you in a direct conversation is for
+                    // you, as Discord counts it.
+                    let mentions_you = direct || me.is_some_and(|me| message.mentions(me.id));
                     if !by_you {
                         self.shell
                             .note_message(ChannelId(channel.get()), mentions_you);
@@ -882,6 +898,16 @@ impl App {
                 }
             }
             Change::Nothing => {}
+        }
+    }
+
+    /// Opens the direct conversation `channel`, and Home with it.
+    fn open_direct(&mut self, channel: ChannelId) {
+        match self.shell.select_direct(channel) {
+            Ok(()) => {
+                let _ = self.shell.open(Page::Home);
+            }
+            Err(error) => tracing::warn!(%error, "ignoring a request to open a conversation"),
         }
     }
 
@@ -3126,7 +3152,12 @@ danger = "#ff0000"
                      {"id":"11","type":0,"name":"general","position":0},
                      {"id":"12","type":0,"name":"plans","position":1},
                      {"id":"13","type":2,"name":"Voice","position":2}]},
-                  {"id":"8","name":"Garden","channels":[]}]}}"#,
+                  {"id":"8","name":"Garden","channels":[]}],
+                "private_channels":[
+                  {"id":"502","type":3,"name":"Game night","last_message_id":"100",
+                   "recipients":[{"id":"9","username":"mira"},{"id":"10","username":"bo"}]},
+                  {"id":"501","type":1,"last_message_id":"900",
+                   "recipients":[{"id":"9","username":"mira","global_name":"Mira"}]}]}}"#,
         )
     }
 
@@ -3313,6 +3344,104 @@ danger = "#ff0000"
         assert!(app.history_wanted().is_some());
         let _ = app.update(Message::HistoryRetry);
         assert!(app.asked.contains(&ChannelId(11)), "asked again at once");
+    }
+
+    fn direct_message(channel: u64, number: u64, author: u64) -> GatewayEvent {
+        from_gateway(&format!(
+            r#"{{"op":0,"s":7,"t":"MESSAGE_CREATE","d":{{"id":"{number}","channel_id":"{channel}",
+                "author":{{"id":"{author}","username":"mira"}},"content":"psst",
+                "timestamp":"2026-12-06T10:29:00+00:00"}}}}"#
+        ))
+    }
+
+    #[test]
+    fn the_direct_conversations_are_listed_newest_first_and_opened_on_home() {
+        let mut app = own_online_app();
+        let names: Vec<&str> = app
+            .shell()
+            .direct()
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["Mira", "Game night"]);
+        let _ = app.update(Message::Open(Page::Home));
+        assert_eq!(
+            app.shell().home_channel(),
+            None,
+            "none is chosen for the user"
+        );
+        drop(crate::view::view(&app));
+
+        let _ = app.update(Message::OpenDirect(ChannelId(501)));
+        assert_eq!(app.shell().page(), Page::Home);
+        assert_eq!(app.shell().home_channel(), Some(ChannelId(501)));
+        assert_eq!(app.shell().home_channel_name(), Some("Mira"));
+        assert!(
+            app.asked.contains(&ChannelId(501)),
+            "its history was asked for"
+        );
+        let run = app.live.run();
+        let _ = app.update(Message::History(
+            run,
+            ChannelId(501),
+            Ok(vec![history_entry(501, 800, 9)]),
+        ));
+        assert_eq!(app.data().messages(Snowflake::new(501).unwrap()).count(), 1);
+        drop(crate::view::view(&app));
+
+        // A conversation that is not listed cannot be opened.
+        let _ = app.update(Message::OpenDirect(ChannelId(999)));
+        assert_eq!(app.shell().home_channel(), Some(ChannelId(501)));
+    }
+
+    #[test]
+    fn a_message_in_a_conversation_is_unread_for_the_home_button_and_moves_it_up() {
+        let mut app = own_online_app();
+        let run = app.live.run();
+        let _ = app.update(Message::Open(Page::Home));
+        assert_eq!(app.shell().home_unread(), (false, 0));
+        let said = |app: &mut App, number, author| {
+            let _ = app.update(Message::Live(
+                run,
+                live::Report::Event(direct_message(502, number, author)),
+            ));
+        };
+        // Said by someone else, in a conversation that is not open.
+        said(&mut app, 1000, 9);
+        assert!(app.shell().is_unread(ChannelId(502)));
+        assert_eq!(app.shell().home_unread(), (true, 1), "counts as a mention");
+        assert_eq!(
+            app.shell().direct()[0].name,
+            "Game night",
+            "moved to the top"
+        );
+        // Written by the user themselves elsewhere: not news.
+        said(&mut app, 1001, 42);
+        assert_eq!(app.shell().home_unread(), (true, 1));
+        // Opening it reads it.
+        let _ = app.update(Message::OpenDirect(ChannelId(502)));
+        assert_eq!(app.shell().home_unread(), (false, 0));
+        // A message in the conversation that is open is not unread either.
+        said(&mut app, 1002, 9);
+        assert!(!app.shell().is_unread(ChannelId(502)));
+        drop(crate::view::view(&app));
+    }
+
+    #[test]
+    fn a_new_conversation_appears_and_signing_out_forgets_them_all() {
+        let mut app = own_online_app();
+        let run = app.live.run();
+        let created = from_gateway(
+            r#"{"op":0,"s":8,"t":"CHANNEL_CREATE","d":{"id":"503","type":1,
+                "recipients":[{"id":"11","username":"zed"}]}}"#,
+        );
+        let _ = app.update(Message::Live(run, live::Report::Event(created)));
+        assert_eq!(app.shell().direct().len(), 3);
+        let _ = app.update(Message::OpenDirect(ChannelId(503)));
+        let _ = app.update(Message::OwnSignedOut);
+        assert_eq!(app.shell().direct(), []);
+        assert_eq!(app.shell().home_channel(), None);
+        assert_eq!(app.shell().home_unread(), (false, 0));
     }
 
     #[test]
