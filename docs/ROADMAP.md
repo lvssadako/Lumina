@@ -84,6 +84,7 @@ the session tier only behind its opt-in.
 - [ ] Sign-in, and the credential store backed by the operating system's
       (official tier first)
 - [ ] Gateway connection: the WebSocket that drives `Link`, with backoff
+- [x] REST rate-limit bookkeeping without I/O (`RateLimiter`)
 - [ ] Servers, channels and direct messages
 - [ ] Message list with virtualised scrolling, markdown, embeds and attachments
 
