@@ -1,10 +1,11 @@
 //! Discord connectivity layer for Lumina.
 //!
-//! **Status: no network code yet.** So far there is the credential type and the
-//! rules for which kind of access is in force. The access model is decided in
-//! `docs/adr/0003-discord-access-model.md` (official APIs by default, signing in
-//! as the user's own account only as a labelled opt-in); read it before adding
-//! any network code here.
+//! **Status: no sockets here, and nothing has been run against Discord yet.**
+//! The access model is decided in `docs/adr/0003-discord-access-model.md`
+//! (official APIs by default, signing in as the user's own account only as a
+//! labelled opt-in); read it before adding anything that talks to Discord. The
+//! code that touches the network is in the `lumina-net` crate, so that this one
+//! is tested without one.
 //!
 //! # What exists
 //!
@@ -13,6 +14,9 @@
 //!   must read before the riskier one, and the record that they accepted it.
 //! - [`gateway`]: the gateway protocol as a state machine ([`Link`]) over plain
 //!   text messages, with no socket and no clock, so it is tested offline.
+//! - [`connection`]: the loop that keeps a [`Link`] alive over any socket
+//!   (heartbeats, reconnecting, backing off), with the socket, the clock and the
+//!   dice passed in.
 //! - [`CredentialStore`] and [`MemoryStore`]: where a [`Token`] is kept between
 //!   runs. The store backed by the operating system lives in the application.
 //! - [`State`]: the account, the servers and a bounded window of recent messages
@@ -25,7 +29,6 @@
 //!
 //! # Planned scope
 //!
-//! - Gateway connection (WebSocket): heartbeat, resume, reconnect, events.
 //! - REST client: rate-limit aware, typed requests and responses.
 //! - Voice and video transport (much later).
 //!
@@ -38,6 +41,7 @@
 //! - Keep the crate UI-free so it can be tested without a window.
 
 mod access;
+pub mod connection;
 mod credentials;
 pub mod gateway;
 mod model;

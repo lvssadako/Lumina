@@ -84,7 +84,10 @@ the session tier only behind its opt-in.
       store for "do not remember me" and tests (`lumina-discord`)
 - [ ] Sign-in, and the credential store backed by the operating system's
       (official tier first)
-- [ ] Gateway connection: the WebSocket that drives `Link`, with backoff
+- [x] Gateway connection: the loop that drives `Link` over a socket, with
+      capped backoff (`lumina-discord::connection`), and the WebSocket transport
+      (`lumina-net`), tested on the loopback address. Not yet run against
+      Discord, and not yet started from the window
 - [x] REST rate-limit bookkeeping without I/O (`RateLimiter`)
 - [x] What the connection knows, built from events, with a bounded window of
       messages per channel and in total (`State`)

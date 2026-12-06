@@ -38,11 +38,15 @@ crates/lumina-theme     theme.toml format, Color (WCAG contrast), validation,
                         theme folder loader, wallpaper decoding, palette extraction,
                         `Backdrop` (blurred, dimmed wallpaper pixels)
 crates/lumina-plugin    plugin.toml format, Permission model
-crates/lumina-discord   Discord layer, no network code yet: redacting `Token`, access tiers
+crates/lumina-discord   Discord layer, no sockets: redacting `Token`, access tiers
                         and consent (`Access`, `Consent`, `NOTICE`), `Snowflake`, the
                         plain-data model (`User`, `Guild`, `Channel`, `Message`),
-                        the gateway protocol as an I/O-free state machine (`gateway`)
-                        and `State`, the bounded read model the window will show
+                        the gateway protocol as an I/O-free state machine (`gateway`),
+                        the loop that keeps it alive over a `Socket` trait
+                        (`connection`) and `State`, the bounded read model the
+                        window shows
+crates/lumina-net       the network: the gateway WebSocket (tungstenite + rustls),
+                        the only crate with sockets and TLS
 crates/lumina-app       binary `lumina`; the only crate that knows iced: window state
                         (`app`, `shell`, made-up `preview` session fed in as gateway events, `when`
                         for message times), styles from a
@@ -62,7 +66,8 @@ Dependency rules (details in ARCHITECTURE.md):
 - `lumina-core` depends on no workspace crate.
 - `lumina-theme` and `lumina-plugin` depend only on `lumina-core`, never on each
   other or on `lumina-discord`.
-- `lumina-discord` depends on no UI, theme or plugin code.
+- `lumina-discord` depends on no UI, theme or plugin code, and on no socket or
+  TLS library: those live in `lumina-net`, which depends on `lumina-discord`.
 - GUI-toolkit code (iced) lives only in `lumina-app` (or a UI crate it depends on).
 - No dependency cycles. Shared types go down into `lumina-core`.
 

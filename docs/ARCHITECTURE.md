@@ -14,23 +14,27 @@ graph TD
     theme[lumina-theme]
     plugin[lumina-plugin]
     discord[lumina-discord]
+    net[lumina-net]
     core[lumina-core]
 
     app --> theme
     app --> plugin
     app --> discord
+    app --> net
     app --> core
+    net --> discord
     theme --> core
     plugin --> core
 ```
 
 This is the **target** graph. Today `lumina-app` depends on `lumina-core`,
 `lumina-theme`, `lumina-discord` and the [iced](adr/0001-ui-framework.md)
-toolkit; the edge to `lumina-plugin` is added when the plugin runtime is.
+toolkit; the edges to `lumina-net` and `lumina-plugin` are added when the
+connection is wired into the window and when the plugin runtime exists.
 
 `lumina-discord` has no dependency on the other library crates. It is shown
-connected to the app only, on purpose: the Discord layer must stay usable and
-testable without a window, a theme or a plugin.
+connected to the app and to `lumina-net` only, on purpose: the Discord layer
+must stay usable and testable without a window, a theme, a plugin or a socket.
 
 ## Crates
 
@@ -39,7 +43,8 @@ testable without a window, a theme or a plugin.
 | `lumina-core` | Types shared by several crates: `ExtensionId` (validated kebab-case identifier) and `is_safe_relative_path` (path-traversal guard). Kept tiny on purpose. | Implemented |
 | `lumina-theme` | The `theme.toml` format: `Theme`, `Palette`, `Color` (with WCAG contrast maths), wallpaper and effects. Parses and validates, loads theme folders from disk (`scan_themes`, `ThemeCatalog`, `ThemeReloader`), turns a wallpaper into a theme (`import_wallpaper`), decodes wallpaper images (untrusted input, with hard limits), derives a palette from their pixels (`extract_palette`) and prepares the wallpaper as a blurred, dimmed `Backdrop` of plain pixels; does not draw. | Implemented |
 | `lumina-plugin` | The `plugin.toml` format and the `Permission` model. Parses and validates; does not run plugins. | Implemented |
-| `lumina-discord` | Gateway, REST and (later) voice, in the two tiers of [ADR 0003](adr/0003-discord-access-model.md). Today no network code: the redacting `Token` type, `Access` (official by default, session only as an opt-in), the notice the user must read first (`NOTICE`), the `Consent` record of having accepted it, `Snowflake` ids, `State` (the account, the servers and a bounded window of recent messages per channel, folded from gateway events: what the window reads), `RateLimiter` (how long to wait before a REST request, from the rate-limit headers, with no clock of its own), the `CredentialStore` trait with an in-memory `MemoryStore` (the store backed by the operating system belongs in the application), plain data for accounts, servers, channels and messages read from untrusted JSON (`User`, `Guild`, `Channel`, `Message`, `Timestamp`), and the gateway protocol as a state machine over plain text with no socket and no clock (`gateway::Link`: hello, identify, heartbeats, resume, close codes; messages are size-capped and the resume address must be a host of `discord.gg`). | Partial |
+| `lumina-discord` | Gateway, REST and (later) voice, in the two tiers of [ADR 0003](adr/0003-discord-access-model.md). Today no sockets: the redacting `Token` type, `Access` (official by default, session only as an opt-in), the notice the user must read first (`NOTICE`), the `Consent` record of having accepted it, `Snowflake` ids, `State` (the account, the servers and a bounded window of recent messages per channel, folded from gateway events: what the window reads), `RateLimiter` (how long to wait before a REST request, from the rate-limit headers, with no clock of its own), the `CredentialStore` trait with an in-memory `MemoryStore` (the store backed by the operating system belongs in the application), plain data for accounts, servers, channels and messages read from untrusted JSON (`User`, `Guild`, `Channel`, `Message`, `Timestamp`), and the gateway protocol as a state machine over plain text with no socket and no clock (`gateway::Link`: hello, identify, heartbeats, resume, close codes; messages are size-capped and the resume address must be a host of `discord.gg`), and the loop that keeps a `Link` alive over any `Socket` (`connection::run`: opens a connection through a `Connector`, feeds and answers the link, reconnects with a capped, jittered `Backoff`, stops on request or when Discord refuses for good), tested with a scripted socket and a clock that jumps. | Partial |
+| `lumina-net` | The code that touches the network, apart from `lumina-discord` so that the Discord layer stays testable without sockets: `WebSocketConnector` and `WebSocket`, the gateway transport (tungstenite over rustls with the bundled Mozilla roots, a time limit on every wait, messages capped at the protocol's limit). Only ever connects to a `GatewayUrl`. REST over HTTPS will join it. Tested against a WebSocket server on the loopback address; never run against Discord yet. | Partial |
 | `lumina-app` | The `lumina` binary and the only crate that knows iced. It works out where the user's files live (`paths`), remembers the chosen theme (`settings`), turns a dropped wallpaper into a theme (`import`), applies edits to the theme in use (`watch`, `ThemeReloader`), maps keys to actions (`keys`), loads the built-in and user themes into a `ThemeCatalog` (`themes`), keeps the state of the window as plain data (`app`, `shell`) next to a `lumina_discord::State` that the window reads its servers, channels and messages from, fills that state with a made-up session sent as gateway events (`preview`), formats message times (`when`), turns a `Palette` and `Effects` into iced styles (`look`) and draws the window (`view`). The shell runs on **made-up preview data** until the Discord layer exists ([ADR 0003](adr/0003-discord-access-model.md)). Will wire in Discord and host the plugin runtime. | Partial |
 
 ## Dependency rules
@@ -47,7 +52,9 @@ testable without a window, a theme or a plugin.
 1. `lumina-core` depends on no other workspace crate.
 2. `lumina-theme` and `lumina-plugin` depend only on `lumina-core`. They never
    depend on each other or on `lumina-discord`.
-3. `lumina-discord` depends on no UI, theme or plugin code.
+3. `lumina-discord` depends on no UI, theme or plugin code, and on no socket or
+   TLS library. `lumina-net` may depend on `lumina-discord` and on network
+   libraries, never on UI, theme or plugin code.
 4. Only `lumina-app` (or a future `lumina-ui` crate it depends on) may depend on
    a GUI toolkit. Every other crate stays free of rendering code so that it can
    be unit-tested headlessly.

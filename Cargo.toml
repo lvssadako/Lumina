@@ -26,12 +26,18 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # fallback, `x11` and `wayland` are the Linux window backends, `image` draws
 # wallpapers, and `thread-pool` provides the executor for async tasks.
 iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "x11", "wayland", "image", "thread-pool"] }
+# The gateway WebSocket (`lumina-net`). TLS is `rustls` with the `ring` provider
+# (no C toolchain beyond what `ring` itself needs) and the bundled Mozilla roots,
+# so the set of authorities Lumina trusts is the same on every system.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 toml = "1"
 tracing = "0.1"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+webpki-roots = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [workspace.lints.rust]
