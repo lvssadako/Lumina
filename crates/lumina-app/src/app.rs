@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use iced::{Event, Subscription, Task, event, widget::image, window};
+use iced::{Event, Subscription, Task, event, keyboard, widget::image, window};
 use lumina_core::ExtensionId;
 use lumina_theme::{
     Backdrop, Color, Effects, InstalledTheme, Palette, Reload, Scheme, ThemeCatalog, ThemeReloader,
@@ -10,6 +10,7 @@ use lumina_theme::{
 
 use crate::{
     import::{ImportForm, Request},
+    keys::{self, Shortcut, Step},
     look::Look,
     paths,
     settings::Settings,
@@ -161,6 +162,8 @@ pub(crate) enum Message {
     FileDropped(PathBuf),
     /// Time to look at the folder of the theme in use.
     CheckTheme,
+    /// A key was pressed that means something.
+    Shortcut(Shortcut),
 }
 
 impl App {
@@ -245,6 +248,7 @@ impl App {
             Message::ImportSubmitted => return self.start_import(),
             Message::Imported(result) => return self.finish_import(result),
             Message::CheckTheme => return self.check_theme(),
+            Message::Shortcut(shortcut) => return self.run_shortcut(shortcut),
             Message::FileDropped(file) => {
                 let _ = self.shell.open(Page::Settings);
                 self.import.drop_file(&file);
@@ -254,19 +258,62 @@ impl App {
     }
 
     /// What the window listens to besides its own widgets: files dropped on it,
-    /// and, while the theme in use is one of the user's, a clock to notice when
+    /// shortcut keys and, while the theme in use is one of the user's, a clock to notice when
     /// they edit it.
     pub(crate) fn subscription(&self) -> Subscription<Message> {
-        let drops = event::listen_with(|event, _status, _window| match event {
-            Event::Window(window::Event::FileDropped(file)) => Some(Message::FileDropped(file)),
-            _ => None,
-        });
+        let input = event::listen_with(|event, status, _window| input_event(event, status));
         if self.reloader.is_some() {
             let clock = Subscription::run(watch::theme_ticks).map(|()| Message::CheckTheme);
-            Subscription::batch([drops, clock])
+            Subscription::batch([input, clock])
         } else {
-            drops
+            input
         }
+    }
+
+    /// Does what a shortcut key asks for.
+    fn run_shortcut(&mut self, shortcut: Shortcut) -> Task<Message> {
+        let page = match shortcut {
+            Shortcut::Back => {
+                self.shell.back();
+                return Task::none();
+            }
+            Shortcut::Forward => {
+                self.shell.forward();
+                return Task::none();
+            }
+            Shortcut::Home => Page::Home,
+            Shortcut::Settings => Page::Settings,
+            Shortcut::Server(place) => match self.shell.servers().get(place) {
+                Some(server) => Page::Server(server.id),
+                None => return Task::none(),
+            },
+            Shortcut::AdjacentServer(step) => self.shell.adjacent(step),
+            Shortcut::Theme(step) => return self.step_theme(step),
+            Shortcut::Focus(Step::Next) => return iced::widget::operation::focus_next(),
+            Shortcut::Focus(Step::Previous) => return iced::widget::operation::focus_previous(),
+        };
+        let _ = self.shell.open(page);
+        Task::none()
+    }
+
+    /// Switches to the theme after or before the current one in the list,
+    /// going round at the ends.
+    fn step_theme(&mut self, step: Step) -> Task<Message> {
+        let themes = self.catalog.themes();
+        let here = self
+            .active
+            .as_ref()
+            .and_then(|id| themes.iter().position(|t| t.theme().meta.id == *id));
+        let count = themes.len();
+        let there = match (here, step) {
+            (_, _) if count == 0 => return Task::none(),
+            (None, Step::Next) => 0,
+            (None, Step::Previous) => count - 1,
+            (Some(index), Step::Next) => (index + 1) % count,
+            (Some(index), Step::Previous) => (index + count - 1) % count,
+        };
+        let id = themes[there].theme().meta.id.clone();
+        self.select_theme(&id)
     }
 
     fn start_import(&mut self) -> Task<Message> {
@@ -474,6 +521,21 @@ impl App {
     /// Where the user's themes are looked for, for the Settings page.
     pub(crate) fn user_dir(&self) -> Option<&Path> {
         self.user_dir.as_deref()
+    }
+}
+
+/// What an event from the window means to the application, if anything: a file
+/// dropped on it, or a shortcut key that no widget has already used (typing in a
+/// text field, say, is not a shortcut).
+fn input_event(event: Event, status: event::Status) -> Option<Message> {
+    match event {
+        Event::Window(window::Event::FileDropped(file)) => Some(Message::FileDropped(file)),
+        Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if status == event::Status::Ignored =>
+        {
+            keys::shortcut(&key, modifiers).map(Message::Shortcut)
+        }
+        _ => None,
     }
 }
 
@@ -1046,6 +1108,166 @@ danger = "#ff0000"
 
         let _ = app.update(Message::SelectTheme(id("argent")));
         assert_eq!(app.reload_error(), None);
+    }
+
+    #[test]
+    fn shortcuts_navigate_like_the_buttons() {
+        let mut app = app();
+        let first = app.shell().servers()[0].id;
+        let second = app.shell().servers()[1].id;
+        let press = |app: &mut App, shortcut| {
+            let task = app.update(Message::Shortcut(shortcut));
+            assert_eq!(task.units(), 0, "{shortcut:?} needs no background work");
+        };
+
+        press(&mut app, Shortcut::Server(1));
+        assert_eq!(app.shell().page(), Page::Server(second));
+        press(&mut app, Shortcut::Server(0));
+        assert_eq!(app.shell().page(), Page::Server(first));
+        press(&mut app, Shortcut::Back);
+        assert_eq!(app.shell().page(), Page::Server(second));
+        press(&mut app, Shortcut::Forward);
+        assert_eq!(app.shell().page(), Page::Server(first));
+        press(&mut app, Shortcut::Settings);
+        assert_eq!(app.shell().page(), Page::Settings);
+        press(&mut app, Shortcut::Home);
+        assert_eq!(app.shell().page(), Page::Home);
+        press(&mut app, Shortcut::AdjacentServer(Step::Next));
+        assert_eq!(app.shell().page(), Page::Server(first));
+        press(&mut app, Shortcut::AdjacentServer(Step::Previous));
+        assert_eq!(app.shell().page(), Page::Home);
+
+        // A place with no server behind it does nothing.
+        press(&mut app, Shortcut::Server(8));
+        press(&mut app, Shortcut::Server(usize::MAX));
+        assert_eq!(app.shell().page(), Page::Home);
+        // Nothing to go back to is not an error either.
+        let mut fresh = self::app();
+        press(&mut fresh, Shortcut::Back);
+        press(&mut fresh, Shortcut::Forward);
+        assert_eq!(fresh.shell().page(), Page::Home);
+    }
+
+    fn key_press(key: keyboard::Key, modifiers: keyboard::Modifiers) -> Event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    }
+
+    #[test]
+    fn only_keys_no_widget_used_are_shortcuts_but_drops_always_count() {
+        let settings_key = || {
+            key_press(
+                keyboard::Key::Character(",".into()),
+                keyboard::Modifiers::COMMAND,
+            )
+        };
+        assert!(matches!(
+            input_event(settings_key(), event::Status::Ignored),
+            Some(Message::Shortcut(Shortcut::Settings))
+        ));
+        // A text field already used this key press.
+        assert!(input_event(settings_key(), event::Status::Captured).is_none());
+
+        let dropped = || Event::Window(window::Event::FileDropped(PathBuf::from("/a/b.png")));
+        assert!(matches!(
+            input_event(dropped(), event::Status::Captured),
+            Some(Message::FileDropped(_))
+        ));
+
+        // Plain typing and unrelated events mean nothing.
+        let typing = key_press(
+            keyboard::Key::Character("a".into()),
+            keyboard::Modifiers::empty(),
+        );
+        assert!(input_event(typing, event::Status::Ignored).is_none());
+        assert!(
+            input_event(
+                Event::Window(window::Event::Focused),
+                event::Status::Ignored
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn theme_shortcuts_go_round_the_list() {
+        let mut app = app();
+        let order: Vec<ExtensionId> = app
+            .catalog()
+            .themes()
+            .iter()
+            .map(|t| t.theme().meta.id.clone())
+            .collect();
+        let start = order.iter().position(|i| *i == id("nocturne")).unwrap();
+        assert_eq!(app.active(), Some(&order[start]));
+
+        let task = app.update(Message::Shortcut(Shortcut::Theme(Step::Next)));
+        assert_eq!(task.units(), 1, "the new theme is prepared");
+        assert_eq!(app.active(), Some(&order[(start + 1) % order.len()]));
+
+        let _ = app.update(Message::Shortcut(Shortcut::Theme(Step::Previous)));
+        assert_eq!(app.active(), Some(&order[start]));
+
+        // All the way round, in both directions.
+        for _ in 0..order.len() {
+            let _ = app.update(Message::Shortcut(Shortcut::Theme(Step::Next)));
+        }
+        assert_eq!(app.active(), Some(&order[start]));
+        let _ = app.update(Message::Shortcut(Shortcut::Theme(Step::Previous)));
+        let _ = app.update(Message::Shortcut(Shortcut::Theme(Step::Previous)));
+        assert_eq!(
+            app.active(),
+            Some(&order[(start + order.len() - 2) % order.len()])
+        );
+    }
+
+    #[test]
+    fn theme_shortcuts_cope_with_no_theme_and_with_an_unlisted_one() {
+        let (mut empty, _task) = App::with(ThemeCatalog::default(), Shell::preview(), None);
+        assert_eq!(
+            empty
+                .update(Message::Shortcut(Shortcut::Theme(Step::Next)))
+                .units(),
+            0
+        );
+
+        // The theme in use may be missing from the list (an edit gave it a
+        // built-in id): Next starts at the top and Previous at the bottom.
+        let mut app = app();
+        let first = app.catalog().themes()[0].theme().meta.id.clone();
+        let last = app
+            .catalog()
+            .themes()
+            .last()
+            .unwrap()
+            .theme()
+            .meta
+            .id
+            .clone();
+        app.active = Some(id("not-in-the-list"));
+        let _ = app.update(Message::Shortcut(Shortcut::Theme(Step::Next)));
+        assert_eq!(app.active(), Some(&first));
+        app.active = Some(id("not-in-the-list"));
+        let _ = app.update(Message::Shortcut(Shortcut::Theme(Step::Previous)));
+        assert_eq!(app.active(), Some(&last));
+    }
+
+    #[test]
+    fn the_focus_shortcuts_ask_the_toolkit_to_move_focus() {
+        let mut app = app();
+        for step in [Step::Next, Step::Previous] {
+            let task = app.update(Message::Shortcut(Shortcut::Focus(step)));
+            assert_eq!(task.units(), 1, "{step:?}");
+        }
     }
 
     #[test]

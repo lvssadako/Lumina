@@ -14,6 +14,7 @@ use lumina_theme::{InstalledTheme, Scheme};
 use crate::{
     app::{App, Message},
     import::State,
+    keys,
     look::{Control, Surface, color},
     shell::{Page, Presence, Server},
 };
@@ -496,6 +497,7 @@ fn settings_page(app: &App) -> Element<'_, Message> {
         );
     }
     page = page.push(import_section(app));
+    page = page.push(keyboard_section(app));
     if app.is_watching() {
         page = page.push(
             text("Changes you save to this theme's files show up straight away.")
@@ -515,6 +517,26 @@ fn settings_page(app: &App) -> Element<'_, Message> {
     scrollable(container(page).padding(Padding::from([8.0, 28.0])))
         .width(Length::Fill)
         .height(Length::Fill)
+        .into()
+}
+
+/// The list of keyboard shortcuts.
+fn keyboard_section(app: &App) -> Element<'_, Message> {
+    let look = app.look();
+    let rows = column(keys::help().into_iter().map(|(shortcut, what)| {
+        row![
+            text(shortcut).size(13).width(Length::FillPortion(2)),
+            text(what)
+                .size(13)
+                .color(look.muted())
+                .width(Length::FillPortion(3)),
+        ]
+        .spacing(12)
+        .into()
+    }))
+    .spacing(4);
+    column![text("Keyboard").font(bold()).size(18), rows]
+        .spacing(10)
         .into()
 }
 

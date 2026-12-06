@@ -7,6 +7,7 @@
 
 mod app;
 mod import;
+mod keys;
 mod look;
 mod paths;
 mod settings;

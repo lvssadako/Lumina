@@ -8,6 +8,8 @@
 //! made-up servers and a made-up user, so that the layout and the themes can be
 //! seen and used. Nothing here claims to be a real account.
 
+use crate::keys::Step;
+
 /// Longest navigation history kept in either direction. Going back further than
 /// this would need a very long session; the limit only bounds memory.
 const MAX_HISTORY: usize = 100;
@@ -211,6 +213,29 @@ impl Shell {
         self.nav.current()
     }
 
+    /// The page before or after the current one in the rail: Home, then the
+    /// servers from top to bottom, going round. From Settings, which is not in
+    /// the rail, it is counted from Home.
+    pub(crate) fn adjacent(&self, step: Step) -> Page {
+        let places = self.servers.len() + 1;
+        let here = match self.page() {
+            Page::Server(id) => self
+                .servers
+                .iter()
+                .position(|server| server.id == id)
+                .map_or(0, |index| index + 1),
+            Page::Home | Page::Settings => 0,
+        };
+        let there = match step {
+            Step::Next => (here + 1) % places,
+            Step::Previous => (here + places - 1) % places,
+        };
+        match there.checked_sub(1) {
+            None => Page::Home,
+            Some(index) => Page::Server(self.servers[index].id),
+        }
+    }
+
     pub(crate) fn can_go_back(&self) -> bool {
         self.nav.can_go_back()
     }
@@ -356,6 +381,54 @@ mod tests {
         assert_eq!(shell.open(Page::Server(ServerId(2))), Ok(()));
         assert_eq!(shell.page(), Page::Server(ServerId(2)));
         assert_eq!(shell.server(ServerId(2)).unwrap().name, "Rust Café");
+    }
+
+    #[test]
+    fn the_rail_goes_round_from_home_through_every_server() {
+        let mut shell = Shell::preview();
+        let ids: Vec<ServerId> = shell.servers().iter().map(|s| s.id).collect();
+        assert!(ids.len() >= 3);
+
+        // Forwards: Home, every server in order, and Home again.
+        let mut visited = vec![shell.page()];
+        for _ in 0..=ids.len() {
+            let next = shell.adjacent(Step::Next);
+            shell.open(next).unwrap();
+            visited.push(shell.page());
+        }
+        let mut expected = vec![Page::Home];
+        expected.extend(ids.iter().copied().map(Page::Server));
+        expected.push(Page::Home);
+        assert_eq!(visited, expected);
+
+        // Backwards from Home gives the last server, then the one before.
+        assert_eq!(
+            shell.adjacent(Step::Previous),
+            Page::Server(*ids.last().unwrap())
+        );
+        shell.open(Page::Server(ids[1])).unwrap();
+        assert_eq!(shell.adjacent(Step::Previous), Page::Server(ids[0]));
+        shell.open(Page::Server(ids[0])).unwrap();
+        assert_eq!(shell.adjacent(Step::Previous), Page::Home);
+    }
+
+    #[test]
+    fn settings_counts_as_home_for_the_rail() {
+        let mut shell = Shell::preview();
+        let first = Page::Server(shell.servers()[0].id);
+        let last = Page::Server(shell.servers().last().unwrap().id);
+        shell.open(Page::Settings).unwrap();
+        assert_eq!(shell.adjacent(Step::Next), first);
+        assert_eq!(shell.adjacent(Step::Previous), last);
+    }
+
+    #[test]
+    fn an_empty_rail_only_has_home() {
+        let mut shell = Shell::preview();
+        shell.servers.clear();
+        for step in [Step::Next, Step::Previous] {
+            assert_eq!(shell.adjacent(step), Page::Home);
+        }
     }
 
     #[test]

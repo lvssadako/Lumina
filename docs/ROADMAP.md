@@ -55,7 +55,13 @@ says so instead of pretending.
 - [x] Theme applied to every surface, including glass and a pre-blurred wallpaper
 - [x] Settings screen with the theme picker, theme credits and load problems
 - [x] Remember the chosen theme between runs (`settings.toml`)
-- [ ] Accessibility pass: keyboard navigation, focus rings, screen-reader labels
+- [x] Keyboard: a shortcut for every navigation button, for switching theme and
+      for moving between text fields, listed in Settings; text fields show a
+      focus ring (`keys`)
+- [ ] Accessibility, the rest: focus and focus rings for buttons, and
+      screen-reader support. iced 0.14 has neither (buttons cannot take focus and
+      there is no accessibility tree), so this waits on upstream or on a new ADR;
+      see [ADR 0001](adr/0001-ui-framework.md)
 - [ ] Check the remaining [ADR 0001](adr/0001-ui-framework.md) risks (IME and
       emoji input, accessibility) on all three systems
 

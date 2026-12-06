@@ -73,6 +73,26 @@ check **early** in the first milestones, each with a way out:
 
 If a risk cannot be mitigated, write a new record that supersedes this one.
 
+### What was found
+
+Checked while building the application shell (2026-12-06), on Linux; Windows and
+macOS were only compiled and linted, not run:
+
+- **Blur.** Works as planned. The wallpaper is blurred and dimmed once per theme
+  on the CPU (`Backdrop`, in `lumina-theme`, off the interface thread) and drawn
+  under translucent panels. It looks right with both renderers; the software one
+  starts on a machine with no GPU driver. Nothing moves yet, so animated blur is
+  untested.
+- **Long message list, IME and colour emoji.** Not checked: there is no message
+  list or composer yet (M4).
+- **Accessibility.** This one does not pass. iced 0.14 has no accessibility tree
+  (no AccessKit), so screen readers see nothing, and its buttons cannot take
+  keyboard focus. Text fields can (Tab, with a visible focus ring). The
+  mitigation so far is a keyboard shortcut for every action in the window. If
+  screen-reader support is a requirement, this needs upstream work or a new
+  record that supersedes this one; that is the maintainer's call and has not
+  been made.
+
 ## Consequences
 
 - UI code, and the `iced` dependency, live only in `lumina-app` (or a UI crate it
