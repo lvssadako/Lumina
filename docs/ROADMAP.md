@@ -18,8 +18,10 @@ decisions are made; nothing here is a promise.
 
 - [x] [ADR 0001](adr/0001-ui-framework.md): UI framework, **iced** (accepted 2026-12-05)
       that renders a blurred wallpaper, a glass panel and a long scrolling list
-- [ ] [ADR 0003](adr/0003-discord-access-model.md): decide how Lumina connects to
-      Discord, and write the user-facing risk notice that goes with it
+- [x] [ADR 0003](adr/0003-discord-access-model.md): official APIs by default,
+      session access only as a labelled opt-in (accepted 2026-12-06); the
+      user-facing notice is drafted in [`DISCORD-ACCESS.md`](DISCORD-ACCESS.md) and
+      still needs a maintainer's review against Discord's current terms
 - [ ] [ADR 0002](adr/0002-plugin-runtime.md): choose the plugin runtime
 
 ## M2: Theme engine
@@ -46,8 +48,7 @@ decisions are made; nothing here is a promise.
 ## M3: Application shell
 
 Built with [iced](adr/0001-ui-framework.md) on **made-up preview data**: Lumina
-cannot sign in yet ([ADR 0003](adr/0003-discord-access-model.md)), and the window
-says so instead of pretending.
+cannot sign in yet (see M4), and the window says so instead of pretending.
 
 - [x] Window, layout and navigation scaffold: server rail, back and forward
       buttons, user bar, Home, server and Settings pages
@@ -69,7 +70,13 @@ says so instead of pretending.
 
 ## M4: Discord, read-only
 
+Follows [ADR 0003](adr/0003-discord-access-model.md): the official tier first,
+the session tier only behind its opt-in.
+
+- [ ] Access tiers and the consent record, with the notice text and its version
+      (`lumina-discord`)
 - [ ] Sign-in and secure credential storage in the OS credential store
+      (official tier first)
 - [ ] Gateway connection with heartbeat, resume and reconnect
 - [ ] Servers, channels and direct messages
 - [ ] Message list with virtualised scrolling, markdown, embeds and attachments

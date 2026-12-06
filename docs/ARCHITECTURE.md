@@ -39,8 +39,8 @@ testable without a window, a theme or a plugin.
 | `lumina-core` | Types shared by several crates: `ExtensionId` (validated kebab-case identifier) and `is_safe_relative_path` (path-traversal guard). Kept tiny on purpose. | Implemented |
 | `lumina-theme` | The `theme.toml` format: `Theme`, `Palette`, `Color` (with WCAG contrast maths), wallpaper and effects. Parses and validates, loads theme folders from disk (`scan_themes`, `ThemeCatalog`, `ThemeReloader`), turns a wallpaper into a theme (`import_wallpaper`), decodes wallpaper images (untrusted input, with hard limits), derives a palette from their pixels (`extract_palette`) and prepares the wallpaper as a blurred, dimmed `Backdrop` of plain pixels; does not draw. | Implemented |
 | `lumina-plugin` | The `plugin.toml` format and the `Permission` model. Parses and validates; does not run plugins. | Implemented |
-| `lumina-discord` | Gateway, REST and (later) voice. Today only the redacting `Token` type. | Stub |
-| `lumina-app` | The `lumina` binary and the only crate that knows iced. It works out where the user's files live (`paths`), remembers the chosen theme (`settings`), turns a dropped wallpaper into a theme (`import`), applies edits to the theme in use (`watch`, `ThemeReloader`), maps keys to actions (`keys`), loads the built-in and user themes into a `ThemeCatalog` (`themes`), keeps the state of the window as plain data (`app`, `shell`) with its made-up channels and messages (`sample`), turns a `Palette` and `Effects` into iced styles (`look`) and draws the window (`view`). The shell runs on **made-up preview data** until [ADR 0003](adr/0003-discord-access-model.md) is decided. Will wire in Discord and host the plugin runtime. | Partial |
+| `lumina-discord` | Gateway, REST and (later) voice, in the two tiers of [ADR 0003](adr/0003-discord-access-model.md). Today no network code: the redacting `Token` type, `Access` (official by default, session only as an opt-in), the notice the user must read first (`NOTICE`) and the `Consent` record of having accepted it. | Stub |
+| `lumina-app` | The `lumina` binary and the only crate that knows iced. It works out where the user's files live (`paths`), remembers the chosen theme (`settings`), turns a dropped wallpaper into a theme (`import`), applies edits to the theme in use (`watch`, `ThemeReloader`), maps keys to actions (`keys`), loads the built-in and user themes into a `ThemeCatalog` (`themes`), keeps the state of the window as plain data (`app`, `shell`) with its made-up channels and messages (`sample`), turns a `Palette` and `Effects` into iced styles (`look`) and draws the window (`view`). The shell runs on **made-up preview data** until the Discord layer exists ([ADR 0003](adr/0003-discord-access-model.md)). Will wire in Discord and host the plugin runtime. | Partial |
 
 ## Dependency rules
 
@@ -89,4 +89,4 @@ not build on assumptions about them.
 | --- | --- |
 | Which UI framework renders the interface | [ADR 0001](adr/0001-ui-framework.md) (decided: iced) |
 | How plugins are executed and sandboxed | [ADR 0002](adr/0002-plugin-runtime.md) |
-| How Lumina authenticates and talks to Discord | [ADR 0003](adr/0003-discord-access-model.md) |
+| How Lumina authenticates and talks to Discord | [ADR 0003](adr/0003-discord-access-model.md) (decided: official APIs by default, session access as an opt-in) |

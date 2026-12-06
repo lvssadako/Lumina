@@ -3,7 +3,7 @@
 //!
 //! **None of this is real.** The people, the places and the words are invented
 //! and refer to nobody. It exists until Lumina can connect to Discord
-//! (ADR 0003); the window says so wherever it shows it.
+//! (not built yet, see ADR 0003); the window says so wherever it shows it.
 
 /// Identifies a channel. Opaque to the interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

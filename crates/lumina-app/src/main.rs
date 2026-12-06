@@ -3,7 +3,7 @@
 //! Lumina is a themeable desktop client for Discord. Today it opens a window
 //! with the layout (server rail, navigation, user bar) over **made-up data**, and
 //! lets you switch between the built-in themes and your own. It cannot connect to
-//! Discord yet: that is waiting on ADR 0003.
+//! Discord yet: the layer that does that is not built (see ADR 0003).
 
 mod app;
 mod import;

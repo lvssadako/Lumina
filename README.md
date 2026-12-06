@@ -113,10 +113,12 @@ sponsored by Discord Inc. "Discord" is a trademark of Discord Inc.
 
 Using a third-party client with a regular user account can violate
 [Discord's Terms of Service](https://discord.com/terms) and may lead to
-account restrictions or termination. How Lumina connects to Discord is still an
-open decision, documented in
-[ADR 0003](docs/adr/0003-discord-access-model.md). Whatever is chosen, you use
-Lumina at your own risk.
+account restrictions or termination. Lumina therefore uses only what Discord's
+official APIs allow by default, and anything beyond that is an opt-in you make
+knowingly, after a clear warning: see
+[how Lumina connects to Discord](docs/DISCORD-ACCESS.md) and
+[ADR 0003](docs/adr/0003-discord-access-model.md). None of that is built yet.
+Whatever you choose, you use Lumina at your own risk.
 
 ## License
 

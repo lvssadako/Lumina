@@ -4,9 +4,9 @@
 //! no toolkit types, so that their rules can be tested without opening a window.
 //! The view only reads this and sends messages that change it.
 //!
-//! Until Lumina can connect to Discord (ADR 0003) the data is a **preview**:
-//! made-up servers and a made-up user, so that the layout and the themes can be
-//! seen and used. Nothing here claims to be a real account.
+//! Until Lumina can connect to Discord (ADR 0003 decides how; it is not built
+//! yet) the data is a **preview**: made-up servers and a made-up user, so that
+//! the layout and the themes can be seen and used. Nothing here claims to be a real account.
 
 use std::collections::HashMap;
 

@@ -1,6 +1,6 @@
 # ADR 0003: Discord access model
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-12-06), option C
 - **Deciders:** project maintainers
 
 ## Context
@@ -38,19 +38,76 @@ developer policy yourself before deciding: they change.
 
 ## Decision
 
-**Not decided.** Before choosing, the maintainers must:
+**Option C, accepted 2026-12-06.** Lumina does what Discord's official APIs
+allow by default, and everything that goes beyond them sits behind an opt-in the
+user chooses knowingly.
 
-1. Read the current Discord Terms of Service and developer policy and decide how
-   much risk the project is willing to put on its users.
-2. Decide whether Lumina is a learning and personal project, or software
-   intended for wide distribution. The acceptable answer differs.
-3. Write the user-facing notice that will be shown before sign-in.
+### Two tiers, named the same in code, settings and window
+
+| Tier | What it is | When it is used |
+| --- | --- | --- |
+| **Official** | Only what Discord's documented `OAuth2` and bot APIs allow, with the scopes and permissions the user or server owner grants. | The default. A fresh install, an update, or a settings file that says nothing all mean this tier. |
+| **Session** | Signing in as the user's own account with the interface Discord's own clients use. This is not what the official APIs are meant for and it can put the account at risk. | Only after the opt-in below. |
+
+The official tier cannot be a full chat client (see option B). That is accepted:
+what it cannot do is simply not offered until the user opts in to the session
+tier, and the window says which tier is active.
+
+### Rules for the opt-in
+
+1. **Never implicit.** Nothing enables the session tier except the user, in the
+   window, after reading the notice: not a default, an update, a theme file, a
+   plugin, an environment variable or a command-line flag. A plugin cannot ask
+   for it as a permission. What remembers the choice is the consent record
+   (rule 3) that the window wrote to the user's own settings; a settings file
+   that merely says "session" is not enough, and a record for an older notice
+   is ignored.
+2. **Informed.** The notice (draft in [`docs/DISCORD-ACCESS.md`](../DISCORD-ACCESS.md))
+   is shown in full before the first session sign-in. It is not collapsed, not
+   pre-ticked, and the action that accepts it names the risk ("I understand
+   this can get my account restricted or banned").
+3. **Remembered, versioned, revocable.** The consent record stores which version
+   of the notice was accepted and when. If the notice changes in substance its
+   version changes and consent is asked again. Settings can revoke it at any
+   time; revoking signs out and deletes the stored credential.
+4. **Visible.** While a session-tier connection exists, the window says so
+   permanently, not only in Settings.
+5. **Isolated.** The session tier lives in its own module of `lumina-discord`
+   behind the same small traits as the official tier, so it can be switched
+   off or left out of a build without touching the UI.
+6. **The existing requirements apply to both tiers**: the credential is a
+   `Token` kept in the operating system's credential store and never logged,
+   and Lumina only does what the user does in the interface (no automation,
+   self-bots, mass actions, scraping or auto-replies).
+
+### Left open on purpose
+
+These need the maintainer before the matching code is written:
+
+- **Distribution.** Whether Lumina stays a personal and learning project or is
+  distributed widely. Accepting this ADR does not publish anything: a release or
+  installer still needs the maintainer's explicit go-ahead and a review of the
+  notice against Discord's terms *as they are on that day*.
+- **The notice text.** The draft was written without legal advice and has to be
+  checked by a maintainer.
+- **How the session tier identifies itself to Discord.** Lumina is an unofficial
+  client and should not present itself as Discord's own application. If that
+  stops the session tier from working at all, the maintainer decides what to do;
+  nobody picks a disguise silently.
+- **The `OAuth2` application.** The official tier needs an application
+  registered by the maintainer (client id, redirect handling). A bot token that
+  the user supplies is the other way in.
 
 ## Consequences
 
-Until this is accepted:
-
-- Treat the access model as provisional: keep Discord-facing code behind small
-  traits in `lumina-discord` so the model can change without rewriting the UI.
-- Do not publish a release or an installer.
-- Keep the README disclaimer in place.
+- `lumina-discord` grows around the two tiers: an `Access` type that says which
+  one is in force, and a `Consent` record that can only be created by accepting
+  the current notice. The official tier is built first.
+- Discord-facing code stays behind small traits, so the preview data in
+  `lumina-app` can be replaced by either tier without redrawing the UI.
+- The README disclaimer stays, reworded to match this decision. It is not
+  removed by this ADR.
+- Code that needs an answer to a point under "Left open on purpose" stops and
+  asks; it does not guess.
+- Anything that changes the tiers or the opt-in rules is a new record that
+  supersedes this one.

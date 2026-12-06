@@ -46,7 +46,7 @@ crates/lumina-app       binary `lumina`; the only crate that knows iced: window 
                         (`settings`), wallpaper import form (`import`), theme
                         catalog (`themes`), a polling clock (`watch`),
                         keyboard shortcuts (`keys`).
-                        Runs on made-up preview data until ADR 0003 is decided
+                        Runs on made-up preview data until the Discord layer exists
 themes/builtin/         built-in themes: `<id>.toml` (palette only) or `<id>/` with
                         theme.toml, wallpaper and PROVENANCE.toml (tests check all)
 docs/                   ARCHITECTURE, THEMES, PLUGINS, ROADMAP, adr/
@@ -106,8 +106,13 @@ Dependency rules (details in ARCHITECTURE.md):
    looks come from the user's own images plus palette extraction.
 5. **No account automation.** No self-bot, mass-action, scraping or auto-reply
    features.
-6. **Do not publish releases or installers**, and do not remove the README
-   disclaimer, until ADR 0003 is accepted.
+6. **Do not publish releases or installers** without the maintainer's explicit
+   go-ahead, and do not remove the README disclaimer. ADR 0003 is accepted, but
+   whether and how to distribute is still the maintainer's call and the risk
+   notice has to be checked against Discord's current terms first.
+   The session tier of ADR 0003 is never enabled by default, an update, a
+   settings file, a plugin or a flag: only by the user, in the window, after the
+   notice.
 7. No `unsafe` code.
 
 ## Open decisions: do not assume the answer
@@ -116,7 +121,7 @@ Dependency rules (details in ARCHITECTURE.md):
 | --- | --- | --- |
 | ~~UI framework~~ | [ADR 0001](docs/adr/0001-ui-framework.md): **iced**, accepted 2026-12-05 | nothing; UI work may start |
 | Plugin runtime | [ADR 0002](docs/adr/0002-plugin-runtime.md) | Running plugin code |
-| How Lumina talks to Discord | [ADR 0003](docs/adr/0003-discord-access-model.md) | Final design of `lumina-discord`, releases |
+| ~~How Lumina talks to Discord~~ | [ADR 0003](docs/adr/0003-discord-access-model.md): **official APIs by default, session access only as a labelled opt-in** (option C), accepted 2026-12-06 | nothing, except the points it leaves open (distribution, notice text, how the session tier identifies itself, the `OAuth2` application): ask the maintainer |
 
 If a task needs one of these, **stop and ask the maintainer** rather than picking
 silently. If the maintainer decides, update the ADR (status, decision,
@@ -130,13 +135,15 @@ In order, see [docs/ROADMAP.md](docs/ROADMAP.md) for the full list:
 1. M3, finish the application shell in `lumina-app`. The window, server rail,
    navigation, user bar, theme picker and live theme switching exist, on made-up
    preview data that the window labels as such: the Discord connection must not
-   be faked as if it worked ([ADR 0003](docs/adr/0003-discord-access-model.md)).
+   be faked as if it worked.
    Still open: screen-reader support and focus rings on buttons (iced 0.14 has
    neither; see ADR 0001, "What was found").
 2. Check the remaining risks listed in ADR 0001 early (long message list, IME and
    emoji input, accessibility) on Windows, macOS and Linux.
-3. Everything that talks to Discord or runs plugins still needs ADR 0003 or
-   ADR 0002 first.
+3. M4, Discord, follows [ADR 0003](docs/adr/0003-discord-access-model.md): the
+   official tier first, the session tier only behind its labelled opt-in. Stop
+   and ask on the points the ADR leaves open. Anything that runs plugins still
+   needs ADR 0002 first.
 
 ## Definition of done
 

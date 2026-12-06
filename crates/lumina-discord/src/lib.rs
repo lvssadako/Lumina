@@ -1,9 +1,16 @@
 //! Discord connectivity layer for Lumina.
 //!
-//! **Status: not implemented yet.** Only the credential type exists so far.
-//! The access model (user session, `OAuth2` or bot) is an open decision, see
-//! `docs/adr/0003-discord-access-model.md`; read it before adding any network
-//! code here.
+//! **Status: no network code yet.** So far there is the credential type and the
+//! rules for which kind of access is in force. The access model is decided in
+//! `docs/adr/0003-discord-access-model.md` (official APIs by default, signing in
+//! as the user's own account only as a labelled opt-in); read it before adding
+//! any network code here.
+//!
+//! # What exists
+//!
+//! - [`Token`]: a credential that cannot be logged by accident.
+//! - [`Access`], [`Consent`] and [`NOTICE`]: the two tiers, the notice the user
+//!   must read before the riskier one, and the record that they accepted it.
 //!
 //! # Planned scope
 //!
@@ -19,6 +26,8 @@
 //!   from the interface.
 //! - Keep the crate UI-free so it can be tested without a window.
 
+mod access;
 mod token;
 
+pub use access::{Access, Consent, ConsentError, NOTICE, NOTICE_VERSION, Notice};
 pub use token::Token;
