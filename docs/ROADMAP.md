@@ -61,6 +61,8 @@ cannot sign in yet (see M4), and the window says so instead of pretending.
 - [x] Theme applied to every surface, including glass and a pre-blurred wallpaper
 - [x] Settings screen with the theme picker, theme credits and load problems
 - [x] Remember the chosen theme between runs (`settings.toml`)
+- [x] Message times and dates in the computer's own time zone, daylight saving
+      included (`when`, with the zone from the system through `jiff`)
 - [x] Keyboard: a shortcut for every navigation button, for switching theme and
       for moving between text fields, listed in Settings; text fields show a
       focus ring (`keys`)

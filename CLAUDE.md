@@ -58,7 +58,8 @@ crates/lumina-net       the network, the only crate with sockets and TLS (rustls
                         tier, the loopback listener for the sign-in's return
 crates/lumina-app       binary `lumina`; the only crate that knows iced: window state
                         (`app`, `shell`, made-up `preview` session fed in as gateway events, `when`
-                        for message times), styles from a
+                        for message times in the user's own time zone, via
+                        `jiff`), styles from a
                         palette (`look`), drawing
                         (`view`), config and themes folders (`paths`), saved choices
                         (`settings`), wallpaper import form (`import`), theme

@@ -24,7 +24,7 @@ use crate::{
     look::{Control, Surface, color},
     own_account::{Field, Step, Typed},
     shell::{ChannelId, Entry, Page, Presence, Server, ServerId},
-    when::when,
+    when::{Local, when},
 };
 
 const RAIL_WIDTH: f32 = 76.0;
@@ -813,7 +813,7 @@ fn message_row<'a>(
         .style(move |_| look.avatar(author));
     let who = row![
         text(author).font(bold()).size(14),
-        text(when(message.timestamp, now))
+        text(when(message.timestamp, now, &Local))
             .size(12)
             .color(look.muted()),
     ]
@@ -1163,7 +1163,7 @@ fn own_account_controls(app: &App, accepted_at: u64) -> Element<'_, Message> {
                      and the password of your account, and the second-factor code if it has \
                      one. Lumina sends them to Discord and nowhere else, and does not keep \
                      them.",
-                    crate::when::date(accepted_at)
+                    crate::when::date(accepted_at, &Local)
                 )));
             if !can {
                 section = section.push(muted(
