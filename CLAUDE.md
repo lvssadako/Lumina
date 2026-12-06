@@ -8,8 +8,8 @@ Humans: see [CONTRIBUTING.md](CONTRIBUTING.md); the rules there apply to you too
 **Lumina** is a native, theme-first desktop client for Discord, written in Rust.
 Its identity is wallpaper-driven themes (palette extracted from an image, blur
 and glass effects) plus a safe plugin system. It is **pre-alpha**: the file
-formats and a few safety types exist; there is no UI, no Discord connection and
-no plugin runtime yet. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
+formats, a few safety types and a window shell on made-up data exist; there is
+no Discord connection and no plugin runtime yet. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
 [docs/ROADMAP.md](docs/ROADMAP.md) before starting anything non-trivial.
 
 ## Commands

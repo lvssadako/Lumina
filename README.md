@@ -13,10 +13,12 @@ shared as a theme package. A plugin system, in the spirit of BetterDiscord and
 Vencord, extends the client without touching its core.
 
 > [!WARNING]
-> **Lumina is pre-alpha and cannot connect to Discord yet.** Today the repository
-> contains the project foundations only: the theme and plugin file formats with
-> validation, a safe credential type, and the build and CI setup. Read the
-> [disclaimer](#disclaimer) before using any third-party Discord client.
+> **Lumina is pre-alpha and cannot connect to Discord yet.** Today it has the
+> theme and plugin file formats with validation, a safe credential type, the
+> theme engine, and a window that shows **made-up servers and messages** so that
+> themes can be tried: you can switch theme, edit one and see it change, and make
+> a theme from your own wallpaper. Read the [disclaimer](#disclaimer) before using
+> any third-party Discord client.
 
 ## Goals
 
@@ -81,7 +83,7 @@ crates/
   lumina-theme/     Theme file format, colours, validation
   lumina-plugin/    Plugin manifest and permission model
   lumina-discord/   Discord connectivity (gateway, REST), credential type
-  lumina-app/       The desktop application (binary: `lumina`)
+  lumina-app/       The desktop application (binary: `lumina`), built with iced
 themes/builtin/     Themes that ship with Lumina
 docs/               Architecture, file formats, roadmap, decision records
 ```
