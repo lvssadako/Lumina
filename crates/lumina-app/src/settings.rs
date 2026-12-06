@@ -21,6 +21,7 @@
 //! record for another version of the notice does not count.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read as _},
     path::{Path, PathBuf},
@@ -28,13 +29,15 @@ use std::{
 
 use lumina_core::ExtensionId;
 use lumina_discord::Consent;
+use lumina_plugin::Permission;
 use serde::{Deserialize, Serialize};
 
 /// The version of the file format this build reads and writes.
 const SCHEMA: u32 = 1;
 
-/// Largest settings file that is read. Real ones are a few dozen bytes.
-const MAX_BYTES: u64 = 16 * 1024;
+/// Largest settings file that is read. Real ones are a few dozen bytes; the
+/// room is for the choices about a few dozen plugins.
+const MAX_BYTES: u64 = 64 * 1024;
 
 /// What can go wrong reading or writing the settings.
 #[derive(Debug, thiserror::Error)]
@@ -95,6 +98,24 @@ pub(crate) struct Settings {
     /// table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_consent: Option<ConsentRecord>,
+    /// What the user decided about each plugin. Only plugins that are on or have
+    /// a permission granted are listed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    plugins: BTreeMap<ExtensionId, PluginChoice>,
+}
+
+/// What the user decided about one plugin: nothing runs, and nothing is
+/// allowed, until they say so.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PluginChoice {
+    /// Whether the plugin is turned on.
+    #[serde(default)]
+    pub(crate) enabled: bool,
+    /// The permissions the user granted it. Never more than its manifest
+    /// asks for: whoever loads the plugin intersects the two.
+    #[serde(default)]
+    pub(crate) granted: BTreeSet<Permission>,
 }
 
 /// What the file says about the notice that was accepted.
@@ -116,6 +137,7 @@ impl Default for Settings {
             saved_sign_in: None,
             saved_session: None,
             session_consent: None,
+            plugins: BTreeMap::new(),
         }
     }
 }
@@ -201,6 +223,55 @@ impl Settings {
         }
         self.session_consent = record;
         true
+    }
+
+    /// What the user decided about a plugin: off, with nothing granted, until
+    /// they say otherwise.
+    pub(crate) fn plugin(&self, id: &ExtensionId) -> PluginChoice {
+        self.plugins.get(id).cloned().unwrap_or_default()
+    }
+
+    /// Turns a plugin on or off. Returns `false` if it already was so.
+    pub(crate) fn set_plugin_enabled(&mut self, id: &ExtensionId, enabled: bool) -> bool {
+        self.change_plugin(id, |choice| {
+            let changed = choice.enabled != enabled;
+            choice.enabled = enabled;
+            changed
+        })
+    }
+
+    /// Grants a plugin a permission, or takes it back. Returns `false` if it
+    /// already was so.
+    pub(crate) fn set_plugin_permission(
+        &mut self,
+        id: &ExtensionId,
+        permission: Permission,
+        granted: bool,
+    ) -> bool {
+        self.change_plugin(id, |choice| {
+            if granted {
+                choice.granted.insert(permission)
+            } else {
+                choice.granted.remove(&permission)
+            }
+        })
+    }
+
+    /// Applies `change` to the choice about a plugin, and forgets the choice if
+    /// it is back to the default, so that the file only lists what matters.
+    fn change_plugin(
+        &mut self,
+        id: &ExtensionId,
+        change: impl FnOnce(&mut PluginChoice) -> bool,
+    ) -> bool {
+        let mut choice = self.plugin(id);
+        let changed = change(&mut choice);
+        if choice == PluginChoice::default() {
+            self.plugins.remove(id);
+        } else {
+            self.plugins.insert(id.clone(), choice);
+        }
+        changed
     }
 
     /// Reads the settings from `path`. A file that does not exist is not an
@@ -452,7 +523,7 @@ mod tests {
     #[test]
     fn a_huge_file_is_refused_without_being_parsed() {
         let tmp = TempDir::new();
-        let padding = "# padding\n".repeat(3000);
+        let padding = "# padding\n".repeat(7000);
         assert!(padding.len() as u64 > MAX_BYTES);
         let error = Settings::load(&file(&tmp, &format!("schema = 1\n{padding}"))).unwrap_err();
         assert!(matches!(error, SettingsError::TooLarge { .. }), "{error}");
@@ -573,5 +644,90 @@ mod tests {
         assert!(loaded.set_saved_session(false));
         loaded.save(&path).unwrap();
         assert!(!fs::read_to_string(&path).unwrap().contains("saved_session"));
+    }
+
+    #[test]
+    fn a_plugin_is_off_and_allowed_nothing_until_the_user_says_so() {
+        let settings = Settings::default();
+        assert_eq!(settings.plugin(&id("word-count")), PluginChoice::default());
+        assert!(!settings.plugin(&id("word-count")).enabled);
+        assert!(settings.plugin(&id("word-count")).granted.is_empty());
+    }
+
+    #[test]
+    fn the_choices_about_a_plugin_change_report_it_and_survive_a_restart() {
+        let tmp = TempDir::new();
+        let path = tmp.path().join("settings.toml");
+        let mut settings = Settings::default();
+        let plugin = id("word-count");
+        assert!(!settings.set_plugin_enabled(&plugin, false), "already off");
+        assert!(settings.set_plugin_enabled(&plugin, true));
+        assert!(!settings.set_plugin_enabled(&plugin, true));
+        assert!(settings.set_plugin_permission(&plugin, Permission::UiPanels, true));
+        assert!(!settings.set_plugin_permission(&plugin, Permission::UiPanels, true));
+        assert!(settings.set_plugin_permission(&plugin, Permission::MessagesRead, true));
+        assert!(!settings.set_plugin_permission(&plugin, Permission::Storage, false));
+        settings.save(&path).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "schema = 1\n\n[plugins.word-count]\nenabled = true\n\
+             granted = [\"messages.read\", \"ui.panels\"]\n"
+        );
+        let again = Settings::load(&path).unwrap();
+        assert_eq!(again, settings);
+        assert!(again.plugin(&plugin).enabled);
+        assert!(
+            again
+                .plugin(&plugin)
+                .granted
+                .contains(&Permission::MessagesRead)
+        );
+        assert!(!again.plugin(&id("other")).enabled);
+    }
+
+    #[test]
+    fn a_plugin_back_to_the_default_is_forgotten() {
+        let mut settings = Settings::default();
+        let plugin = id("word-count");
+        settings.set_plugin_enabled(&plugin, true);
+        settings.set_plugin_permission(&plugin, Permission::Storage, true);
+        settings.set_plugin_enabled(&plugin, false);
+        assert_ne!(
+            settings,
+            Settings::default(),
+            "a permission is still granted"
+        );
+        settings.set_plugin_permission(&plugin, Permission::Storage, false);
+        assert_eq!(settings, Settings::default());
+    }
+
+    #[test]
+    fn plugin_choices_sit_beside_the_other_settings() {
+        let tmp = TempDir::new();
+        let path = tmp.path().join("settings.toml");
+        let mut settings = Settings::default();
+        settings.set_theme(&id("nocturne"));
+        settings.set_session_consent(Some(&Consent::accept(1_700_000_000)));
+        settings.set_plugin_enabled(&id("word-count"), true);
+        settings.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap(), settings);
+    }
+
+    #[test]
+    fn a_hand_edited_plugin_choice_that_makes_no_sense_is_refused() {
+        let tmp = TempDir::new();
+        for text in [
+            "schema = 1\n[plugins.word-count]\ngranted = [\"root\"]\n",
+            "schema = 1\n[plugins.word-count]\nenabled = \"yes\"\n",
+            "schema = 1\n[plugins.word-count]\nextra = 1\n",
+            "schema = 1\n[plugins.\"../escape\"]\nenabled = true\n",
+            "schema = 1\n[plugins.Word_Count]\nenabled = true\n",
+        ] {
+            let path = file(&tmp, text);
+            assert!(
+                matches!(Settings::load(&path), Err(SettingsError::Invalid { .. })),
+                "{text}"
+            );
+        }
     }
 }

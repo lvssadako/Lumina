@@ -177,8 +177,11 @@ the session tier only behind its opt-in.
       application does not use it yet
 - [x] Permission enforcement in the runtime: a plugin that imports what it was
       not granted does not load; sending is only a user's act (no auto-reply)
-- [ ] Permission prompts: the install screen that asks the user
-- [ ] Plugin manager UI
+- [x] Permission prompts and the plugin manager, without running anything:
+      Settings, "Plugins" lists the plugins found, what each asks for (the
+      sensitive ones warned about) and lets the user turn each on and allow each
+      permission, all off by default (`lumina-app::{plugins, settings}`)
+- [ ] Running the plugins that are on, from the window
 - [ ] Example plugins and a developer guide
 
 ## M7: Voice and video

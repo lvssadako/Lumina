@@ -956,6 +956,7 @@ fn settings_page(app: &App) -> Element<'_, Message> {
         );
     }
     page = page.push(import_section(app));
+    page = page.push(plugins_section(app));
     page = page.push(keyboard_section(app));
     if app.is_watching() {
         page = page.push(
@@ -1409,6 +1410,149 @@ fn keyboard_section(app: &App) -> Element<'_, Message> {
     .spacing(4);
     column![text("Keyboard").font(bold()).size(18), rows]
         .spacing(10)
+        .into()
+}
+
+/// `words` with a capital first letter.
+fn sentence(words: &str) -> String {
+    let mut chars = words.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
+/// "Plugins": the ones found, what each asks for, and the user's say over it.
+fn plugins_section(app: &App) -> Element<'_, Message> {
+    let look = app.look();
+    let found = app.plugins();
+    let mut section = column![
+        text("Plugins").font(bold()).size(18),
+        text(
+            "A plugin adds something to Lumina. Each one starts off, and nothing it asks \
+             for is allowed until you allow it. Plugins are not run yet in this version: \
+             what you choose here is kept for when they are.",
+        )
+        .size(12)
+        .color(look.muted()),
+    ]
+    .spacing(10);
+
+    for plugin in &found.installed {
+        section = section.push(plugin_card(app, plugin));
+    }
+    for skipped in &found.skipped {
+        section = section.push(
+            text(format!(
+                "Skipped the plugin folder {}: {}",
+                skipped.folder, skipped.reason
+            ))
+            .size(12)
+            .color(look.warning()),
+        );
+    }
+    if found.installed.is_empty() && found.skipped.is_empty() {
+        section = section.push(text("No plugins found.").size(13).color(look.muted()));
+    }
+    let folder = match app.plugins_dir() {
+        Some(dir) => format!("Your plugins go in {}", dir.display()),
+        None => "Plugins cannot be loaded: no folder could be worked out.".to_owned(),
+    };
+    section
+        .push(
+            row![
+                text(folder).size(12).color(look.muted()),
+                button(text("Look again").size(12))
+                    .padding(Padding::from([4.0, 10.0]))
+                    .on_press(Message::PluginsRescan)
+                    .style(move |_theme, status| look.control(Control::Bar, status)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .into()
+}
+
+/// One plugin: who it is, whether it is on, and each permission it asks for.
+fn plugin_card<'a>(app: &'a App, plugin: &'a crate::plugins::Installed) -> Element<'a, Message> {
+    let look = app.look();
+    let meta = &plugin.manifest.meta;
+    let choice = app.plugin_choice(plugin.id());
+
+    let mut card = column![
+        text(format!("{} {}", meta.name, meta.version))
+            .font(bold())
+            .size(14)
+    ]
+    .spacing(6);
+    if !meta.description.is_empty() {
+        card = card.push(text(meta.description.as_str()).size(13));
+    }
+    if !meta.authors.is_empty() {
+        card = card.push(
+            text(format!("By {}", meta.authors.join(", ")))
+                .size(12)
+                .color(look.muted()),
+        );
+    }
+    if let Some(problem) = &plugin.problem {
+        card = card.push(
+            text(format!("It cannot be turned on: {problem}."))
+                .size(12)
+                .color(look.warning()),
+        );
+    }
+    let id = plugin.id().clone();
+    let can_toggle = plugin.problem.is_none() || choice.enabled;
+    card =
+        card.push(checkbox(choice.enabled).label("Turn on").on_toggle_maybe(
+            can_toggle.then_some(move |on| Message::PluginEnabled(id.clone(), on)),
+        ));
+
+    let requested = &plugin.manifest.permissions.requested;
+    if requested.is_empty() {
+        card = card.push(
+            text("It asks for no permissions.")
+                .size(12)
+                .color(look.muted()),
+        );
+    } else {
+        card = card.push(
+            text("It asks to be allowed to:")
+                .size(12)
+                .color(look.muted()),
+        );
+    }
+    for permission in requested.iter().copied() {
+        let id = plugin.id().clone();
+        let mut line = row![
+            checkbox(choice.granted.contains(&permission))
+                .label(format!(
+                    "{} ({permission})",
+                    sentence(permission.describe())
+                ))
+                .on_toggle(move |on| Message::PluginPermission(id.clone(), permission, on)),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        if permission.is_sensitive() {
+            line = line.push(text("sensitive").size(12).color(look.warning()));
+        }
+        card = card.push(line);
+    }
+    if plugin.manifest.sensitive_permissions().next().is_some() {
+        card = card.push(
+            text(
+                "Sensitive permissions can expose your private messages or act as you. \
+                 Allow them only for a plugin you trust.",
+            )
+            .size(12)
+            .color(look.warning()),
+        );
+    }
+    container(card)
+        .padding(Padding::from([10.0, 12.0]))
+        .width(Length::Fill)
+        .style(move |_| look.surface(Surface::Raised))
         .into()
 }
 

@@ -15,6 +15,7 @@ use lumina_discord::{
     Access, Change, Message as Chat, Snowflake, State, Timestamp, Token,
     gateway::Event as GatewayEvent, login::Method, oauth, rest::HISTORY_LIMIT,
 };
+use lumina_plugin::Permission;
 use lumina_theme::{
     Backdrop, Color, Effects, InstalledTheme, Palette, Reload, Scheme, ThemeCatalog, ThemeReloader,
 };
@@ -27,9 +28,9 @@ use crate::{
     live::{self, Live},
     look::Look,
     own_account::{self, Field, OwnAccount, Typed},
-    paths, preview,
+    paths, plugins, preview,
     session::{self, Session},
-    settings::Settings,
+    settings::{PluginChoice, Settings},
     shell::{ChannelId, Page, ServerId, Shell},
     themes, watch,
 };
@@ -142,6 +143,10 @@ fn fallback_palette() -> Palette {
 pub(crate) struct App {
     catalog: ThemeCatalog,
     user_dir: Option<PathBuf>,
+    /// The folder the user's plugins are looked for in.
+    plugins_dir: Option<PathBuf>,
+    /// The plugins found there at the last look.
+    plugins: plugins::Scan,
     /// What the user chose in earlier runs, and where it is kept (`None` when
     /// the system gives no place for it).
     settings: Settings,
@@ -308,6 +313,12 @@ pub(crate) enum Message {
     EarlierHistory(u64, ChannelId, Result<Vec<Chat>, String>),
     /// A direct conversation was chosen in the sidebar of Home.
     OpenDirect(ChannelId),
+    /// The user turned a plugin on or off.
+    PluginEnabled(ExtensionId, bool),
+    /// The user granted a plugin a permission, or took it back.
+    PluginPermission(ExtensionId, Permission, bool),
+    /// The user asked to look at the plugins folder again.
+    PluginsRescan,
     /// A key was pressed that means something.
     Shortcut(Shortcut),
 }
@@ -340,6 +351,8 @@ impl App {
         app.start_preview(now());
         app.folder_state = themes::folder_state(user_dir.as_deref());
         app.user_dir = user_dir;
+        app.plugins_dir = paths::user_plugins_dir();
+        app.look_for_plugins();
         app.session = Session::new(settings.session_consent());
         app.settings = settings;
         app.settings_file = settings_file;
@@ -363,6 +376,8 @@ impl App {
         let app = Self {
             catalog,
             user_dir: None,
+            plugins_dir: None,
+            plugins: plugins::Scan::default(),
             settings: Settings::default(),
             settings_file: None,
             data: State::default(),
@@ -465,6 +480,11 @@ impl App {
                 self.earlier_arrived(run, channel, result);
             }
             Message::OpenDirect(channel) => self.open_direct(channel),
+            Message::PluginEnabled(id, on) => self.plugin_enabled(&id, on),
+            Message::PluginPermission(id, permission, on) => {
+                self.plugin_permission(&id, permission, on);
+            }
+            Message::PluginsRescan => self.look_for_plugins(),
             Message::Shortcut(shortcut) => return self.run_shortcut(shortcut),
             Message::FileDropped(file) => {
                 let _ = self.shell.open(Page::Settings);
@@ -845,6 +865,48 @@ impl App {
             self.forget_history();
         }
         self.gateway_event(&event);
+    }
+
+    /// Looks at the plugins folder again.
+    fn look_for_plugins(&mut self) {
+        self.plugins = plugins::scan(self.plugins_dir.as_deref(), &plugins::current_version());
+        tracing::info!(
+            found = self.plugins.installed.len(),
+            skipped = self.plugins.skipped.len(),
+            folder = self
+                .plugins_dir
+                .as_deref()
+                .map_or_else(|| "none".to_owned(), paths::display),
+            "looked for plugins"
+        );
+    }
+
+    /// The user turned a plugin on or off. One that is not there, or cannot be
+    /// turned on, is left as it is.
+    fn plugin_enabled(&mut self, id: &ExtensionId, on: bool) {
+        let Some(found) = self.plugins.get(id) else {
+            return;
+        };
+        if on && found.problem.is_some() {
+            return;
+        }
+        if self.settings.set_plugin_enabled(id, on) {
+            self.save_settings("which plugins are on");
+        }
+    }
+
+    /// The user granted a plugin a permission, or took it back. Only what its
+    /// manifest asks for can be granted.
+    fn plugin_permission(&mut self, id: &ExtensionId, permission: Permission, on: bool) {
+        let Some(found) = self.plugins.get(id) else {
+            return;
+        };
+        if on && !found.manifest.permissions.requested.contains(&permission) {
+            return;
+        }
+        if self.settings.set_plugin_permission(id, permission, on) {
+            self.save_settings("what plugins may do");
+        }
     }
 
     /// The history of the channel on screen, if it has not been asked for yet:
@@ -1340,6 +1402,21 @@ impl App {
         }
     }
 
+    /// The plugins found in the plugins folder.
+    pub(crate) const fn plugins(&self) -> &plugins::Scan {
+        &self.plugins
+    }
+
+    /// The folder plugins are looked for in.
+    pub(crate) fn plugins_dir(&self) -> Option<&Path> {
+        self.plugins_dir.as_deref()
+    }
+
+    /// What the user decided about a plugin.
+    pub(crate) fn plugin_choice(&self, id: &ExtensionId) -> PluginChoice {
+        self.settings.plugin(id)
+    }
+
     /// How the connection to Discord's chat is going.
     pub(crate) const fn live_status(&self) -> &live::Status {
         self.live.status()
@@ -1651,6 +1728,172 @@ extract_palette = true
             saved.theme().map(ExtensionId::as_str),
         );
         assert_eq!(start, Some(id("argent")));
+    }
+
+    // Plugins: what was found, and what the user decided about each.
+
+    fn plugin_manifest(id: &str, permissions: &str, extra: &str) -> String {
+        format!(
+            "[plugin]\nschema = 1\nid = \"{id}\"\nname = \"{id}\"\nversion = \"0.1.0\"\n\
+             entry = \"main.wasm\"\n{extra}\n[permissions]\nrequested = [{permissions}]\n"
+        )
+    }
+
+    /// An application that found two plugins, one asking for a sensitive
+    /// permission, and a third that needs a newer Lumina.
+    fn app_with_plugins(tmp: &TempDir) -> App {
+        tmp.write(
+            "plugins/word-count/plugin.toml",
+            plugin_manifest("word-count", "\"ui.panels\", \"messages.read\"", ""),
+        );
+        tmp.write(
+            "plugins/quiet/plugin.toml",
+            plugin_manifest("quiet", "", ""),
+        );
+        tmp.write(
+            "plugins/future/plugin.toml",
+            plugin_manifest("future", "\"storage\"", "min_lumina_version = \"99.0.0\""),
+        );
+        let mut app = app();
+        app.plugins_dir = Some(tmp.path().join("plugins"));
+        app.settings_file = Some(tmp.path().join("settings.toml"));
+        let _ = app.update(Message::PluginsRescan);
+        app
+    }
+
+    #[test]
+    fn plugins_are_found_and_start_off_with_nothing_allowed() {
+        let tmp = TempDir::new();
+        let app = app_with_plugins(&tmp);
+        let ids: Vec<&str> = app
+            .plugins()
+            .installed
+            .iter()
+            .map(|p| p.id().as_str())
+            .collect();
+        assert_eq!(ids, ["future", "quiet", "word-count"]);
+        for plugin in &app.plugins().installed {
+            let choice = app.plugin_choice(plugin.id());
+            assert!(!choice.enabled, "{}", plugin.id());
+            assert!(choice.granted.is_empty(), "{}", plugin.id());
+        }
+        // Settings draws them.
+        let mut app = app;
+        let _ = app.update(Message::Open(Page::Settings));
+        drop(crate::view::view(&app));
+    }
+
+    #[test]
+    fn what_the_user_decides_about_a_plugin_is_kept_for_the_next_run() {
+        let tmp = TempDir::new();
+        let mut app = app_with_plugins(&tmp);
+        let plugin = id("word-count");
+        let _ = app.update(Message::PluginPermission(
+            plugin.clone(),
+            Permission::UiPanels,
+            true,
+        ));
+        let _ = app.update(Message::PluginEnabled(plugin.clone(), true));
+        let saved = Settings::load(&tmp.path().join("settings.toml")).unwrap();
+        assert!(saved.plugin(&plugin).enabled);
+        assert_eq!(
+            saved
+                .plugin(&plugin)
+                .granted
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            [Permission::UiPanels]
+        );
+        // Nothing else was allowed on the way.
+        assert!(
+            !saved
+                .plugin(&plugin)
+                .granted
+                .contains(&Permission::MessagesRead)
+        );
+        assert!(!saved.plugin(&id("quiet")).enabled);
+
+        // Taking back what was given is kept too.
+        let _ = app.update(Message::PluginPermission(
+            plugin.clone(),
+            Permission::UiPanels,
+            false,
+        ));
+        let _ = app.update(Message::PluginEnabled(plugin.clone(), false));
+        let saved = Settings::load(&tmp.path().join("settings.toml")).unwrap();
+        assert_eq!(saved, Settings::default());
+        drop(crate::view::view(&app));
+    }
+
+    #[test]
+    fn a_plugin_cannot_be_allowed_what_it_did_not_ask_for_or_be_unknown() {
+        let tmp = TempDir::new();
+        let mut app = app_with_plugins(&tmp);
+        let _ = app.update(Message::PluginPermission(
+            id("quiet"),
+            Permission::MessagesSend,
+            true,
+        ));
+        let _ = app.update(Message::PluginPermission(
+            id("word-count"),
+            Permission::Network,
+            true,
+        ));
+        let _ = app.update(Message::PluginPermission(
+            id("ghost"),
+            Permission::Storage,
+            true,
+        ));
+        let _ = app.update(Message::PluginEnabled(id("ghost"), true));
+        assert!(
+            !tmp.path().join("settings.toml").exists(),
+            "nothing was decided"
+        );
+        assert_eq!(app.settings, Settings::default());
+    }
+
+    #[test]
+    fn a_plugin_with_a_problem_cannot_be_turned_on() {
+        let tmp = TempDir::new();
+        let mut app = app_with_plugins(&tmp);
+        let _ = app.update(Message::PluginEnabled(id("future"), true));
+        assert!(!app.plugin_choice(&id("future")).enabled);
+        assert!(!tmp.path().join("settings.toml").exists());
+        // Its permissions can still be looked at and decided.
+        let _ = app.update(Message::PluginPermission(
+            id("future"),
+            Permission::Storage,
+            true,
+        ));
+        assert!(
+            app.plugin_choice(&id("future"))
+                .granted
+                .contains(&Permission::Storage)
+        );
+    }
+
+    #[test]
+    fn looking_again_finds_what_was_added_and_forgets_what_went() {
+        let tmp = TempDir::new();
+        let mut app = app_with_plugins(&tmp);
+        std::fs::remove_dir_all(tmp.path().join("plugins/quiet")).unwrap();
+        tmp.write("plugins/late/plugin.toml", plugin_manifest("late", "", ""));
+        tmp.write("plugins/bad/plugin.toml", "nonsense [");
+        let _ = app.update(Message::PluginsRescan);
+        let ids: Vec<&str> = app
+            .plugins()
+            .installed
+            .iter()
+            .map(|p| p.id().as_str())
+            .collect();
+        assert_eq!(ids, ["future", "late", "word-count"]);
+        assert_eq!(app.plugins().skipped.len(), 1);
+        drop(crate::view::view(&{
+            let mut app = app;
+            let _ = app.update(Message::Open(Page::Settings));
+            app
+        }));
     }
 
     #[test]

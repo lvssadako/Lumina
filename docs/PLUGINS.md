@@ -4,14 +4,26 @@ A Lumina plugin is a folder containing a `plugin.toml` manifest and the entry
 file it points to. The manifest format and the permission model are implemented
 and validated by the `lumina-plugin` crate.
 
-> **The plugin runtime exists as a library and the application does not use it
+> **The plugin runtime exists as a library and the window does not run plugins
 > yet.** Plugins are WebAssembly modules, see
 > [ADR 0002](adr/0002-plugin-runtime.md); `entry` is a `.wasm` file. The runtime
-> (`lumina-plugin-host`) loads and runs them with every permission enforced, but
-> nothing in the window loads, lists or asks the user about plugins, and nothing
-> runs plugins in a release. The manifest below is stable enough to build tooling
+> (`lumina-plugin-host`) loads and runs them with every permission enforced.
+> Settings, "Plugins", lists the plugins in the plugins folder, shows what each
+> asks for (sensitive permissions are marked and warned about) and lets the user
+> turn each on and allow each permission separately; both start off, a
+> permission can only be allowed if the manifest asked for it, and the choices
+> are kept in `settings.toml`. Nothing runs a plugin yet, and nothing runs
+> plugins in a release. The manifest below is stable enough to build tooling
 > around; the interface in [Writing a plugin](#writing-a-plugin) is not stable
 > before Lumina 1.0.
+>
+> ## Where plugins go
+>
+> One folder per plugin, named after its id, in the `plugins` folder next to the
+> `themes` folder (`LUMINA_PLUGINS_DIR` overrides it): `plugins/word-count/` with
+> `plugin.toml` and `main.wasm`. A folder whose name is not its manifest's id, or
+> whose manifest is not valid, is skipped and the reason is shown. At most 64
+> folders are looked at.
 
 ## Example
 
