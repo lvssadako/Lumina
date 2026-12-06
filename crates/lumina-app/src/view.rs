@@ -465,9 +465,9 @@ fn main_area(app: &App) -> Element<'_, Message> {
         Page::Home => "Home".to_owned(),
         Page::Server(id) => shell.server(id).map_or_else(
             || "Unknown server".to_owned(),
-            |s| {
-                let channel = shell.channel_name(id).unwrap_or("");
-                format!("{} · # {channel}", s.name)
+            |s| match shell.channel_name(id) {
+                Some(channel) => format!("{} · # {channel}", s.name),
+                None => s.name.clone(),
             },
         ),
         Page::Settings => "Settings".to_owned(),
@@ -970,10 +970,14 @@ fn account_section(app: &App) -> Element<'_, Message> {
                      password, and it cannot read or send messages with this sign-in."
                 } else {
                     "Signing in is not available in this version: the application that \
-                     Discord needs for it has not been registered yet. The servers and the \
-                     user you see are made up."
+                     Discord needs for it has not been registered yet."
                 }
-                .to_owned(),
+                .to_owned()
+                    + if account::available() || is_own(app) || app.is_signed_in() {
+                        ""
+                    } else {
+                        " The servers and the user you see are made up."
+                    },
             ));
             if let SignIn::Failed(problem) = sign_in {
                 section = section.push(text(problem).size(13).color(look.danger()));

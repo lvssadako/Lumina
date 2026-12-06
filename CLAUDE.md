@@ -9,8 +9,9 @@ Humans: see [CONTRIBUTING.md](CONTRIBUTING.md); the rules there apply to you too
 Its identity is wallpaper-driven themes (palette extracted from an image, blur
 and glass effects) plus a safe plugin system. It is **pre-alpha**: the file
 formats, a few safety types, a window shell on made-up data, the official
-tier's sign-in and a plugin runtime (not yet used by the window) exist; there is
-no session-tier Discord connection yet. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
+tier's sign-in, the session tier's sign-in and its read-only chat connection (never
+run against Discord) and a plugin runtime (not yet used by the window) exist.
+Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
 [docs/ROADMAP.md](docs/ROADMAP.md) before starting anything non-trivial.
 
 ## Commands
@@ -67,10 +68,13 @@ crates/lumina-app       binary `lumina`; the only crate that knows iced: window 
                         system's credential store (`os_store`) and what is kept in
                         it (`keep`), work done off the interface's thread
                         (`blocking`), the session tier's consent shown and
-                        remembered in Settings (`session`) and the sign-in
-                        with the account's credentials (`own_account`).
+                        remembered in Settings (`session`), the sign-in
+                        with the account's credentials (`own_account`) and
+                        the chat connection that follows it (`live`: the
+                        gateway on a thread of its own, read only).
                         Runs on made-up preview data until the user signs in; the
-                        sign-in shows the account and the server list only
+                        official sign-in shows the account and the server list
+                        only, the session tier also channels and messages
 themes/builtin/         built-in themes: `<id>.toml` (palette only) or `<id>/` with
                         theme.toml, wallpaper and PROVENANCE.toml (tests check all)
 docs/                   ARCHITECTURE, THEMES, PLUGINS, ROADMAP, adr/

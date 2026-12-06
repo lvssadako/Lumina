@@ -177,6 +177,34 @@ maintainer decides what to do about the header (see "Left open on purpose"). Unt
 then, a captcha (which Discord may well ask of a program that does not look like a
 browser) ends the sign-in with words saying that Lumina does not solve captchas.
 
+**What was built next: the chat connection (2026-12-06).** After the sign-in the
+window opens the gateway for the account (`lumina-app::live`, on a thread of
+its own, over `lumina_discord::connection::run`). What it does and does not do:
+
+- It identifies **without intents** (a user's account has none) and without
+  `capabilities`, so Discord sends its older, plain shape of events, which is
+  what `lumina_discord::gateway` reads. The identify message still says
+  `lumina` for the browser and the device: it does not present Lumina as
+  Discord's own app.
+- The ready of a user's account describes the servers in full (name and
+  channels), so `State` takes them in at once (`Ready::described`); a bot's
+  ready only names them and each follows as an event.
+- The newest messages of a channel are read over REST the first time the
+  channel is opened in a run (`rest::history_url`, `parse_history`), under the
+  same bounded window and budget as live messages. A failure says why in
+  words, with a button to try again.
+- It **only reads**. Nothing is sent but the protocol's keep-alive; there is no
+  composer, no reply, no reaction and no automatic answer (requirement 5 of
+  `CLAUDE.md`).
+- The window says how the connection is going and that the account is unofficial
+  at all times. It ends when the user signs out or turns the tier off, and what
+  a run that was ended still reports is ignored.
+- **Not built:** subscriptions (for large servers a user's account is sent only
+  the events of the servers it asks to follow, so live messages may not arrive
+  for them until it does; history over REST still works), direct messages,
+  presence, typing, and everything that sends. Like the sign-in, it was written
+  from the community's notes and **has never been run against Discord**.
+
 ## Consequences
 
 - `lumina-discord` grows around the two tiers: an `Access` type that says which

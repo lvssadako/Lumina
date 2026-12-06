@@ -9,6 +9,10 @@
 //! ([`bearer`]), what a status means ([`check_status`]) and how to read the
 //! bodies ([`parse_user`], [`parse_guilds`]).
 //!
+//! The session tier asks the same two questions with the user's own token
+//! ([`user_token`]) and one more, which the official tier cannot: the newest
+//! messages of a channel ([`history_url`], [`parse_history`]).
+//!
 //! Bodies come from a server across the network, so they are size-capped,
 //! parsed into the checked types of this crate, and anything odd is an error.
 
