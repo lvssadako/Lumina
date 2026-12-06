@@ -6,6 +6,7 @@ use lumina_discord::login::{
 };
 use lumina_discord::oauth::{self, Login, Tokens};
 use lumina_discord::rest::{self, Authorization, Endpoint, RestError};
+use lumina_discord::write::{self, Write as Change};
 use lumina_discord::{Guild, Limits, Message, Snowflake, Token, User};
 use thiserror::Error;
 use ureq::Agent;
@@ -234,6 +235,52 @@ impl HttpsClient {
         Self::finish(result)
     }
 
+    /// Makes one write, with the token of a session-tier sign-in. No retry: the
+    /// request is made once, and whatever happens is the answer.
+    fn write_url(
+        &self,
+        change: &Change,
+        authorization: &Authorization,
+    ) -> Result<Response, HttpError> {
+        let url = self.at(change.url());
+        let json = "application/json";
+        let result = match (change.method(), change.body()) {
+            (write::Method::Post, Some(body)) => self
+                .agent
+                .post(url)
+                .header("Authorization", authorization.as_str())
+                .content_type(json)
+                .send(body.as_bytes()),
+            (write::Method::Patch, Some(body)) => self
+                .agent
+                .patch(url)
+                .header("Authorization", authorization.as_str())
+                .content_type(json)
+                .send(body.as_bytes()),
+            (write::Method::Post, None) => self
+                .agent
+                .post(url)
+                .header("Authorization", authorization.as_str())
+                .send_empty(),
+            (write::Method::Patch, None) => self
+                .agent
+                .patch(url)
+                .header("Authorization", authorization.as_str())
+                .send_empty(),
+            (write::Method::Put, _) => self
+                .agent
+                .put(url)
+                .header("Authorization", authorization.as_str())
+                .send_empty(),
+            (write::Method::Delete, _) => self
+                .agent
+                .delete(url)
+                .header("Authorization", authorization.as_str())
+                .call(),
+        };
+        Self::finish(result)
+    }
+
     fn post_json(
         &self,
         request: &login::Request,
@@ -419,6 +466,34 @@ impl HttpsClient {
             .map_err(AskError::from)?;
         rest::check_status(response.status, response.retry_after.as_deref())?;
         Ok(rest::parse_history(&response.body)?)
+    }
+
+    /// Writes something as the account (a message, an edit, a deletion, a
+    /// reaction) with the token of a session-tier sign-in, once. Gives back the
+    /// message Discord made or changed for a send and an edit, and `None` for
+    /// the writes that answer with nothing.
+    ///
+    /// This is only ever called for something the user just did in the window:
+    /// it is not repeated here if the network fails, because a repeat could
+    /// post twice or undo what the user did next.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError`]; a token that is no longer accepted is
+    /// [`RestError::Unauthorized`], a place or a message the account may not
+    /// write to is [`RestError::Refused`] (403, 404), and "too many requests" is
+    /// [`RestError::RateLimited`] with how long to wait. If the write was
+    /// accepted but the answer is not a message, that is [`RestError::Malformed`]:
+    /// the write may have happened.
+    pub fn write(&self, token: &Token, change: &Change) -> Result<Option<Message>, SessionError> {
+        let response = self
+            .write_url(change, &rest::user_token(token))
+            .map_err(AskError::from)?;
+        rest::check_status(response.status, response.retry_after.as_deref())?;
+        if response.body.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(rest::parse_message(&response.body)?))
     }
 
     /// Asks who the user is and which servers they are in.
@@ -1025,5 +1100,194 @@ mod tests {
             "{lower}"
         );
         assert!(!lower.contains("bearer"), "{lower}");
+    }
+
+    const SENT: &str = r#"{"id":"900","channel_id":"77","author":{"id":"2","username":"bo"},
+        "content":"hello there","timestamp":"2021-03-04T05:06:07+00:00","nonce":"42"}"#;
+
+    fn id(number: u64) -> Snowflake {
+        Snowflake::new(number).unwrap()
+    }
+
+    fn draft(text: &str) -> write::Draft {
+        write::Draft::new(text).unwrap()
+    }
+
+    #[test]
+    fn a_message_is_sent_once_with_the_bare_token_and_its_nonce() {
+        let (origin, server) = serve(vec![reply("200 OK", "", SENT)]);
+        let sent = client(&origin)
+            .write(
+                &Token::new("the.account.token"),
+                &Change::send(
+                    id(77),
+                    &draft("hello there"),
+                    Some(id(5)),
+                    write::Nonce::new(42),
+                ),
+            )
+            .unwrap()
+            .expect("the message that was made");
+        assert_eq!((sent.id.get(), sent.content.as_str()), (900, "hello there"));
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 1);
+        let request = &seen[0];
+        assert!(
+            request.starts_with("POST /api/v10/channels/77/messages HTTP/1.1"),
+            "{request}"
+        );
+        let lower = request.to_ascii_lowercase();
+        assert!(
+            lower.contains("authorization: the.account.token\r\n"),
+            "{lower}"
+        );
+        assert!(!lower.contains("bearer"), "{lower}");
+        assert!(lower.contains("content-type: application/json"), "{lower}");
+        assert!(lower.contains("lumina/"), "it says what it is: {lower}");
+        assert!(request.contains(r#""content":"hello there""#), "{request}");
+        assert!(request.contains(r#""nonce":"42""#), "{request}");
+        assert!(request.contains(r#""message_id":"5""#), "{request}");
+    }
+
+    #[test]
+    fn an_edit_a_deletion_and_a_reaction_use_their_own_methods_and_addresses() {
+        let (origin, server) = serve(vec![
+            reply("200 OK", "", SENT),
+            reply("204 No Content", "", ""),
+            reply("204 No Content", "", ""),
+            reply("204 No Content", "", ""),
+        ]);
+        let client = client(&origin);
+        let token = Token::new("tok");
+        let thumbs = lumina_discord::ReactionEmoji {
+            id: None,
+            name: Some("👍".to_owned()),
+        };
+        let edited = client
+            .write(&token, &Change::edit(id(77), id(900), &draft("fixed")))
+            .unwrap();
+        assert!(edited.is_some());
+        assert_eq!(
+            client
+                .write(&token, &Change::delete(id(77), id(900)))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            client
+                .write(&token, &Change::react(id(77), id(900), &thumbs).unwrap())
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            client
+                .write(&token, &Change::unreact(id(77), id(900), &thumbs).unwrap())
+                .unwrap(),
+            None
+        );
+        let seen = server.join().unwrap();
+        let heads: Vec<&str> = seen.iter().map(|r| r.lines().next().unwrap()).collect();
+        assert_eq!(
+            heads,
+            [
+                "PATCH /api/v10/channels/77/messages/900 HTTP/1.1",
+                "DELETE /api/v10/channels/77/messages/900 HTTP/1.1",
+                "PUT /api/v10/channels/77/messages/900/reactions/%F0%9F%91%8D/@me HTTP/1.1",
+                "DELETE /api/v10/channels/77/messages/900/reactions/%F0%9F%91%8D/@me HTTP/1.1",
+            ]
+        );
+        assert!(seen[0].contains(r#""content":"fixed""#));
+    }
+
+    #[test]
+    fn a_refusal_a_wait_and_a_bad_answer_are_told_apart() {
+        let (origin, server) = serve(vec![
+            reply(
+                "403 Forbidden",
+                "",
+                r#"{"message":"Missing Permissions","code":50013}"#,
+            ),
+            reply("404 Not Found", "", "{}"),
+            reply("401 Unauthorized", "", "{}"),
+            reply(
+                "429 Too Many Requests",
+                "Retry-After: 3\r\n",
+                r#"{"retry_after":3}"#,
+            ),
+            reply("500 Internal Server Error", "", ""),
+            reply("200 OK", "", r#"{"not":"a message"}"#),
+        ]);
+        let client = client(&origin);
+        let token = Token::new("tok");
+        let write = || client.write(&token, &Change::delete(id(77), id(900)));
+        let rest_error = |result: Result<Option<Message>, SessionError>| match result {
+            Err(SessionError::Rest(error)) => error,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(rest_error(write()), RestError::Refused(403));
+        assert_eq!(rest_error(write()), RestError::Refused(404));
+        assert_eq!(rest_error(write()), RestError::Unauthorized);
+        assert_eq!(
+            rest_error(write()),
+            RestError::RateLimited(Duration::from_secs(3))
+        );
+        assert_eq!(rest_error(write()), RestError::Server(500));
+        assert_eq!(rest_error(write()), RestError::Malformed);
+        assert_eq!(server.join().unwrap().len(), 6, "each was asked once");
+    }
+
+    #[test]
+    fn a_write_that_fails_in_the_network_is_not_repeated() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let counter = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+            let mut connections = 0;
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        connections += 1;
+                        stream.set_nonblocking(false).unwrap();
+                        let _ = read_request(&mut stream);
+                        // Close without answering.
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(10)),
+                }
+            }
+            connections
+        });
+        let error = client(&origin)
+            .write(
+                &Token::new("tok"),
+                &Change::send(id(77), &draft("once"), None, write::Nonce::new(1)),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, SessionError::Http(HttpError::Network(_))),
+            "{error:?}"
+        );
+        assert_eq!(counter.join().unwrap(), 1, "the request was made once");
+        // The error says what went wrong and not what was being sent.
+        assert!(!error.to_string().contains("once"));
+    }
+
+    #[test]
+    fn a_write_is_never_followed_to_another_address() {
+        let (origin, server) = serve(vec![reply(
+            "307 Temporary Redirect",
+            "Location: http://127.0.0.1:9/elsewhere\r\n",
+            "",
+        )]);
+        let result = client(&origin).write(
+            &Token::new("tok"),
+            &Change::send(id(77), &draft("hi"), None, write::Nonce::new(1)),
+        );
+        // A redirect is a refusal, and the token did not go along.
+        assert!(
+            matches!(result, Err(SessionError::Rest(RestError::Refused(307)))),
+            "{result:?}"
+        );
+        assert_eq!(server.join().unwrap().len(), 1);
     }
 }

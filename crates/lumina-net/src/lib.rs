@@ -8,7 +8,9 @@
 //! - [`HttpsClient`]: the HTTPS requests of the official tier (who the user is,
 //!   which servers they are in, the exchange of the sign-in's tokens).
 //!   The session tier's sign-in with the account's credentials goes through the
-//!   same client ([`HttpsClient::sign_in`]).
+//!   same client ([`HttpsClient::sign_in`]), and so do the writes of the user's
+//!   own acts ([`HttpsClient::write`]: a message, an edit, a deletion, a
+//!   reaction), each made once and never repeated here.
 //! - [`PictureClient`]: fetches avatars, server icons and attached images from
 //!   Discord's content network, with no credential in the request.
 //! - [`CallbackServer`]: the loopback listener the browser returns to after
