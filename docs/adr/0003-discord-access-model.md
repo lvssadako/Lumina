@@ -80,6 +80,35 @@ tier, and the window says which tier is active.
    and Lumina only does what the user does in the interface (no automation,
    self-bots, mass actions, scraping or auto-replies).
 
+### The session tier may write, as the user's own acts (decided 2026-12-06)
+
+The maintainer allowed the session tier to **send messages, reply, react, edit
+and delete**, which the first version of this tier did not do. Requirement 5
+(no automation) is the limit, and it is kept in the code and in the tests:
+
+- Every write is an act of the user in the window: a press on a button or on
+  Enter. Nothing is written on a timer, in answer to a message, by a plugin or
+  at start-up, and the text of a write comes only from what the user typed or
+  picked. A plugin's `send_message` stays "not available": allowing plugins to
+  send is a separate decision.
+- One request at a time, **no retry** and no queue. A press that arrives while
+  one is in flight does nothing. A refusal or a "wait" from Discord is shown in
+  words and the text is kept for the user to decide; a request that failed in
+  the network is not repeated on its own. Each send carries a `nonce` that
+  Discord checks, so that the network repeating a request cannot post twice.
+- Only in the session tier, with the connection up. The official tier cannot
+  write at all (its scopes are `identify` and `guilds`), and the preview
+  never writes.
+- Text is checked before it is sent (`write::Draft`: something in it, at most
+  2000 characters) and never cut: the user decides what to leave out. It is
+  never logged or printed, not even in a `Debug`. A message can be edited or
+  deleted only if it is the account's own.
+- The notice already says "Everything it sends is sent from your account" and
+  "Lumina only does what you do in its window", so it is not changed; the
+  maintainer still has to check it against Discord's terms before any release.
+- Like everything of this tier it is written from the community's notes and
+  **has never been run against Discord**.
+
 ### Left open on purpose
 
 These need the maintainer before the matching code is written:

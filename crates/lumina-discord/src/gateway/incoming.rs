@@ -171,6 +171,21 @@ pub struct MessageEdit {
     pub embeds: Option<Vec<Embed>>,
 }
 
+impl MessageEdit {
+    /// What an edit says when the whole message is known, as it is after the
+    /// account edited one: its text, when it was edited and its cards.
+    #[must_use]
+    pub fn of(message: &Message) -> Self {
+        Self {
+            id: message.id,
+            channel_id: message.channel_id,
+            content: Some(message.content.clone()),
+            edited: message.edited,
+            embeds: Some(message.embeds.clone()),
+        }
+    }
+}
+
 /// The most messages one bulk deletion is taken to name.
 pub const MAX_BULK: usize = 1_000;
 
@@ -1221,5 +1236,20 @@ mod tests {
                 "{name} {data}"
             );
         }
+    }
+
+    #[test]
+    fn an_edit_can_be_made_from_the_whole_message() {
+        let message: Message = serde_json::from_str(
+            r#"{"id":"7","channel_id":"5","author":{"id":"3","username":"me"},
+                "content":"fixed","timestamp":"2024-01-01T00:00:00.000000+00:00",
+                "edited_timestamp":"2024-01-01T00:05:00.000000+00:00"}"#,
+        )
+        .unwrap();
+        let edit = MessageEdit::of(&message);
+        assert_eq!((edit.id.get(), edit.channel_id.get()), (7, 5));
+        assert_eq!(edit.content.as_deref(), Some("fixed"));
+        assert_eq!(edit.edited, message.edited);
+        assert_eq!(edit.embeds, Some(Vec::new()));
     }
 }

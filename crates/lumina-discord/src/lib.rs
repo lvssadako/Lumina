@@ -23,6 +23,9 @@
 //! - [`login`]: the session tier's sign-in with the account's own credentials
 //!   (email, password, second-factor code), as rules with no network, and the
 //!   types that hold a password and a code so that they cannot be logged.
+//! - [`write`]: what the session tier writes (a message, an edit, a deletion, a
+//!   reaction), checked and built as requests with no network; every one is an act
+//!   of the user, never automatic.
 //! - [`cdn`]: the addresses of pictures (avatars, server icons, attached images)
 //!   on Discord's content network, checked so that nothing else can be fetched.
 //! - [`CredentialStore`] and [`MemoryStore`]: where a [`Token`] is kept between
@@ -61,6 +64,7 @@ pub mod rest;
 mod snowflake;
 mod state;
 mod token;
+pub mod write;
 
 pub use access::{Access, Consent, ConsentError, NOTICE, NOTICE_VERSION, Notice};
 pub use credentials::{CredentialStore, MemoryStore, StoreError};

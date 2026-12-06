@@ -217,6 +217,24 @@ pub fn parse_guilds(body: &str) -> Result<Vec<Guild>, RestError> {
     Ok(guilds)
 }
 
+/// Reads the answer to a write that gives the message back (sending one, or
+/// editing one): the message, with its text cut to a showable length.
+///
+/// # Errors
+///
+/// [`RestError::TooLarge`] for a body over [`MAX_BODY_BYTES`],
+/// [`RestError::Malformed`] for one that is not a message.
+pub fn parse_message(body: &str) -> Result<Message, RestError> {
+    if body.len() > MAX_BODY_BYTES {
+        return Err(RestError::TooLarge);
+    }
+    let mut message: Message = serde_json::from_str(body).map_err(|_| RestError::Malformed)?;
+    if message.content.chars().count() > MAX_CONTENT_CHARS {
+        message.content = message.content.chars().take(MAX_CONTENT_CHARS).collect();
+    }
+    Ok(message)
+}
+
 /// Reads the answer to [`history_url`]: the messages, oldest first and each
 /// once, with the text of each cut to a showable length.
 ///
@@ -470,5 +488,38 @@ mod tests {
         ] {
             assert_eq!(parse_history(body), Err(RestError::Malformed), "{body}");
         }
+    }
+
+    #[test]
+    fn the_message_a_write_gives_back_is_read_and_cut() {
+        let long = "x".repeat(MAX_CONTENT_CHARS + 10);
+        let body = format!(
+            r#"{{"id":"7","channel_id":"5","author":{{"id":"3","username":"me"}},
+                "content":"{long}","timestamp":"2024-01-01T00:00:00.000000+00:00",
+                "nonce":"1","flags":0,"extra":[1]}}"#
+        );
+        let message = parse_message(&body).unwrap();
+        assert_eq!(message.id.get(), 7);
+        assert_eq!(message.content.chars().count(), MAX_CONTENT_CHARS);
+    }
+
+    #[test]
+    fn what_is_not_a_message_is_an_error_and_a_big_body_is_refused() {
+        for body in ["", "[]", "null", r#"{"id":"7"}"#, r#"{"message":"No."}"#] {
+            assert_eq!(parse_message(body), Err(RestError::Malformed), "{body}");
+        }
+        let huge = " ".repeat(MAX_BODY_BYTES + 1);
+        assert_eq!(parse_message(&huge), Err(RestError::TooLarge));
+    }
+
+    #[test]
+    fn a_write_that_was_refused_says_why_in_the_status_alone() {
+        assert_eq!(check_status(204, None), Ok(()));
+        assert_eq!(check_status(403, None), Err(RestError::Refused(403)));
+        assert_eq!(check_status(404, None), Err(RestError::Refused(404)));
+        assert_eq!(
+            check_status(429, Some("2.5")),
+            Err(RestError::RateLimited(Duration::from_millis(2500)))
+        );
     }
 }
