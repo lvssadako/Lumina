@@ -114,9 +114,20 @@ the session tier only behind its opt-in.
 - [x] The session tier's consent in the window: Settings, "Your own account"
       shows the notice, records that it was accepted (its version and the date,
       in the settings file; a record for another version is ignored), and turns
-      it off again by deleting the record and the credential of that tier. The
-      sign-in itself (email and password with the second factor the account has,
-      or a QR code) is not built (`lumina-app::session`)
+      it off again by deleting the record and the credential of that tier
+      (`lumina-app::session`)
+- [x] The session tier's sign-in with the account's credentials: email or phone
+      number, password and the second factor the account has (authenticator
+      app, text message, backup code); a captcha is not solved but said; the
+      token goes to the credential store and the window shows the account and
+      the servers, labelled "Own account (not official)". Written from the
+      community's notes on an interface Discord does not document and **never
+      run against Discord**; no channels or messages yet, because the chat
+      connection is not started from the window
+      (`lumina-discord::login`, `lumina-net`, `lumina-app::own_account`)
+- [ ] The session tier's QR code sign-in. Waits for the maintainer: the gateway
+      behind it is documented as accepting only the `Origin` of Discord's own
+      web client ([ADR 0003](adr/0003-discord-access-model.md))
 - [x] REST rate-limit bookkeeping without I/O (`RateLimiter`)
 - [x] What the connection knows, built from events, with a bounded window of
       messages per channel and in total (`State`)

@@ -96,6 +96,11 @@ These need the maintainer before the matching code is written:
   client say so, and copying the identity of Discord's own apps is not built.
   If that stops the session tier from working at all, the maintainer decides
   what to do; nobody picks a disguise silently.
+- **The QR sign-in's `Origin` header.** The gateway behind the QR code is
+  documented, by the community, as accepting only the origins of Discord's own
+  web client. The QR sign-in is not built until the maintainer decides what Lumina
+  may send there, or it is found to accept an honest client (see "What is not
+  built, and why: the QR code" below).
 - **Registering the `OAuth2` application.** Decided (see below), but only the
   maintainer can do it: the code cannot sign in until the application exists
   and its client id is put in the program.
@@ -142,11 +147,35 @@ mobile app. Pasting a token is not offered. So:
   to Discord and nowhere else; this changed its meaning, so `NOTICE_VERSION` was
   raised.
 - If Discord answers with a captcha or a check Lumina cannot answer, Lumina says
-  so and points to the QR code; it does not try to get round the check.
-- The QR code needs no password in Lumina at all, so it is the first thing offered.
+  so and stops; it does not try to get round the check. (It would point to the
+  QR code as the other way in, once that exists: see below.)
+- The QR code needs no password in Lumina at all, so it would be the first thing
+  offered.
 - Everything here is written against what is publicly known of an interface
   Discord does not document, and has never been tried against Discord. The sign-in
   may stop working at any time, and the window says it is unofficial.
+
+**What was built (2026-12-06).** The sign-in with credentials: the email or phone
+number, the password and, if the account has one, the second-factor code (an
+authenticator app, a text message that Lumina asks Discord to send, or a backup
+code). A security key is not supported (it needs a browser) and the sign-in says
+so. The rules are `lumina_discord::login` (no network), the requests are
+`lumina_net::HttpsClient::sign_in` and its siblings, and the window's steps are
+`lumina-app::own_account`. Lumina sends `Lumina/<version> (unofficial client)` as
+its `User-Agent` and nothing that says it is a browser or one of Discord's apps.
+A disabled or deleted account is *not* restored by it: that is done in Discord.
+
+**What is not built, and why: the QR code.** The community notes on the QR
+sign-in say that Discord's remote-authentication gateway only accepts a
+connection whose `Origin` header is one of Discord's own web addresses
+(`https://discord.com`, `https://ptb.discord.com`, `https://canary.discord.com`).
+Lumina is not that website; sending one of those would present it as Discord's own
+web client, which is what the point "How the session tier identifies itself" above
+rules out. So the QR sign-in is **not built, and waits for the maintainer**: either
+Discord's gateway turns out to accept a client that says what it is, or the
+maintainer decides what to do about the header (see "Left open on purpose"). Until
+then, a captcha (which Discord may well ask of a program that does not look like a
+browser) ends the sign-in with words saying that Lumina does not solve captchas.
 
 ## Consequences
 

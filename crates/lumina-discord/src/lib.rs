@@ -20,6 +20,9 @@
 //! - [`oauth`] and [`rest`]: the official tier's sign-in (`OAuth2` with PKCE, the
 //!   scopes `identify` and `guilds`) and its two questions, as rules with no
 //!   network and no randomness.
+//! - [`login`]: the session tier's sign-in with the account's own credentials
+//!   (email, password, second-factor code), as rules with no network, and the
+//!   types that hold a password and a code so that they cannot be logged.
 //! - [`CredentialStore`] and [`MemoryStore`]: where a [`Token`] is kept between
 //!   runs. The store backed by the operating system lives in the application.
 //! - [`State`]: the account, the servers and a bounded window of recent messages
@@ -47,6 +50,7 @@ mod access;
 pub mod connection;
 mod credentials;
 pub mod gateway;
+pub mod login;
 mod model;
 pub mod oauth;
 mod rate_limit;

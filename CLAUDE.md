@@ -48,7 +48,9 @@ crates/lumina-discord   Discord layer, no sockets: redacting `Token`, access tie
                         the loop that keeps it alive over a `Socket` trait
                         (`connection`), the official tier's sign-in rules (`oauth`:
                         PKCE, scopes, callback checks, token parsing; `rest`:
-                        account and server list) and `State`, the bounded read
+                        account and server list), the session tier's sign-in
+                        rules (`login`: redacting `Password`/`SecondFactorCode`,
+                        requests, answers) and `State`, the bounded read
                         model the window shows
 crates/lumina-net       the network, the only crate with sockets and TLS (rustls, ring):
                         the gateway WebSocket, the HTTPS client of the official
@@ -65,7 +67,8 @@ crates/lumina-app       binary `lumina`; the only crate that knows iced: window 
                         system's credential store (`os_store`) and what is kept in
                         it (`keep`), work done off the interface's thread
                         (`blocking`), the session tier's consent shown and
-                        remembered in Settings (`session`).
+                        remembered in Settings (`session`) and the sign-in
+                        with the account's credentials (`own_account`).
                         Runs on made-up preview data until the user signs in; the
                         sign-in shows the account and the server list only
 themes/builtin/         built-in themes: `<id>.toml` (palette only) or `<id>/` with
@@ -148,7 +151,7 @@ Dependency rules (details in ARCHITECTURE.md):
 | --- | --- | --- |
 | ~~UI framework~~ | [ADR 0001](docs/adr/0001-ui-framework.md): **iced**, accepted 2026-12-05 | nothing; UI work may start |
 | ~~Plugin runtime~~ | [ADR 0002](docs/adr/0002-plugin-runtime.md): **WebAssembly (wasmi)**, accepted 2026-12-06 | nothing; the runtime may be built, but not shipped in a release without the maintainer's go-ahead |
-| ~~How Lumina talks to Discord~~ | [ADR 0003](docs/adr/0003-discord-access-model.md): **official APIs by default, session access only as a labelled opt-in** (option C), accepted 2026-12-06 | nothing, except the points it leaves open (distribution, notice text, registering the `OAuth2` application and its client id; the official tier itself signs in with an `OAuth2` application, decided 2026-12-06; the session tier signs in with the account's credentials or a QR code, decided 2026-12-06, and identifies itself honestly as Lumina, never as Discord's own app): ask the maintainer |
+| ~~How Lumina talks to Discord~~ | [ADR 0003](docs/adr/0003-discord-access-model.md): **official APIs by default, session access only as a labelled opt-in** (option C), accepted 2026-12-06 | nothing, except the points it leaves open (distribution, notice text, registering the `OAuth2` application and its client id; the official tier itself signs in with an `OAuth2` application, decided 2026-12-06; the session tier signs in with the account's credentials or a QR code, decided 2026-12-06, and identifies itself honestly as Lumina, never as Discord's own app; the QR code is not built because its gateway wants the `Origin` of Discord's own web client): ask the maintainer |
 
 If a task needs one of these, **stop and ask the maintainer** rather than picking
 silently. If the maintainer decides, update the ADR (status, decision,

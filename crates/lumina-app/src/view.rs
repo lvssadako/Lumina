@@ -11,7 +11,7 @@ use iced::{
         button, checkbox, column, container, image, row, scrollable, space, stack, text, text_input,
     },
 };
-use lumina_discord::{Access, Message as Chat, Snowflake, Timestamp};
+use lumina_discord::{Access, Message as Chat, Snowflake, Timestamp, login::Method};
 use lumina_theme::{InstalledTheme, Scheme};
 
 use crate::{
@@ -20,6 +20,7 @@ use crate::{
     import::State,
     keys,
     look::{Control, Surface, color},
+    own_account::{Field, Step, Typed},
     shell::{ChannelId, Entry, Page, Presence, Server, ServerId},
     when::when,
 };
@@ -194,7 +195,10 @@ fn sidebar(app: &App) -> Element<'_, Message> {
         Page::Home => (
             "Direct messages".to_owned(),
             note(
-                if app.is_signed_in() {
+                if is_own(app) {
+                    "Lumina is not connected to Discord's chat yet, so direct messages \
+                     are not shown."
+                } else if app.is_signed_in() {
                     "Direct messages are not available with this sign-in."
                 } else {
                     "No conversations in the preview."
@@ -283,6 +287,13 @@ fn channel_list(app: &App, server: ServerId) -> Element<'_, Message> {
         }
     }))
     .spacing(2);
+    if is_own(app) {
+        // Signed in as the user, but the connection to the chat is not built.
+        return note(
+            "Lumina is not connected to Discord's chat yet, so channels are not shown.",
+            app,
+        );
+    }
     if app.is_signed_in() {
         // The official sign-in lists the servers and nothing inside them.
         return note("Channels are not available with this sign-in.", app);
@@ -295,6 +306,11 @@ fn channel_list(app: &App, server: ServerId) -> Element<'_, Message> {
     container(column![list, note("These channels are made up.", app)].spacing(10))
         .padding(Padding::from([0.0, 8.0]))
         .into()
+}
+
+/// Whether the user is signed in with their own account.
+fn is_own(app: &App) -> bool {
+    app.access() == Some(Access::Session)
 }
 
 fn note<'a>(message: &'static str, app: &'a App) -> Element<'a, Message> {
@@ -369,7 +385,13 @@ fn user_bar(app: &App) -> Element<'_, Message> {
 
     // The status is a toy of the preview: with a real account it would look as
     // if it were sent to Discord, which it is not.
-    let status: Element<'_, Message> = if app.is_signed_in() {
+    let status: Element<'_, Message> = if app.access() == Some(Access::Session) {
+        // Always on screen while the riskier tier is in use (ADR 0003).
+        text("Own account (not official)")
+            .size(12)
+            .color(look.warning())
+            .into()
+    } else if app.is_signed_in() {
         text("Signed in").size(12).color(look.muted()).into()
     } else {
         button(
@@ -495,7 +517,21 @@ fn home_page(app: &App) -> Element<'_, Message> {
             .on_press(Message::Open(Page::Settings))
             .style(move |_theme, status| look.control(Control::Primary, status))
     };
-    let body = if app.is_signed_in() {
+    let body = if is_own(app) {
+        column![
+            text("You are signed in with your own account")
+                .font(bold())
+                .size(15),
+            text(
+                "Lumina can show who you are and which servers you are in. Channels, \
+                 messages and direct messages need the connection to Discord's chat, \
+                 which Lumina does not have yet."
+            )
+            .size(14)
+            .color(look.muted()),
+            to_settings("Account and themes"),
+        ]
+    } else if app.is_signed_in() {
         column![
             text("You are signed in").font(bold()).size(15),
             text(
@@ -542,10 +578,14 @@ fn official_server_page<'a>(app: &'a App, server: &'a Server) -> Element<'a, Mes
             text("Only the list of servers is available")
                 .font(bold())
                 .size(15),
-            text(
+            text(if is_own(app) {
+                "Lumina is signed in with your own account and can show that you are in \
+                 this server, but it is not connected to Discord's chat yet, so it \
+                 cannot show its channels or messages."
+            } else {
                 "Lumina is signed in with Discord's official APIs, which let it show \
                  that you are in this server but not read its channels or messages."
-            )
+            })
             .size(14)
             .color(look.muted()),
         ]
@@ -910,14 +950,7 @@ fn session_section(app: &App) -> Element<'_, Message> {
             .spacing(8),
         );
     } else if let Some(consent) = session.consent() {
-        section = section
-            .push(text("You accepted the notice about signing in with your own account.").size(15))
-            .push(muted(format!(
-                "Accepted on {}. Signing in with your own account is not built yet: \
-                 Lumina still shows only what the official APIs give.",
-                crate::when::date(consent.accepted_at())
-            )))
-            .push(action("Turn this off", Message::SessionTurnedOff));
+        section = section.push(own_account_controls(app, consent.accepted_at()));
     } else {
         section = section
             .push(muted(
@@ -932,6 +965,224 @@ fn session_section(app: &App) -> Element<'_, Message> {
     }
     if let Some(problem) = app.session_problem() {
         section = section.push(text(problem).size(13).color(look.warning()));
+    }
+    section.into()
+}
+
+/// The sign-in with the account's own credentials, once the notice was
+/// accepted: the form, the code, the account, and the way to turn it all off.
+#[allow(clippy::too_many_lines)] // One screen per step, kept together to read in order.
+fn own_account_controls(app: &App, accepted_at: u64) -> Element<'_, Message> {
+    let look = app.look();
+    let own = app.own_account();
+    let busy = own.is_busy();
+    let button_of = |label: &'static str, message: Option<Message>, control: Control| {
+        button(text(label).size(14))
+            .padding(Padding::from([8.0, 18.0]))
+            .on_press_maybe(message)
+            .style(move |_theme, status| look.control(control, status))
+    };
+    let muted = |words: String| text(words).size(13).color(look.muted());
+    let field = |label: &'static str, placeholder: &'static str, which: Field, secure: bool| {
+        let input = text_input(placeholder, own.field(which))
+            .on_input_maybe(
+                (!busy)
+                    .then_some(move |typed: String| Message::OwnEdited(which, Typed::new(typed))),
+            )
+            .on_submit_maybe((!busy).then_some(Message::OwnSubmitted))
+            .secure(secure)
+            .size(14)
+            .padding(Padding::from([8.0, 10.0]))
+            .style(move |_theme, status| look.input(status));
+        column![text(label).size(13).color(look.muted()), input].spacing(4)
+    };
+    let turn_off = button_of(
+        "Turn this off",
+        (!busy).then_some(Message::SessionTurnedOff),
+        Control::Bar,
+    );
+
+    let mut section = column![].spacing(10);
+    match own.step() {
+        Step::Idle => {
+            let can = app.sign_in().can_start();
+            section = section
+                .push(
+                    text("You accepted the notice about signing in with your own account.")
+                        .size(15),
+                )
+                .push(muted(format!(
+                    "Accepted on {}. Sign in here with the email address (or phone number) \
+                     and the password of your account, and the second-factor code if it has \
+                     one. Lumina sends them to Discord and nowhere else, and does not keep \
+                     them.",
+                    crate::when::date(accepted_at)
+                )));
+            if !can {
+                section = section.push(muted(
+                    "Sign out of the other sign-in first: only one account is used at a time."
+                        .to_owned(),
+                ));
+            }
+            section = section.push(
+                row![
+                    button_of(
+                        "Sign in with my account",
+                        can.then_some(Message::OwnStarted),
+                        Control::Primary
+                    ),
+                    turn_off,
+                ]
+                .spacing(8),
+            );
+        }
+        Step::Entering | Step::SigningIn => {
+            section = section
+                .push(text("Sign in with your own account").font(bold()).size(16))
+                .push(field(
+                    "Email address or phone number",
+                    "you@example.com",
+                    Field::Identifier,
+                    false,
+                ))
+                .push(field(
+                    "Password",
+                    "Your Discord password",
+                    Field::Password,
+                    true,
+                ));
+            let label = if busy { "Signing in…" } else { "Sign in" };
+            section = section.push(
+                row![
+                    button_of(
+                        label,
+                        (!busy).then_some(Message::OwnSubmitted),
+                        Control::Primary
+                    ),
+                    button_of(
+                        "Cancel",
+                        (!busy).then_some(Message::OwnCancelled),
+                        Control::Bar
+                    ),
+                ]
+                .spacing(8),
+            );
+        }
+        Step::Code(code) | Step::Verifying(code) | Step::Texting(code) => {
+            section = section.push(
+                text("Your account asks for a second-factor code")
+                    .font(bold())
+                    .size(16),
+            );
+            let methods = code.methods();
+            if methods.len() > 1 {
+                let choices = methods.iter().fold(row![].spacing(6), |choices, &method| {
+                    let (label, chosen) = match method {
+                        Method::Totp => ("Authenticator app", code.method() == Method::Totp),
+                        Method::Sms => ("Text message", code.method() == Method::Sms),
+                        Method::Backup => ("Backup code", code.method() == Method::Backup),
+                    };
+                    choices.push(
+                        button(text(label).size(13))
+                            .padding(Padding::from([6.0, 12.0]))
+                            .on_press_maybe((!busy).then_some(Message::OwnMethodChosen(method)))
+                            .style(move |_theme, status| {
+                                look.control(Control::Row { selected: chosen }, status)
+                            }),
+                    )
+                });
+                section = section.push(choices);
+            }
+            section = section.push(muted(match code.method() {
+                Method::Totp => {
+                    "Type the code your authenticator app shows (or one of your backup codes)."
+                        .to_owned()
+                }
+                Method::Backup => "Type one of your backup codes.".to_owned(),
+                Method::Sms => match code.texted() {
+                    Some(phone) if !phone.is_empty() => {
+                        format!("A text message with a code was sent to {phone}. Type it here.")
+                    }
+                    Some(_) => "A text message with a code was sent. Type it here.".to_owned(),
+                    None => "Ask for a text message with the code, then type it here.".to_owned(),
+                },
+            }));
+            section = section.push(field("Code", "123456", Field::Code, false));
+            let mut buttons = row![button_of(
+                if matches!(own.step(), Step::Verifying(_)) {
+                    "Checking…"
+                } else {
+                    "Send the code"
+                },
+                (!busy).then_some(Message::OwnSubmitted),
+                Control::Primary,
+            ),]
+            .spacing(8);
+            if methods.contains(&Method::Sms) && code.method() == Method::Sms {
+                buttons = buttons.push(button_of(
+                    if matches!(own.step(), Step::Texting(_)) {
+                        "Asking…"
+                    } else {
+                        "Text me a code"
+                    },
+                    (!busy).then_some(Message::OwnTextRequested),
+                    Control::Bar,
+                ));
+            }
+            buttons = buttons.push(button_of(
+                "Cancel",
+                (!busy).then_some(Message::OwnCancelled),
+                Control::Bar,
+            ));
+            section = section.push(buttons);
+        }
+        Step::Opening => {
+            section = section
+                .push(text("Opening your account…").size(15))
+                .push(turn_off);
+        }
+        Step::SignedIn => {
+            section = section
+                .push(text(format!("Signed in as {}", app.shell().user().name)).size(15))
+                .push(muted(format!("Access: {}", Access::Session.name())))
+                .push(muted(format!(
+                    "You are in {}. Lumina is not connected to Discord's chat yet, so it \
+                     shows your servers but not their channels or messages.",
+                    servers_label(app.shell().servers().len())
+                )))
+                .push(
+                    text(
+                        "You are signed in as yourself, from a program that is not Discord's \
+                         own. Discord can restrict or close the account for it. \"Turn this \
+                         off\" signs you out and deletes what Lumina kept.",
+                    )
+                    .size(13)
+                    .color(look.warning()),
+                )
+                .push(muted(
+                    if app.has_saved_session() {
+                        "You stay signed in on this computer until you sign out."
+                    } else {
+                        "Lumina is not keeping this sign-in: you will sign in again the next \
+                         time it starts."
+                    }
+                    .to_owned(),
+                ))
+                .push(keep_controls(app))
+                .push(
+                    row![
+                        button_of("Sign out", Some(Message::OwnSignedOut), Control::Bar),
+                        turn_off,
+                    ]
+                    .spacing(8),
+                );
+        }
+    }
+    if let Some(notice) = own.notice() {
+        section = section.push(text(notice.to_owned()).size(13).color(look.warning()));
+    }
+    if let Some(problem) = own.problem() {
+        section = section.push(text(problem.to_owned()).size(13).color(look.danger()));
     }
     section.into()
 }

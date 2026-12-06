@@ -27,14 +27,24 @@ sees your name and your list of servers, not their channels or messages,
 because Discord does not give those to an application over `OAuth2`. What it
 cannot do is not offered until you opt in to the session tier.
 
-You can see which tier is active in the window (today there is only the
-official one: Settings, Account, and the user bar say you are signed in), and
-you can switch the session
-tier off in Settings at any time. Settings, "Your own account", is where the
-notice below is shown: Lumina records that you accepted it (the notice's
-version and the date) and nothing else changes yet, because the sign-in of the
-session tier is not built. Switching it off signs you out and deletes the
-credential Lumina stored.
+You can see which tier is active in the window (Settings, Account, and the
+user bar say how you are signed in), and you can switch the session tier off in
+Settings at any time. Switching it off signs you out and deletes the credential
+Lumina stored.
+
+Settings, "Your own account", is where the notice below is shown. Lumina records
+that you accepted it (the notice's version and the date), and only then offers
+the sign-in. You type the email address (or phone number) and the password of
+the account and, if it has one, the second-factor code: from an authenticator
+app, from a text message that Lumina asks Discord to send, or a backup code. A
+security key cannot be used (it needs a browser). Lumina sends these to Discord
+and nowhere else and does not keep them; what Discord gives back to keep you
+signed in goes to your system's credential store if you left "Keep me signed
+in" on. While you are signed in this way the user bar says "Own account (not
+official)". Two things are not there yet: the connection to Discord's chat, so
+the window lists your servers but not their channels or messages; and the QR
+code sign-in (ADR 0003, "What is not built, and why"). If Discord asks for a
+captcha, Lumina says it does not solve them and stops.
 
 ## What Lumina will never do, in either tier
 
@@ -73,11 +83,10 @@ This is shown in full before the first session sign-in:
 >
 > - Lumina signs in as you. Everything it sends is sent from your account.
 > - You type your email, password and, if your account has one, your
->   second-factor code into Lumina itself, or scan a QR code with Discord's
->   mobile app. Lumina sends them to Discord and nowhere else, and never stores
->   them. Only what Discord gives back to keep you signed in is kept, in your
->   operating system's credential store; Lumina never shows it or writes it to a
->   file.
+>   second-factor code into Lumina itself. Lumina sends them to Discord and
+>   nowhere else, and never stores them. Only what Discord gives back to keep
+>   you signed in is kept, in your operating system's credential store; Lumina
+>   never shows it or writes it to a file.
 > - Lumina only does what you do in its window. It does not automate your
 >   account.
 > - You can turn this off in Settings at any time. That signs you out and

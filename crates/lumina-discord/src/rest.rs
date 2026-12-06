@@ -93,6 +93,14 @@ pub fn bearer(token: &Token) -> Authorization {
     Authorization(format!("Bearer {}", token.expose()))
 }
 
+/// How to present a session-tier token: as it is, which is how Discord takes the
+/// token of a user (an `OAuth2` access token is a bearer, [`bearer`]). It holds
+/// the token, so it prints as nothing but its length.
+#[must_use]
+pub fn user_token(token: &Token) -> Authorization {
+    Authorization(token.expose().to_owned())
+}
+
 /// Why a request did not give an answer to use.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum RestError {

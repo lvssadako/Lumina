@@ -1,6 +1,9 @@
 use std::fmt;
 use std::time::Duration;
 
+use lumina_discord::login::{
+    self, Challenge, Identifier, LoginError, Method, Outcome, Password, SecondFactorCode,
+};
 use lumina_discord::oauth::{self, Login, Tokens};
 use lumina_discord::rest::{self, Authorization, Endpoint, RestError};
 use lumina_discord::{Guild, Limits, Snowflake, Token, User};
@@ -37,6 +40,57 @@ pub enum SignInError {
     /// Discord did not grant the tokens.
     #[error(transparent)]
     Token(#[from] oauth::TokenError),
+}
+
+/// Why signing in with the account's own credentials did not work.
+#[derive(Debug, Error)]
+pub enum SessionError {
+    /// The network failed.
+    #[error(transparent)]
+    Http(#[from] HttpError),
+    /// Discord's answer was a refusal or was not understood.
+    #[error(transparent)]
+    Login(#[from] LoginError),
+    /// A question asked with the token was refused or not understood.
+    #[error(transparent)]
+    Rest(#[from] RestError),
+}
+
+/// Why one of the two questions about the account did not get an answer; it
+/// becomes the error of whichever sign-in asked.
+enum AskError {
+    Http(HttpError),
+    Rest(RestError),
+}
+
+impl From<HttpError> for AskError {
+    fn from(error: HttpError) -> Self {
+        Self::Http(error)
+    }
+}
+
+impl From<RestError> for AskError {
+    fn from(error: RestError) -> Self {
+        Self::Rest(error)
+    }
+}
+
+impl From<AskError> for SignInError {
+    fn from(error: AskError) -> Self {
+        match error {
+            AskError::Http(error) => Self::Http(error),
+            AskError::Rest(error) => Self::Rest(error),
+        }
+    }
+}
+
+impl From<AskError> for SessionError {
+    fn from(error: AskError) -> Self {
+        match error {
+            AskError::Http(error) => Self::Http(error),
+            AskError::Rest(error) => Self::Rest(error),
+        }
+    }
 }
 
 /// What a request got back. The body may hold tokens, so it does not print.
@@ -180,6 +234,21 @@ impl HttpsClient {
         Self::finish(result)
     }
 
+    fn post_json(
+        &self,
+        request: &login::Request,
+        authorization: Option<&Authorization>,
+    ) -> Result<Response, HttpError> {
+        let mut builder = self
+            .agent
+            .post(self.at(&request.url))
+            .content_type("application/json");
+        if let Some(authorization) = authorization {
+            builder = builder.header("Authorization", authorization.as_str());
+        }
+        Self::finish(builder.send(request.body.as_bytes()))
+    }
+
     fn post_form_url(&self, url: &str, form: &oauth::Form) -> Result<Response, HttpError> {
         let result = self
             .agent
@@ -241,6 +310,91 @@ impl HttpsClient {
         Ok(())
     }
 
+    /// Signs in with the account's own credentials (the session tier): the
+    /// account's token, or a ticket that a second-factor code goes with.
+    ///
+    /// The password is read here and nowhere else, to write the request; the
+    /// request body is overwritten once it has been sent. A captcha is never
+    /// solved: it comes back as [`LoginError::CaptchaRequired`].
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError`] if the network failed or Discord did not sign the
+    /// account in.
+    pub fn sign_in(
+        &self,
+        identifier: &Identifier,
+        password: &Password,
+    ) -> Result<Outcome, SessionError> {
+        let response = self.post_json(&login::login_request(identifier, password), None)?;
+        Ok(login::parse_login(
+            response.status,
+            response.retry_after.as_deref(),
+            &response.body,
+        )?)
+    }
+
+    /// Sends the second-factor code with the ticket and gets the account's
+    /// token.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError`]; a code that is not right is
+    /// [`LoginError::InvalidCode`].
+    pub fn second_factor(
+        &self,
+        challenge: &Challenge,
+        method: Method,
+        code: &SecondFactorCode,
+    ) -> Result<Token, SessionError> {
+        let request = login::second_factor_request(challenge, method, code);
+        let response = self.post_json(&request, None)?;
+        Ok(login::parse_second_factor(
+            response.status,
+            response.retry_after.as_deref(),
+            &response.body,
+        )?)
+    }
+
+    /// Has Discord send the second-factor code by text message. Gives the phone
+    /// number it went to, most of it hidden, if Discord said.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError`].
+    pub fn send_code_by_text(&self, challenge: &Challenge) -> Result<Option<String>, SessionError> {
+        let response = self.post_json(&login::sms_request(challenge), None)?;
+        Ok(login::parse_sms_sent(
+            response.status,
+            response.retry_after.as_deref(),
+            &response.body,
+        )?)
+    }
+
+    /// Ends the session at Discord, when the user turns the session tier off or
+    /// signs out. The caller forgets the token whether or not this worked.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError`] if the request failed or Discord refused.
+    pub fn sign_out(&self, token: &Token) -> Result<(), SessionError> {
+        let authorization = rest::user_token(token);
+        let response = self.post_json(&login::logout_request(), Some(&authorization))?;
+        rest::check_status(response.status, response.retry_after.as_deref())?;
+        Ok(())
+    }
+
+    /// Asks who the user is and which servers they are in, with the token of a
+    /// session-tier sign-in.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError`]; a token that is no longer accepted is
+    /// [`RestError::Unauthorized`]: the user has to sign in again.
+    pub fn session_account(&self, token: &Token) -> Result<(User, Vec<Guild>), SessionError> {
+        Ok(self.account_with(&rest::user_token(token))?)
+    }
+
     /// Asks who the user is and which servers they are in.
     ///
     /// # Errors
@@ -248,17 +402,16 @@ impl HttpsClient {
     /// [`SignInError`] if a request failed, the token is not accepted
     /// ([`RestError::Unauthorized`]: refresh it) or an answer was not understood.
     pub fn account(&self, access: &Token) -> Result<(User, Vec<Guild>), SignInError> {
-        let authorization = rest::bearer(access);
-        let user = self.ask(Endpoint::CurrentUser, &authorization)?;
-        let guilds = self.ask(Endpoint::CurrentUserGuilds, &authorization)?;
+        Ok(self.account_with(&rest::bearer(access))?)
+    }
+
+    fn account_with(&self, authorization: &Authorization) -> Result<(User, Vec<Guild>), AskError> {
+        let user = self.ask(Endpoint::CurrentUser, authorization)?;
+        let guilds = self.ask(Endpoint::CurrentUserGuilds, authorization)?;
         Ok((rest::parse_user(&user)?, rest::parse_guilds(&guilds)?))
     }
 
-    fn ask(
-        &self,
-        endpoint: Endpoint,
-        authorization: &Authorization,
-    ) -> Result<String, SignInError> {
+    fn ask(&self, endpoint: Endpoint, authorization: &Authorization) -> Result<String, AskError> {
         let response = self.get_url(&endpoint.url(), authorization)?;
         rest::check_status(response.status, response.retry_after.as_deref())?;
         Ok(response.body)
@@ -594,5 +747,205 @@ mod tests {
         };
         let shown = format!("{response:?}");
         assert!(!shown.contains("leak") && shown.contains("200"), "{shown}");
+    }
+
+    fn identifier() -> Identifier {
+        Identifier::new("me@example.invalid").unwrap()
+    }
+
+    fn password() -> Password {
+        Password::new("pass-word-secret".to_owned()).unwrap()
+    }
+
+    const TICKET: &str = r#"{"user_id":"1","mfa":true,"totp":true,"sms":true,
+        "ticket":"the-ticket","login_instance_id":"inst-1"}"#;
+
+    #[test]
+    fn signing_in_posts_json_with_no_authorization_and_says_it_is_lumina() {
+        let (origin, server) = serve(vec![reply(
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            r#"{"user_id":"1","token":"the.account.token"}"#,
+        )]);
+        let outcome = client(&origin).sign_in(&identifier(), &password()).unwrap();
+        let Outcome::SignedIn(signed_in) = outcome else {
+            panic!("expected a token");
+        };
+        assert_eq!(signed_in.token.expose(), "the.account.token");
+
+        let request = server.join().unwrap().remove(0);
+        assert!(
+            request.starts_with("POST /api/v9/auth/login HTTP/1.1\r\n"),
+            "{request}"
+        );
+        let lower = request.to_ascii_lowercase();
+        assert!(
+            lower.contains("content-type: application/json"),
+            "{request}"
+        );
+        assert!(!lower.contains("authorization:"), "{request}");
+        assert!(lower.contains("user-agent: lumina/"), "{request}");
+        assert!(lower.contains("(unofficial client)"), "{request}");
+        assert!(!lower.contains("x-super-properties"), "{request}");
+        let body: serde_json::Value =
+            serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["login"], "me@example.invalid");
+        assert_eq!(body["password"], "pass-word-secret");
+        assert_eq!(body["undelete"], false);
+    }
+
+    #[test]
+    fn a_second_factor_goes_with_the_ticket_and_gives_the_token() {
+        let (origin, server) = serve(vec![
+            reply("200 OK", "", TICKET),
+            reply("200 OK", "", r#"{"phone":"+*******0085"}"#),
+            reply("200 OK", "", r#"{"token":"the.account.token"}"#),
+        ]);
+        let client = client(&origin);
+        let Outcome::SecondFactor(challenge) = client.sign_in(&identifier(), &password()).unwrap()
+        else {
+            panic!("expected a challenge");
+        };
+        assert_eq!(
+            client.send_code_by_text(&challenge).unwrap().as_deref(),
+            Some("+*******0085")
+        );
+        let code = SecondFactorCode::new("123 456".to_owned()).unwrap();
+        let token = client
+            .second_factor(&challenge, Method::Sms, &code)
+            .unwrap();
+        assert_eq!(token.expose(), "the.account.token");
+
+        let seen = server.join().unwrap();
+        assert!(seen[1].starts_with("POST /api/v9/auth/mfa/sms/send HTTP/1.1"));
+        assert!(
+            seen[2].starts_with("POST /api/v9/auth/mfa/sms HTTP/1.1"),
+            "{}",
+            seen[2]
+        );
+        let body: serde_json::Value =
+            serde_json::from_str(seen[2].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["code"], "123456");
+        assert_eq!(body["ticket"], "the-ticket");
+        assert_eq!(body["login_instance_id"], "inst-1");
+    }
+
+    #[test]
+    fn what_discord_says_about_a_sign_in_is_told_apart() {
+        let cases: Vec<(Vec<u8>, LoginError)> = vec![
+            (
+                reply(
+                    "400 Bad Request",
+                    "",
+                    r#"{"captcha_key":["captcha-required"],"captcha_sitekey":"k","captcha_service":"hcaptcha"}"#,
+                ),
+                LoginError::CaptchaRequired,
+            ),
+            (
+                reply(
+                    "400 Bad Request",
+                    "",
+                    r#"{"errors":{"login":{"_errors":[{"code":"INVALID_LOGIN"}]}}}"#,
+                ),
+                LoginError::InvalidCredentials,
+            ),
+            (
+                reply("429 Too Many Requests", "Retry-After: 7\r\n", "{}"),
+                LoginError::RateLimited(Duration::from_secs(7)),
+            ),
+            (reply("502 Bad Gateway", "", ""), LoginError::Server(502)),
+            (reply("200 OK", "", "not json"), LoginError::Malformed),
+        ];
+        for (response, expected) in cases {
+            let (origin, server) = serve(vec![response]);
+            let error = client(&origin)
+                .sign_in(&identifier(), &password())
+                .unwrap_err();
+            assert!(
+                matches!(&error, SessionError::Login(login) if *login == expected),
+                "{error:?} vs {expected:?}"
+            );
+            // The words say nothing of the password or the answer.
+            assert!(!error.to_string().contains("pass-word-secret"));
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_wrong_code_and_a_dead_network_are_errors_that_say_so() {
+        let (origin, server) = serve(vec![
+            reply("200 OK", "", TICKET),
+            reply(
+                "400 Bad Request",
+                "",
+                r#"{"code":60008,"message":"Invalid two-factor code"}"#,
+            ),
+        ]);
+        let client = client(&origin);
+        let Outcome::SecondFactor(challenge) = client.sign_in(&identifier(), &password()).unwrap()
+        else {
+            panic!("expected a challenge");
+        };
+        let code = SecondFactorCode::new("000000".to_owned()).unwrap();
+        let error = client
+            .second_factor(&challenge, Method::Totp, &code)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            SessionError::Login(LoginError::InvalidCode)
+        ));
+        server.join().unwrap();
+
+        // Nothing listens there any more.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let gone = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let error = self::client(&gone)
+            .sign_in(&identifier(), &password())
+            .unwrap_err();
+        assert!(
+            matches!(error, SessionError::Http(HttpError::Network(_))),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn signing_out_presents_the_bare_token_and_the_account_is_read_with_it() {
+        let (origin, server) = serve(vec![
+            reply("204 No Content", "", ""),
+            reply("200 OK", "", USER),
+            reply("200 OK", "", GUILDS),
+            reply(
+                "401 Unauthorized",
+                "",
+                r#"{"message":"401: Unauthorized","code":0}"#,
+            ),
+        ]);
+        let client = client(&origin);
+        let token = Token::new("the.account.token");
+        client.sign_out(&token).unwrap();
+        let (user, guilds) = client.session_account(&token).unwrap();
+        assert_eq!(user.display_name(), "Nelly");
+        assert_eq!(guilds.len(), 2);
+        let error = client.session_account(&token).unwrap_err();
+        assert!(
+            matches!(error, SessionError::Rest(RestError::Unauthorized)),
+            "{error:?}"
+        );
+
+        let seen = server.join().unwrap();
+        assert!(
+            seen[0].starts_with("POST /api/v9/auth/logout HTTP/1.1"),
+            "{}",
+            seen[0]
+        );
+        for request in &seen {
+            let lower = request.to_ascii_lowercase();
+            assert!(
+                lower.contains("authorization: the.account.token\r\n"),
+                "the token as it is, not a bearer: {request}"
+            );
+            assert!(!lower.contains("bearer"), "{request}");
+        }
     }
 }

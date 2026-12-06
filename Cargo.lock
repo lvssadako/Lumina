@@ -2140,12 +2140,14 @@ dependencies = [
  "lumina-theme",
  "open",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "toml",
  "tracing",
  "tracing-subscriber",
  "windows-native-keyring-store",
  "zbus-secret-service-keyring-store",
+ "zeroize",
 ]
 
 [[package]]
@@ -2165,6 +2167,7 @@ dependencies = [
  "sha2",
  "thiserror 2.0.21",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -2174,6 +2177,7 @@ dependencies = [
  "getrandom 0.4.3",
  "lumina-discord",
  "rustls",
+ "serde_json",
  "thiserror 2.0.21",
  "tracing",
  "tungstenite",

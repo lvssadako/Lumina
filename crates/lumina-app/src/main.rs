@@ -15,6 +15,7 @@ mod keep;
 mod keys;
 mod look;
 mod os_store;
+mod own_account;
 mod paths;
 mod preview;
 mod session;

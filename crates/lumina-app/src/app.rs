@@ -11,7 +11,8 @@ use iced::{
 };
 use lumina_core::ExtensionId;
 use lumina_discord::{
-    Change, Snowflake, State, Timestamp, Token, gateway::Event as GatewayEvent, oauth,
+    Access, Change, Snowflake, State, Timestamp, Token, gateway::Event as GatewayEvent,
+    login::Method, oauth,
 };
 use lumina_theme::{
     Backdrop, Color, Effects, InstalledTheme, Palette, Reload, Scheme, ThemeCatalog, ThemeReloader,
@@ -23,6 +24,7 @@ use crate::{
     keep::{self, Keeper, Opened, Vault},
     keys::{self, Shortcut, Step},
     look::Look,
+    own_account::{self, Field, OwnAccount, Typed},
     paths, preview,
     session::{self, Session},
     settings::Settings,
@@ -160,8 +162,10 @@ pub(crate) struct App {
     keep_problem: Option<String>,
     /// The notice of the session tier and the consent to it.
     session: Session,
-    /// Why what the session tier kept could not be removed.
+    /// Why what the session tier kept could not be removed, or kept.
     session_problem: Option<String>,
+    /// The sign-in with the account's own credentials (the session tier).
+    own: OwnAccount,
     /// The theme the user chose, which may still be being prepared.
     active: Option<ExtensionId>,
     /// The theme being prepared in the background, if any.
@@ -241,6 +245,22 @@ pub(crate) enum Message {
     /// What the session tier kept was removed: `Err` has the words to tell the
     /// user.
     SessionForgotten(Result<(), String>),
+    /// The user asked to sign in with their own account.
+    OwnStarted,
+    /// The user typed in a field of that sign-in's form.
+    OwnEdited(Field, Typed),
+    /// The user pressed the button of the step of that sign-in.
+    OwnSubmitted,
+    /// The user chose how to give the second-factor code.
+    OwnMethodChosen(Method),
+    /// The user asked for the code to be sent by text message.
+    OwnTextRequested,
+    /// The user closed the form.
+    OwnCancelled,
+    /// A request of that sign-in came back.
+    OwnUpdate(own_account::Update),
+    /// The user asked to sign out of their own account.
+    OwnSignedOut,
     /// A key was pressed that means something.
     Shortcut(Shortcut),
 }
@@ -306,6 +326,7 @@ impl App {
             keep_problem: None,
             session: Session::default(),
             session_problem: None,
+            own: OwnAccount::default(),
             switching: active.clone(),
             active,
             look,
@@ -359,6 +380,20 @@ impl App {
             Message::SessionDeclined => self.session.decline(),
             Message::SessionTurnedOff => return self.session_turned_off(),
             Message::SessionForgotten(result) => self.session_problem = result.err(),
+            Message::OwnStarted => self.own_started(),
+            Message::OwnEdited(field, text) => self.own.edit(field, text),
+            Message::OwnSubmitted => {
+                let job = self.own.submit();
+                return Self::own_job(job);
+            }
+            Message::OwnMethodChosen(method) => self.own.choose(method),
+            Message::OwnTextRequested => {
+                let job = self.own.request_text();
+                return Self::own_job(job);
+            }
+            Message::OwnCancelled => self.own.cancel(),
+            Message::OwnUpdate(update) => return self.own_update(update),
+            Message::OwnSignedOut => return self.own_signed_out(),
             Message::Shortcut(shortcut) => return self.run_shortcut(shortcut),
             Message::FileDropped(file) => {
                 let _ = self.shell.open(Page::Settings);
@@ -385,15 +420,108 @@ impl App {
         }
     }
 
-    /// The user turned the session tier off: the consent goes, and so does
-    /// whatever the tier kept.
+    /// The user turned the session tier off: the consent goes, so does the
+    /// sign-in with it (the session ends at Discord) and whatever the tier kept.
     fn session_turned_off(&mut self) -> Task<Message> {
         self.session.revoke();
         if self.settings.set_session_consent(None) {
             self.save_settings("that the notice was not accepted");
         }
+        let was_signed_in = self.own.is_signed_in();
+        let token = self.own.reset();
+        if was_signed_in {
+            self.back_to_preview();
+        }
+        self.leave_own_account(token)
+    }
+
+    /// What the session tier keeps: its token goes to the credential store only
+    /// if the user wants to stay signed in.
+    fn own_keeper(&self) -> Keeper {
+        Keeper::session(self.keeper_vault(), self.settings.keep_signed_in())
+    }
+
+    /// Opens the form of the sign-in with the account's own credentials. Only
+    /// with the consent on record, and only if nothing else is signed in.
+    fn own_started(&mut self) {
+        if self.session.consent().is_none() || !self.sign_in.can_start() {
+            return;
+        }
+        let _ = self.own.begin();
+    }
+
+    /// Sends the request of a step, if there is one.
+    fn own_job(job: Option<own_account::Job>) -> Task<Message> {
+        job.map_or_else(Task::none, |job| {
+            Task::future(own_account::run(job)).map(Message::OwnUpdate)
+        })
+    }
+
+    /// Takes in what a request of the session tier's sign-in came to.
+    fn own_update(&mut self, update: own_account::Update) -> Task<Message> {
+        match self.own.update(update) {
+            own_account::Next::Nothing => Task::none(),
+            own_account::Next::Finish(token) => {
+                let keeper = self.own_keeper();
+                Task::future(own_account::finish(token, keeper)).map(Message::OwnUpdate)
+            }
+            own_account::Next::Signed(account) => {
+                self.own_signed_in(*account);
+                Task::none()
+            }
+        }
+    }
+
+    /// Replaces the made-up preview with the account that signed in with its own
+    /// credentials.
+    fn own_signed_in(&mut self, account: own_account::Loaded) {
+        let own_account::Loaded {
+            user,
+            guilds,
+            not_kept,
+            token: _,
+        } = account;
+        tracing::info!(
+            servers = guilds.len(),
+            "signed in with the account's own credentials (session tier)"
+        );
+        let kept = self.own_keeper().keeps() && not_kept.is_none();
+        self.session_problem = not_kept;
+        if self.settings.set_saved_session(kept) {
+            self.save_settings("whether the session tier's sign-in is kept");
+        }
+        self.shell = Shell::new();
+        let _ = self.data.sign_in(user, guilds);
+        self.shell.sync(&self.data);
+        let _ = self.shell.open(Page::Settings);
+    }
+
+    /// The user signed out of their own account.
+    fn own_signed_out(&mut self) -> Task<Message> {
+        let Some(token) = self.own.sign_out() else {
+            return Task::none();
+        };
+        self.back_to_preview();
+        self.leave_own_account(Some(token))
+    }
+
+    /// Forgets what the session tier kept and ends its session at Discord,
+    /// without blocking the interface.
+    fn leave_own_account(&mut self, token: Option<Token>) -> Task<Message> {
+        if self.settings.set_saved_session(false) {
+            self.save_settings("that no session sign-in is kept");
+        }
+        // Forgetting does not depend on the wish to stay signed in.
         let keeper = Keeper::session(self.keeper_vault(), false);
-        Task::future(async move { Message::SessionForgotten(account::forget_saved(keeper).await) })
+        Task::future(own_account::leave(token, keeper)).map(Message::SessionForgotten)
+    }
+
+    /// Brings the made-up preview back in place of an account.
+    fn back_to_preview(&mut self) {
+        let _ = self.data.sign_out();
+        self.shell = Shell::new();
+        self.start_preview(now());
+        let _ = self.shell.open(Page::Settings);
     }
 
     /// What the window listens to besides its own widgets: files dropped on it,
@@ -426,6 +554,13 @@ impl App {
     /// The user pressed "Sign in": with the kept sign-in if there is one, else
     /// in the browser.
     fn sign_in_pressed(&mut self, client: Option<Snowflake>) -> Task<Message> {
+        if self.own.is_active() {
+            self.sign_in.fail(
+                "You are using your own account. Sign out of it before signing in with \
+                 Discord's official page.",
+            );
+            return Task::none();
+        }
         let how = if self.settings.keep_signed_in() && self.settings.has_saved_sign_in() {
             How::FromSaved
         } else {
@@ -469,6 +604,17 @@ impl App {
     fn vault_opened(&mut self, opened: Opened, client: Option<Snowflake>) -> Task<Message> {
         let usable = opened.0.is_ok();
         self.vault = Some(opened);
+        // The session tier's kept sign-in comes back only if the notice was
+        // accepted, and the same choice to stay signed in applies.
+        if usable
+            && self.settings.keep_signed_in()
+            && self.settings.has_saved_session()
+            && self.session.consent().is_some()
+            && self.own.restoring()
+        {
+            let keeper = self.own_keeper();
+            return Task::future(own_account::restore(keeper)).map(Message::OwnUpdate);
+        }
         let restorable =
             self.settings.keep_signed_in() && self.settings.has_saved_sign_in() && usable;
         if restorable && client.is_some() {
@@ -871,6 +1017,12 @@ impl App {
         self.settings.has_saved_sign_in()
     }
 
+    /// Whether the session tier's sign-in is kept in the credential store, as
+    /// far as is known.
+    pub(crate) fn has_saved_session(&self) -> bool {
+        self.settings.has_saved_session()
+    }
+
     /// Why the sign-in cannot be kept between runs, if the system has no
     /// credential store. `None` while it is being opened, too.
     pub(crate) fn vault_problem(&self) -> Option<&str> {
@@ -898,7 +1050,24 @@ impl App {
     /// Whether what the window shows is the user's own account and not the
     /// made-up preview.
     pub(crate) fn is_signed_in(&self) -> bool {
-        self.sign_in.is_signed_in()
+        self.sign_in.is_signed_in() || self.own.is_signed_in()
+    }
+
+    /// How the user is signed in, if they are: with Discord's official APIs or
+    /// with their own account.
+    pub(crate) fn access(&self) -> Option<Access> {
+        if self.own.is_signed_in() {
+            Some(Access::Session)
+        } else if self.sign_in.is_signed_in() {
+            Some(Access::Official)
+        } else {
+            None
+        }
+    }
+
+    /// The sign-in with the account's own credentials.
+    pub(crate) fn own_account(&self) -> &OwnAccount {
+        &self.own
     }
 
     pub(crate) fn active(&self) -> Option<&ExtensionId> {
@@ -2683,5 +2852,258 @@ danger = "#ff0000"
         assert!(app.session().consent().is_none());
         let _ = app.update(Message::SessionNoticeRequested);
         assert!(app.is_signed_in());
+    }
+
+    // Signing in with the account's own credentials (the session tier).
+
+    /// An application whose user accepted the notice.
+    fn accepted_app() -> App {
+        let mut app = app();
+        let _ = app.update(Message::Open(Page::Settings));
+        let _ = app.update(Message::SessionNoticeRequested);
+        let _ = app.update(Message::SessionAccepted);
+        app
+    }
+
+    fn own_loaded(user: u64, not_kept: Option<&str>) -> own_account::Update {
+        let json = format!(r#"{{"id":"{user}","username":"nelly","global_name":"Nelly"}}"#);
+        let guilds = (7..=8)
+            .map(|id| serde_json::from_str(&format!(r#"{{"id":"{id}","name":"Server {id}"}}"#)))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        own_account::Update::Loaded(Ok(Box::new(own_account::Loaded {
+            user: serde_json::from_str(&json).unwrap(),
+            guilds,
+            token: Token::new("own.token"),
+            not_kept: not_kept.map(str::to_owned),
+        })))
+    }
+
+    /// An application signed in with the account's own credentials. The steps
+    /// before the account opens are those of `own_account`'s tests; here they
+    /// are skipped, so that no request is made.
+    fn own_signed_in_app() -> App {
+        let mut app = accepted_app();
+        assert!(app.own.restoring());
+        let _ = app.own_update(own_loaded(42, None));
+        app
+    }
+
+    #[test]
+    fn the_form_of_the_session_tier_opens_only_after_the_notice_was_accepted() {
+        let mut app = app();
+        let _ = app.update(Message::OwnStarted);
+        assert!(!app.own_account().is_active(), "no consent, no form");
+        let _ = app.update(Message::OwnStarted);
+
+        let mut app = accepted_app();
+        let _ = app.update(Message::OwnStarted);
+        assert!(matches!(
+            app.own_account().step(),
+            own_account::Step::Entering
+        ));
+        let _ = app.update(Message::OwnCancelled);
+        assert!(!app.own_account().is_active());
+    }
+
+    #[test]
+    fn typing_in_the_form_reaches_it_and_nothing_prints() {
+        let mut app = accepted_app();
+        let _ = app.update(Message::OwnStarted);
+        let secret = Typed::new("hunter2-secret".to_owned());
+        let message = Message::OwnEdited(Field::Password, secret);
+        assert!(!format!("{message:?}").contains("hunter2"), "{message:?}");
+        let _ = app.update(message);
+        assert_eq!(app.own_account().field(Field::Password), "hunter2-secret");
+        assert!(!format!("{:?}", app.own_account()).contains("hunter2"));
+    }
+
+    #[test]
+    fn only_one_account_is_used_at_a_time() {
+        // The official sign-in under way: the form does not open.
+        let mut app = accepted_app();
+        let _ = app.start_sign_in(client(), How::InBrowser);
+        let _ = app.update(Message::OwnStarted);
+        assert!(!app.own_account().is_active());
+
+        // The form is open: the official sign-in does not start.
+        let mut app = accepted_app();
+        let _ = app.update(Message::OwnStarted);
+        let _ = app.update(Message::SignInPressed);
+        assert!(matches!(app.sign_in(), SignIn::Failed(text) if text.contains("your own account")));
+        assert!(app.own_account().is_active());
+
+        // The official sign-in done: neither.
+        let mut app = signed_in_app();
+        let _ = app.update(Message::SessionNoticeRequested);
+        let _ = app.update(Message::SessionAccepted);
+        let _ = app.update(Message::OwnStarted);
+        assert!(!app.own_account().is_active());
+    }
+
+    #[test]
+    fn an_account_that_signs_in_with_its_own_credentials_replaces_the_preview() {
+        let app = own_signed_in_app();
+        assert!(app.is_signed_in());
+        assert_eq!(app.access(), Some(Access::Session));
+        assert_eq!(app.shell().user().name, "Nelly");
+        assert_eq!(app.shell().servers().len(), 2);
+        assert!(
+            app.shell()
+                .servers()
+                .iter()
+                .all(|s| s.name.starts_with("Server")),
+            "nothing of the preview stays"
+        );
+        assert!(!app.sign_in().is_signed_in(), "not the official one");
+        // Every page draws, with the permanent note that this is not official.
+        for page in [
+            Page::Settings,
+            Page::Home,
+            Page::Server(app.shell().servers()[0].id),
+        ] {
+            let mut app = own_signed_in_app();
+            let _ = app.update(Message::Open(page));
+            drop(crate::view::view(&app));
+        }
+    }
+
+    #[test]
+    fn the_sign_in_is_noted_as_kept_only_with_a_store_the_wish_and_no_trouble() {
+        let mut kept = accepted_app();
+        let _store = with_vault(&mut kept);
+        assert!(kept.own.restoring());
+        let _ = kept.own_update(own_loaded(42, None));
+        assert!(kept.has_saved_session());
+        assert!(!kept.has_saved_sign_in(), "the other tier is not touched");
+
+        // The store failed to keep it: not noted, and the user is told.
+        let mut trouble = accepted_app();
+        let _store = with_vault(&mut trouble);
+        assert!(trouble.own.restoring());
+        let _ = trouble.own_update(own_loaded(42, Some("denied")));
+        assert!(!trouble.has_saved_session());
+        assert_eq!(trouble.session_problem(), Some("denied"));
+
+        // No store at all.
+        let app = own_signed_in_app();
+        assert!(!app.has_saved_session());
+    }
+
+    #[test]
+    fn signing_out_of_the_own_account_brings_the_preview_back() {
+        let mut app = own_signed_in_app();
+        let _ = app.update(Message::OwnSignedOut);
+        assert!(!app.is_signed_in());
+        assert_eq!(app.access(), None);
+        assert!(!app.own_account().is_active());
+        assert!(!app.has_saved_session());
+        assert!(
+            app.session().consent().is_some(),
+            "the notice stays accepted"
+        );
+        assert_ne!(app.shell().user().name, "Nelly", "the preview is back");
+        let _ = app.update(Message::OwnSignedOut);
+        assert!(!app.is_signed_in(), "nothing to sign out of");
+    }
+
+    #[test]
+    fn turning_the_tier_off_signs_out_and_takes_the_consent_back() {
+        let mut app = own_signed_in_app();
+        let _ = app.update(Message::SessionTurnedOff);
+        assert!(!app.is_signed_in());
+        assert!(!app.own_account().is_active());
+        assert!(app.session().consent().is_none());
+        assert_ne!(app.shell().user().name, "Nelly");
+        // Also while the form is open and nothing is signed in.
+        let mut open = accepted_app();
+        let _ = open.update(Message::OwnStarted);
+        let _ = open.update(Message::SessionTurnedOff);
+        assert!(!open.own_account().is_active());
+    }
+
+    #[test]
+    fn a_kept_session_sign_in_is_restored_only_with_the_notice_accepted_and_the_wish() {
+        let usable = || Opened(Ok(Arc::new(Flaky::default()) as Vault));
+        let kept = |app: &mut App| {
+            app.settings.set_saved_session(true);
+        };
+
+        let mut app = accepted_app();
+        kept(&mut app);
+        let _ = app.update(Message::VaultOpened(usable()));
+        assert!(app.own_account().is_busy(), "being restored");
+
+        // The notice was never accepted (or was withdrawn): nothing comes back.
+        let mut app = self::app();
+        kept(&mut app);
+        let _ = app.update(Message::VaultOpened(usable()));
+        assert!(!app.own_account().is_active());
+
+        // The user chose not to stay signed in.
+        let mut app = accepted_app();
+        kept(&mut app);
+        app.settings.set_keep_signed_in(false);
+        let _ = app.update(Message::VaultOpened(usable()));
+        assert!(!app.own_account().is_active());
+
+        // Nothing is kept.
+        let mut app = accepted_app();
+        let _ = app.update(Message::VaultOpened(usable()));
+        assert!(!app.own_account().is_active());
+
+        // There is no store to read it from.
+        let mut app = accepted_app();
+        kept(&mut app);
+        let _ = app.update(Message::VaultOpened(Opened(Err("no bus".to_owned()))));
+        assert!(!app.own_account().is_active());
+    }
+
+    #[test]
+    fn every_step_of_the_session_sign_in_draws() {
+        let mut app = accepted_app();
+        let draw = |app: &App| drop(crate::view::view(app));
+        draw(&app);
+        let _ = app.update(Message::OwnStarted);
+        draw(&app);
+        let _ = app.update(Message::OwnEdited(
+            Field::Identifier,
+            Typed::new("a@b.example".to_owned()),
+        ));
+        let _ = app.update(Message::OwnEdited(
+            Field::Password,
+            Typed::new("pw".to_owned()),
+        ));
+        let job = app.own.submit();
+        assert!(job.is_some());
+        draw(&app); // waiting for the answer
+        let challenge = match lumina_discord::login::parse_login(
+            200,
+            None,
+            r#"{"ticket":"t","totp":true,"sms":true,"backup":true}"#,
+        )
+        .unwrap()
+        {
+            lumina_discord::login::Outcome::SecondFactor(challenge) => challenge,
+            lumina_discord::login::Outcome::SignedIn(_) => panic!(),
+        };
+        let _ = app.own.update(own_account::Update::Answered(Ok(
+            lumina_discord::login::Outcome::SecondFactor(challenge),
+        )));
+        draw(&app); // asking for a code
+        let _ = app.update(Message::OwnMethodChosen(Method::Sms));
+        draw(&app);
+        let _ = app.update(Message::OwnMethodChosen(Method::Totp));
+        let _ = app.update(Message::OwnEdited(
+            Field::Code,
+            Typed::new("123456".to_owned()),
+        ));
+        let sent = app.own.submit();
+        assert!(sent.is_some());
+        draw(&app); // checking the code
+        let _ = app
+            .own
+            .update(own_account::Update::Verified(Err("no".to_owned())));
+        draw(&app); // with a problem
     }
 }

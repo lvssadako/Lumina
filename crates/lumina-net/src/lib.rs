@@ -7,6 +7,8 @@
 //!   into [`lumina_discord::connection::run`].
 //! - [`HttpsClient`]: the HTTPS requests of the official tier (who the user is,
 //!   which servers they are in, the exchange of the sign-in's tokens).
+//!   The session tier's sign-in with the account's credentials goes through the
+//!   same client ([`HttpsClient::sign_in`]).
 //! - [`CallbackServer`]: the loopback listener the browser returns to after
 //!   Discord's login page.
 //! - [`random_bytes`]: the operating system's random numbers, for the secrets of
@@ -42,6 +44,6 @@ mod tls;
 mod websocket;
 
 pub use callback::{BindError, CallbackServer, WaitError};
-pub use http::{HttpError, HttpsClient, Response, SignInError};
+pub use http::{HttpError, HttpsClient, Response, SessionError, SignInError};
 pub use random::{RandomError, random_bytes};
 pub use websocket::{TlsSetupError, WebSocket, WebSocketConnector};

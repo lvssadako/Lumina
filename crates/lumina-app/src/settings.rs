@@ -87,6 +87,10 @@ pub(crate) struct Settings {
     /// means none is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     saved_sign_in: Option<bool>,
+    /// `Some(true)` while the session tier's sign-in is kept in the credential
+    /// store. Absent means none is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    saved_session: Option<bool>,
     /// The notice of the session tier the user accepted. Last, because it is a
     /// table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,6 +114,7 @@ impl Default for Settings {
             theme: None,
             keep_signed_in: None,
             saved_sign_in: None,
+            saved_session: None,
             session_consent: None,
         }
     }
@@ -158,6 +163,22 @@ impl Settings {
             return false;
         }
         self.saved_sign_in = saved.then_some(true);
+        true
+    }
+
+    /// Whether the session tier's sign-in was kept in the credential store, as
+    /// far as Lumina knows.
+    pub(crate) fn has_saved_session(&self) -> bool {
+        self.saved_session.unwrap_or(false)
+    }
+
+    /// Notes whether the session tier's sign-in is kept. Returns `false` if that
+    /// is what was already noted.
+    pub(crate) fn set_saved_session(&mut self, saved: bool) -> bool {
+        if self.has_saved_session() == saved {
+            return false;
+        }
+        self.saved_session = saved.then_some(true);
         true
     }
 
@@ -531,5 +552,26 @@ mod tests {
             assert!(Settings::load(&path).is_err(), "{text}");
             assert_eq!(Settings::load_or_default(&path).session_consent(), None);
         }
+    }
+
+    #[test]
+    fn a_kept_session_sign_in_is_noted_apart_from_the_official_one() {
+        let tmp = TempDir::new();
+        let path = tmp.path().join("settings.toml");
+        let mut settings = Settings::default();
+        assert!(!settings.has_saved_session());
+        assert!(settings.set_saved_session(true));
+        assert!(!settings.set_saved_session(true), "already so");
+        assert!(!settings.has_saved_sign_in(), "the other tier is untouched");
+        settings.save(&path).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "schema = 1\nsaved_session = true\n"
+        );
+        let mut loaded = Settings::load(&path).unwrap();
+        assert!(loaded.has_saved_session());
+        assert!(loaded.set_saved_session(false));
+        loaded.save(&path).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("saved_session"));
     }
 }
