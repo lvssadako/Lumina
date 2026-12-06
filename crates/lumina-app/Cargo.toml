@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 iced.workspace = true
 lumina-core.workspace = true
+lumina-discord.workspace = true
 lumina-theme.workspace = true
 serde.workspace = true
 thiserror.workspace = true

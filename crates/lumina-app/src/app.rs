@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use iced::{Event, Subscription, Task, event, keyboard, widget::image, window};
 use lumina_core::ExtensionId;
+use lumina_discord::{Change, State, Timestamp, gateway::Event as GatewayEvent};
 use lumina_theme::{
     Backdrop, Color, Effects, InstalledTheme, Palette, Reload, Scheme, ThemeCatalog, ThemeReloader,
 };
@@ -12,10 +13,9 @@ use crate::{
     import::{ImportForm, Request},
     keys::{self, Shortcut, Step},
     look::Look,
-    paths,
-    sample::ChannelId,
+    paths, preview,
     settings::Settings,
-    shell::{Page, ServerId, Shell},
+    shell::{ChannelId, Page, ServerId, Shell},
     themes, watch,
 };
 
@@ -32,6 +32,16 @@ const SETTINGS_FILE: &str = "settings.toml";
 /// The wallpaper is prepared at most this many pixels on its longer side. A
 /// little above a 1080p window; the renderer scales it to the window.
 pub(crate) const BACKDROP_MAX_DIMENSION: u32 = 1920;
+
+/// The time now, to the second, in UTC.
+pub(crate) fn now() -> Timestamp {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+        });
+    Timestamp::from_unix_seconds(seconds)
+}
 
 /// Everything the window needs to switch to a theme.
 #[derive(Debug, Clone)]
@@ -121,6 +131,11 @@ pub(crate) struct App {
     /// the system gives no place for it).
     settings: Settings,
     settings_file: Option<PathBuf>,
+    /// Servers, channels and messages: what the connection told us. The preview
+    /// feeds it with made-up events, a real connection will feed it with real
+    /// ones, through the same [`Message::Gateway`].
+    data: State,
+    /// Where the user is and what they have not read.
     shell: Shell,
     /// The theme the user chose, which may still be being prepared.
     active: Option<ExtensionId>,
@@ -150,6 +165,9 @@ pub(crate) enum Message {
     /// A channel was chosen in the sidebar.
     OpenChannel(ServerId, ChannelId),
     CyclePresence,
+    /// Something happened on the connection (or in the made-up preview that
+    /// stands in for it).
+    Gateway(GatewayEvent),
     SelectTheme(ExtensionId),
     /// A theme finished preparing.
     ThemeReady(Box<Prepared>),
@@ -195,7 +213,8 @@ impl App {
             saved = settings.theme().map_or("none", ExtensionId::as_str),
             "starting theme"
         );
-        let (mut app, task) = Self::with(catalog, Shell::preview(), active);
+        let (mut app, task) = Self::with(catalog, active);
+        app.start_preview(now());
         app.folder_state = themes::folder_state(user_dir.as_deref());
         app.user_dir = user_dir;
         app.settings = settings;
@@ -204,12 +223,8 @@ impl App {
         (app, task)
     }
 
-    /// The state for `catalog` showing `shell`, starting on `active`.
-    fn with(
-        catalog: ThemeCatalog,
-        shell: Shell,
-        active: Option<ExtensionId>,
-    ) -> (Self, Task<Message>) {
+    /// The state for `catalog`, starting on `active`, with no servers yet.
+    fn with(catalog: ThemeCatalog, active: Option<ExtensionId>) -> (Self, Task<Message>) {
         // Show the manifest palette straight away; the extracted one and the
         // wallpaper follow when they are ready.
         let first = active.as_ref().and_then(|id| catalog.get(id));
@@ -223,7 +238,8 @@ impl App {
             user_dir: None,
             settings: Settings::default(),
             settings_file: None,
-            shell,
+            data: State::default(),
+            shell: Shell::new(),
             switching: active.clone(),
             active,
             look,
@@ -242,6 +258,7 @@ impl App {
             Message::Back => self.shell.back(),
             Message::Forward => self.shell.forward(),
             Message::CyclePresence => self.shell.cycle_presence(),
+            Message::Gateway(event) => self.gateway_event(&event),
             Message::Open(page) => {
                 if let Err(error) = self.shell.open(page) {
                     tracing::warn!(%error, "ignoring a request to open a page");
@@ -275,6 +292,30 @@ impl App {
             Subscription::batch([input, clock])
         } else {
             input
+        }
+    }
+
+    /// Fills the window with the made-up session of [`preview`], as `now`: every
+    /// event goes through [`Message::Gateway`] like a real one would.
+    fn start_preview(&mut self, now: Timestamp) {
+        for event in preview::events(now) {
+            let _ = self.update(Message::Gateway(event));
+        }
+        preview::mark_unread(&mut self.shell);
+    }
+
+    /// Takes in something that happened on the connection.
+    fn gateway_event(&mut self, event: &GatewayEvent) {
+        match self.data.apply(event) {
+            Change::Session | Change::Guild(_) => self.shell.sync(&self.data),
+            Change::Messages(channel) => {
+                if let GatewayEvent::MessageCreate(message) = event {
+                    let mentions_you = self.data.me().is_some_and(|me| message.mentions(me.id));
+                    self.shell
+                        .note_message(ChannelId(channel.get()), mentions_you);
+                }
+            }
+            Change::Nothing => {}
         }
     }
 
@@ -505,6 +546,11 @@ impl App {
         &self.catalog
     }
 
+    /// What the connection told us: servers, channels and messages.
+    pub(crate) const fn data(&self) -> &State {
+        &self.data
+    }
+
     pub(crate) const fn shell(&self) -> &Shell {
         &self.shell
     }
@@ -590,8 +636,33 @@ mod tests {
         ThemeCatalog::new(builtin_themes().unwrap(), ThemeScan::default())
     }
 
+    /// The moment the made-up session is set at, so that tests do not depend on
+    /// the clock.
+    fn preview_time() -> Timestamp {
+        "2026-12-06T10:30:00Z".parse().unwrap()
+    }
+
+    /// An application with the made-up session running, as `boot` makes it.
+    fn started(catalog: ThemeCatalog, active: Option<ExtensionId>) -> (App, Task<Message>) {
+        let (mut app, task) = App::with(catalog, active);
+        app.start_preview(preview_time());
+        (app, task)
+    }
+
     fn app() -> App {
-        App::with(built_in_catalog(), Shell::preview(), Some(id("nocturne"))).0
+        started(built_in_catalog(), Some(id("nocturne"))).0
+    }
+
+    /// The channels of `server`, in the order the sidebar lists them.
+    fn channels_of(app: &App, server: ServerId) -> Vec<ChannelId> {
+        app.shell()
+            .entries(server)
+            .iter()
+            .filter_map(|entry| match entry {
+                crate::shell::Entry::Channel(channel) => Some(channel.id),
+                crate::shell::Entry::Heading(_) => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -629,7 +700,7 @@ mod tests {
 
     #[test]
     fn without_any_theme_the_application_still_has_a_look() {
-        let (app, _task) = App::with(ThemeCatalog::default(), Shell::preview(), None);
+        let (app, _task) = App::with(ThemeCatalog::default(), None);
         assert!(app.active().is_none());
         assert_eq!(app.catalog().themes(), []);
         // The fallback palette is itself readable.
@@ -1288,22 +1359,25 @@ danger = "#ff0000"
     #[test]
     fn choosing_a_channel_opens_its_server_and_is_remembered() {
         let mut app = app();
-        let channels = crate::sample::channels();
         let (server, other) = (ServerId(2), ServerId(3));
+        let channels = channels_of(&app, server);
 
-        let _ = app.update(Message::OpenChannel(server, channels[1].id));
+        let _ = app.update(Message::OpenChannel(server, channels[1]));
         assert_eq!(app.shell().page(), Page::Server(server));
-        assert_eq!(app.shell().channel(server), channels[1].id);
+        assert_eq!(app.shell().channel(server), Some(channels[1]));
 
         // Going elsewhere and coming back finds the same channel.
         let _ = app.update(Message::Open(Page::Server(other)));
-        assert_eq!(app.shell().channel(other), channels[0].id);
+        assert_eq!(
+            app.shell().channel(other),
+            Some(channels_of(&app, other)[0])
+        );
         let _ = app.update(Message::Open(Page::Server(server)));
-        assert_eq!(app.shell().channel(server), channels[1].id);
+        assert_eq!(app.shell().channel(server), Some(channels[1]));
 
         // Unknown servers and channels are ignored, whole.
         let before = app.shell().clone();
-        let _ = app.update(Message::OpenChannel(ServerId(999), channels[0].id));
+        let _ = app.update(Message::OpenChannel(ServerId(999), channels[0]));
         let _ = app.update(Message::OpenChannel(server, ChannelId(999)));
         assert_eq!(app.shell(), &before);
     }
@@ -1311,7 +1385,7 @@ danger = "#ff0000"
     #[test]
     fn channel_shortcuts_stay_in_the_server_being_shown() {
         let mut app = app();
-        let channels = crate::sample::channels();
+        let channels = channels_of(&app, ServerId(4));
         let press = |app: &mut App, step| {
             let task = app.update(Message::Shortcut(Shortcut::AdjacentChannel(step)));
             assert_eq!(task.units(), 0);
@@ -1324,20 +1398,150 @@ danger = "#ff0000"
 
         let _ = app.update(Message::Open(Page::Server(ServerId(4))));
         press(&mut app, Step::Next);
-        assert_eq!(app.shell().channel(ServerId(4)), channels[1].id);
+        assert_eq!(app.shell().channel(ServerId(4)), Some(channels[1]));
         press(&mut app, Step::Previous);
         press(&mut app, Step::Previous);
         assert_eq!(
             app.shell().channel(ServerId(4)),
-            channels.last().unwrap().id,
+            channels.last().copied(),
             "round the top to the bottom"
         );
         assert_eq!(app.shell().page(), Page::Server(ServerId(4)));
         assert_eq!(
             app.shell().channel(ServerId(1)),
-            channels[0].id,
+            Some(channels_of(&app, ServerId(1))[0]),
             "others untouched"
         );
+    }
+
+    /// A message in `channel` of server `server`, as the gateway would send it.
+    fn arrives(channel: u64, number: u64, mentions_user: bool) -> GatewayEvent {
+        let mentions = if mentions_user {
+            r#"[{"id":"1000","username":"preview user"}]"#
+        } else {
+            "[]"
+        };
+        let text = format!(
+            r#"{{"op":0,"s":99,"t":"MESSAGE_CREATE","d":{{"id":"{number}","channel_id":"{channel}",
+                "author":{{"id":"1001","username":"mira"}},"content":"hello",
+                "timestamp":"2026-12-06T10:29:00+00:00","mentions":{mentions}}}}}"#
+        );
+        match lumina_discord::gateway::parse(&text).unwrap() {
+            lumina_discord::gateway::Incoming::Dispatch { event, .. } => event,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_preview_arrives_as_events_and_fills_the_data() {
+        let app = app();
+        assert_eq!(app.data().guilds().len(), app.shell().servers().len());
+        assert_eq!(
+            app.data().me().map(lumina_discord::User::display_name),
+            Some("Preview User")
+        );
+        let general = lumina_discord::Snowflake::new(101).unwrap();
+        assert!(app.data().messages(general).count() > 0);
+        assert_eq!(app.shell().user().name, "Preview User");
+    }
+
+    #[test]
+    fn the_preview_starts_with_only_what_it_marks_as_new() {
+        let app = app();
+        let unread: Vec<u64> = app
+            .shell()
+            .servers()
+            .iter()
+            .flat_map(|server| channels_of(&app, server.id))
+            .filter(|channel| app.shell().is_unread(*channel))
+            .map(|channel| channel.0)
+            .collect();
+        let mut expected: Vec<u64> = preview::UNREAD
+            .iter()
+            .map(|(server, room, _)| preview::channel_number(*server, *room))
+            .collect();
+        expected.sort_unstable();
+        let mut unread = unread;
+        unread.sort_unstable();
+        assert_eq!(unread, expected);
+        let flagged = app.shell().servers().iter().filter(|s| s.unread).count();
+        assert_eq!(flagged, 4);
+        assert_eq!(app.shell().server(ServerId(1)).unwrap().mentions, 2);
+        assert_eq!(app.shell().server(ServerId(4)).unwrap().mentions, 11);
+    }
+
+    #[test]
+    fn a_message_in_a_channel_not_on_screen_becomes_unread_and_counts_mentions() {
+        let mut app = app();
+        let channel = ChannelId(301); // server 3, "general": all read at the start
+        assert!(!app.shell().is_unread(channel));
+        let _ = app.update(Message::Gateway(arrives(301, 9_000_001, false)));
+        assert!(app.shell().is_unread(channel));
+        assert_eq!(app.shell().server(ServerId(3)).unwrap().mentions, 0);
+        let _ = app.update(Message::Gateway(arrives(301, 9_000_002, true)));
+        assert_eq!(app.shell().server(ServerId(3)).unwrap().mentions, 1);
+        // And the message is in the data, last.
+        let last = app
+            .data()
+            .messages(lumina_discord::Snowflake::new(301).unwrap())
+            .last()
+            .map(|m| m.id.get());
+        assert_eq!(last, Some(9_000_002));
+    }
+
+    #[test]
+    fn a_message_in_the_channel_on_screen_is_not_unread() {
+        let mut app = app();
+        let _ = app.update(Message::Open(Page::Server(ServerId(3))));
+        let _ = app.update(Message::Gateway(arrives(301, 9_000_001, true)));
+        assert!(!app.shell().is_unread(ChannelId(301)));
+        assert!(!app.shell().server(ServerId(3)).unwrap().unread);
+        // Opening a server later shows it with nothing new.
+        let _ = app.update(Message::Open(Page::Settings));
+        let _ = app.update(Message::Gateway(arrives(301, 9_000_002, true)));
+        assert!(app.shell().is_unread(ChannelId(301)));
+        let _ = app.update(Message::Open(Page::Server(ServerId(3))));
+        assert!(!app.shell().is_unread(ChannelId(301)));
+    }
+
+    #[test]
+    fn a_message_nobody_can_place_is_kept_but_marks_nothing() {
+        let mut app = app();
+        let before = app.shell().clone();
+        let _ = app.update(Message::Gateway(arrives(424_242, 9_000_003, true)));
+        assert_eq!(app.shell(), &before);
+        let direct = lumina_discord::Snowflake::new(424_242).unwrap();
+        assert_eq!(app.data().messages(direct).count(), 1);
+    }
+
+    #[test]
+    fn a_new_server_appears_in_the_rail_and_a_new_session_clears_it() {
+        let mut app = app();
+        let servers = app.shell().servers().len();
+        let text = r#"{"op":0,"s":5,"t":"GUILD_CREATE","d":{"id":"77","name":"Newcomer",
+            "channels":[{"id":"7701","type":0,"name":"hello"}]}}"#;
+        let lumina_discord::gateway::Incoming::Dispatch { event, .. } =
+            lumina_discord::gateway::parse(text).unwrap()
+        else {
+            panic!("not an event");
+        };
+        let _ = app.update(Message::Gateway(event));
+        assert_eq!(app.shell().servers().len(), servers + 1);
+        assert_eq!(app.shell().channel(ServerId(77)), Some(ChannelId(7701)));
+
+        // A page for a server that disappears is not a crash.
+        let _ = app.update(Message::Open(Page::Server(ServerId(77))));
+        let ready = r#"{"op":0,"s":1,"t":"READY","d":{"user":{"id":"5","username":"someone"},
+            "session_id":"s","guilds":[]}}"#;
+        let lumina_discord::gateway::Incoming::Dispatch { event, .. } =
+            lumina_discord::gateway::parse(ready).unwrap()
+        else {
+            panic!("not an event");
+        };
+        let _ = app.update(Message::Gateway(event));
+        assert_eq!(app.shell().servers(), []);
+        assert_eq!(app.shell().user().name, "someone");
+        drop(crate::view::view(&app));
     }
 
     #[test]
@@ -1374,7 +1578,7 @@ danger = "#ff0000"
 
     #[test]
     fn theme_shortcuts_cope_with_no_theme_and_with_an_unlisted_one() {
-        let (mut empty, _task) = App::with(ThemeCatalog::default(), Shell::preview(), None);
+        let (mut empty, _task) = started(ThemeCatalog::default(), None);
         assert_eq!(
             empty
                 .update(Message::Shortcut(Shortcut::Theme(Step::Next)))

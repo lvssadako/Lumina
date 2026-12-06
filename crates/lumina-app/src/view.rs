@@ -9,15 +9,16 @@ use iced::{
     font::Weight,
     widget::{button, column, container, image, row, scrollable, space, stack, text, text_input},
 };
+use lumina_discord::{Message as Chat, Snowflake, Timestamp};
 use lumina_theme::{InstalledTheme, Scheme};
 
 use crate::{
-    app::{App, Message},
+    app::{App, Message, now},
     import::State,
     keys,
     look::{Control, Surface, color},
-    sample::{self, Line},
-    shell::{Page, Presence, Server, ServerId},
+    shell::{ChannelId, Entry, Page, Presence, Server, ServerId},
+    when::when,
 };
 
 const RAIL_WIDTH: f32 = 76.0;
@@ -215,49 +216,69 @@ fn sidebar(app: &App) -> Element<'_, Message> {
     .into()
 }
 
-/// The channels of a server, one button each.
+/// The channels of a server, one button each, under the headings of their
+/// categories.
 fn channel_list(app: &App, server: ServerId) -> Element<'_, Message> {
     let look = app.look();
-    let open = app.shell().channel(server);
-    let entries = column(sample::channels().iter().map(|channel| {
-        let selected = channel.id == open;
-        let name =
-            text(format!("# {}", channel.name))
-                .size(14)
-                .font(if channel.unread && !selected {
-                    bold()
+    let shell = app.shell();
+    let open = shell.channel(server);
+    let entries = column(shell.entries(server).iter().map(|entry| {
+        match entry {
+            Entry::Heading(name) => container(
+                text(name.to_uppercase())
+                    .size(11)
+                    .font(bold())
+                    .color(look.muted()),
+            )
+            .padding(Padding::from([10.0, 12.0]))
+            .into(),
+            Entry::Channel(channel) => {
+                let selected = Some(channel.id) == open;
+                let unread = shell.is_unread(channel.id);
+                let name =
+                    text(format!("# {}", channel.name))
+                        .size(14)
+                        .font(if unread && !selected {
+                            bold()
+                        } else {
+                            Font::DEFAULT
+                        });
+                let dot: Element<'_, Message> = if unread {
+                    container(space())
+                        .width(8)
+                        .height(8)
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(look.accent())),
+                            border: Border {
+                                radius: Radius::new(4.0),
+                                ..Border::default()
+                            },
+                            ..container::Style::default()
+                        })
+                        .into()
                 } else {
-                    Font::DEFAULT
-                });
-        let dot: Element<'_, Message> = if channel.unread {
-            container(space())
-                .width(8)
-                .height(8)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(look.accent())),
-                    border: Border {
-                        radius: Radius::new(4.0),
-                        ..Border::default()
-                    },
-                    ..container::Style::default()
-                })
+                    space().into()
+                };
+                button(
+                    row![name, space().width(Length::Fill), dot]
+                        .align_y(Alignment::Center)
+                        .spacing(8),
+                )
+                .width(Length::Fill)
+                .padding(Padding::from([7.0, 12.0]))
+                .on_press(Message::OpenChannel(server, channel.id))
+                .style(move |_theme, status| look.control(Control::Row { selected }, status))
                 .into()
-        } else {
-            space().into()
-        };
-        button(
-            row![name, space().width(Length::Fill), dot]
-                .align_y(Alignment::Center)
-                .spacing(8),
-        )
-        .width(Length::Fill)
-        .padding(Padding::from([7.0, 12.0]))
-        .on_press(Message::OpenChannel(server, channel.id))
-        .style(move |_theme, status| look.control(Control::Row { selected }, status))
-        .into()
+            }
+        }
     }))
     .spacing(2);
-    container(column![entries, note("These channels are made up.", app)].spacing(10))
+    let list: Element<'_, Message> = if shell.entries(server).is_empty() {
+        note("This server has no text channels.", app)
+    } else {
+        scrollable(entries).height(Length::Fill).into()
+    };
+    container(column![list, note("These channels are made up.", app)].spacing(10))
         .padding(Padding::from([0.0, 8.0]))
         .into()
 }
@@ -382,7 +403,7 @@ fn main_area(app: &App) -> Element<'_, Message> {
         Page::Server(id) => shell.server(id).map_or_else(
             || "Unknown server".to_owned(),
             |s| {
-                let channel = sample::channel_by_id(shell.channel(id)).map_or("", |c| c.name);
+                let channel = shell.channel_name(id).unwrap_or("");
                 format!("{} · # {channel}", s.name)
             },
         ),
@@ -477,8 +498,7 @@ fn home_page(app: &App) -> Element<'_, Message> {
 
 fn server_page<'a>(app: &'a App, server: &'a Server) -> Element<'a, Message> {
     let look = app.look();
-    let channel = app.shell().channel(server.id);
-    let lines = sample::lines(channel);
+    let channel = app.shell().channel(server.id).and_then(channel_id);
 
     let notice = container(
         text("Preview: these messages are made up. Lumina cannot connect to Discord yet.")
@@ -487,10 +507,17 @@ fn server_page<'a>(app: &'a App, server: &'a Server) -> Element<'a, Message> {
     )
     .padding(Padding::from([0.0, 20.0]));
 
+    let now = now();
+    let me = app.data().me().map(|me| me.id);
     let messages = scrollable(
-        column(lines.iter().map(|line| message_row(app, line)))
-            .spacing(6)
-            .padding(Padding::from([4.0, 12.0])),
+        column(
+            channel
+                .into_iter()
+                .flat_map(|channel| app.data().messages(channel))
+                .map(|message| message_row(app, message, now, me)),
+        )
+        .spacing(6)
+        .padding(Padding::from([4.0, 12.0])),
     )
     .anchor_bottom()
     .width(Length::Fill)
@@ -509,27 +536,45 @@ fn server_page<'a>(app: &'a App, server: &'a Server) -> Element<'a, Message> {
     column![notice, messages, composer].spacing(6).into()
 }
 
-/// One made-up message: a round picture, who and when, and what was said.
-fn message_row<'a>(app: &'a App, line: &'a Line) -> Element<'a, Message> {
+/// The id of a channel as the data knows it.
+fn channel_id(channel: ChannelId) -> Option<Snowflake> {
+    Snowflake::new(channel.0)
+}
+
+/// One message: a round picture, who and when, and what was said. It stands
+/// out if it mentions `me`.
+fn message_row<'a>(
+    app: &'a App,
+    message: &'a Chat,
+    now: Timestamp,
+    me: Option<Snowflake>,
+) -> Element<'a, Message> {
     let look = app.look();
-    let initial: String = line.author.chars().take(1).collect();
+    let author = message.author.display_name();
+    let initial: String = author
+        .chars()
+        .take(1)
+        .flat_map(char::to_uppercase)
+        .collect();
     let picture = container(text(initial).font(bold()).size(15).center())
         .width(36)
         .height(36)
         .center(36)
-        .style(move |_| look.avatar(line.author));
+        .style(move |_| look.avatar(author));
     let who = row![
-        text(line.author).font(bold()).size(14),
-        text(line.time).size(12).color(look.muted()),
+        text(author).font(bold()).size(14),
+        text(when(message.timestamp, now))
+            .size(12)
+            .color(look.muted()),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
-    let body = column![who, text(line.text).size(14)]
+    let body = column![who, text(message.content.as_str()).size(14)]
         .spacing(2)
         .width(Length::Fill);
     let content = row![picture, body].spacing(12);
 
-    if line.mentions_you {
+    if me.is_some_and(|me| message.mentions(me)) {
         container(content)
             .padding(Padding::from([6.0, 8.0]))
             .width(Length::Fill)

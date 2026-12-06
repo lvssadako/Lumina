@@ -246,6 +246,45 @@ impl Timestamp {
         Self(seconds)
     }
 
+    /// The day this moment falls on in UTC, as days since 1970-01-01.
+    #[must_use]
+    pub fn day(self) -> i64 {
+        self.0.div_euclid(86_400)
+    }
+
+    /// The day of the week in UTC, counted from Monday as 0 to Sunday as 6.
+    ///
+    /// ```
+    /// use lumina_discord::Timestamp;
+    ///
+    /// // 1970-01-01 was a Thursday.
+    /// assert_eq!(Timestamp::from_unix_seconds(0).weekday(), 3);
+    /// ```
+    #[must_use]
+    pub fn weekday(self) -> u8 {
+        // 1970-01-01 was a Thursday, which is 3 counting from Monday.
+        u8::try_from((self.day() + 3).rem_euclid(7)).unwrap_or(0)
+    }
+
+    /// The year, month (1 to 12) and day of the month (1 to 31) in UTC.
+    ///
+    /// ```
+    /// use lumina_discord::Timestamp;
+    ///
+    /// let at: Timestamp = "2021-03-04T05:06:07Z".parse().unwrap();
+    /// assert_eq!(at.date(), (2021, 3, 4));
+    /// ```
+    #[must_use]
+    pub fn date(self) -> (i64, u8, u8) {
+        let (year, month, day) = civil_from_days(self.day());
+        // A month and a day always fit in a `u8`.
+        (
+            year,
+            u8::try_from(month).unwrap_or(1),
+            u8::try_from(day).unwrap_or(1),
+        )
+    }
+
     /// The hour (0 to 23) and minute (0 to 59) of the day in UTC.
     #[must_use]
     pub fn hour_and_minute(self) -> (u8, u8) {
@@ -268,6 +307,26 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let day_of_year = (153 * month_from_march + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
+}
+
+/// The date of a number of days since 1970-01-01: the inverse of
+/// [`days_from_civil`].
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_from_march = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+    let month = if month_from_march < 10 {
+        month_from_march + 3
+    } else {
+        month_from_march - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
 }
 
 fn days_in_month(year: i64, month: i64) -> i64 {
@@ -486,6 +545,36 @@ mod tests {
         );
         assert_eq!(Timestamp::from_unix_seconds(-1).hour_and_minute(), (23, 59));
         assert_eq!(Timestamp::from_unix_seconds(0).hour_and_minute(), (0, 0));
+    }
+
+    #[test]
+    fn the_date_and_the_weekday_come_out_right() {
+        let at = |text: &str| text.parse::<Timestamp>().unwrap();
+        assert_eq!(at("1970-01-01T00:00:00Z").date(), (1970, 1, 1));
+        assert_eq!(at("1969-12-31T23:59:59Z").date(), (1969, 12, 31));
+        assert_eq!(at("2000-02-29T12:00:00Z").date(), (2000, 2, 29));
+        assert_eq!(at("2000-03-01T00:00:00Z").date(), (2000, 3, 1));
+        assert_eq!(at("2024-12-31T23:59:59Z").date(), (2024, 12, 31));
+        assert_eq!(at("2026-12-06T10:00:00Z").date(), (2026, 12, 6));
+        // 2026-12-06 is a Sunday; 2000-01-01 a Saturday; 1970-01-01 a Thursday.
+        assert_eq!(at("2026-12-06T10:00:00Z").weekday(), 6);
+        assert_eq!(at("2000-01-01T00:00:00Z").weekday(), 5);
+        assert_eq!(at("1970-01-01T00:00:00Z").weekday(), 3);
+        assert_eq!(at("1969-12-31T00:00:00Z").weekday(), 2);
+        assert_eq!(at("2021-03-04T05:06:07Z").day(), 18_690);
+    }
+
+    #[test]
+    fn every_day_for_a_few_centuries_converts_back_to_itself() {
+        let mut expected_weekday = 3_u8; // 1970-01-01
+        for day in 0..(366 * 100) {
+            let at = Timestamp::from_unix_seconds(day * 86_400 + 12 * 3600);
+            let (year, month, date) = at.date();
+            let text = format!("{year:04}-{month:02}-{date:02}T12:00:00Z");
+            assert_eq!(text.parse::<Timestamp>().unwrap(), at, "{text}");
+            assert_eq!(at.weekday(), expected_weekday, "{text}");
+            expected_weekday = (expected_weekday + 1) % 7;
+        }
     }
 
     #[test]

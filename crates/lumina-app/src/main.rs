@@ -10,7 +10,7 @@ mod import;
 mod keys;
 mod look;
 mod paths;
-mod sample;
+mod preview;
 mod settings;
 mod shell;
 #[cfg(test)]
@@ -18,6 +18,7 @@ mod test_util;
 mod themes;
 mod view;
 mod watch;
+mod when;
 
 use iced::{Size, window};
 use tracing_subscriber::EnvFilter;

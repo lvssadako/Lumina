@@ -44,7 +44,8 @@ crates/lumina-discord   Discord layer, no network code yet: redacting `Token`, a
                         the gateway protocol as an I/O-free state machine (`gateway`)
                         and `State`, the bounded read model the window will show
 crates/lumina-app       binary `lumina`; the only crate that knows iced: window state
-                        (`app`, `shell`, made-up `sample` conversation), styles from a
+                        (`app`, `shell`, made-up `preview` session fed in as gateway events, `when`
+                        for message times), styles from a
                         palette (`look`), drawing
                         (`view`), config and themes folders (`paths`), saved choices
                         (`settings`), wallpaper import form (`import`), theme

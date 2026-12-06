@@ -52,8 +52,9 @@ cannot sign in yet (see M4), and the window says so instead of pretending.
 
 - [x] Window, layout and navigation scaffold: server rail, back and forward
       buttons, user bar, Home, server and Settings pages
-- [x] Made-up channels and conversation (`sample`), to judge a theme on
-      something that looks like chat: avatars, a highlighted mention, long
+- [x] A made-up session (`preview`), delivered as the same gateway events a real
+      connection will send and kept in a `State`, to judge a theme on something
+      that looks like chat: avatars, a highlighted mention, long
       lines that wrap, a composer that says why it does nothing
 - [x] Theme applied to every surface, including glass and a pre-blurred wallpaper
 - [x] Settings screen with the theme picker, theme credits and load problems

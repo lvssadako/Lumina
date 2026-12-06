@@ -15,6 +15,7 @@ publish = false
 # (cargo warns about unused workspace dependencies).
 lumina-core = { path = "crates/lumina-core" }
 lumina-theme = { path = "crates/lumina-theme" }
+lumina-discord = { path = "crates/lumina-discord" }
 
 # External crates
 # Wallpapers are untrusted files, so only the three formats themes may use are

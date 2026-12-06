@@ -1673,6 +1673,7 @@ version = "0.1.0"
 dependencies = [
  "iced",
  "lumina-core",
+ "lumina-discord",
  "lumina-theme",
  "serde",
  "thiserror 2.0.21",

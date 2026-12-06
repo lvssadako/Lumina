@@ -10,18 +10,24 @@
 
 use std::collections::HashMap;
 
-use crate::{
-    keys::Step,
-    sample::{self, ChannelId},
-};
+use lumina_discord::{ChannelKind, State};
+
+use crate::keys::Step;
 
 /// Longest navigation history kept in either direction. Going back further than
 /// this would need a very long session; the limit only bounds memory.
 const MAX_HISTORY: usize = 100;
 
+/// What the user bar says when nobody is signed in.
+const NOBODY: &str = "Not signed in";
+
 /// Identifies a server in the list. Opaque to the interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ServerId(pub u64);
+
+/// Identifies a channel. Opaque to the interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ChannelId(pub u64);
 
 /// A server the user has joined, as the list shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +58,21 @@ impl Server {
         };
         letters.to_uppercase()
     }
+}
+
+/// A text channel, as the sidebar lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChannelEntry {
+    pub id: ChannelId,
+    pub name: String,
+}
+
+/// One line of the channel list of a server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Entry {
+    /// A category, which groups the channels under it.
+    Heading(String),
+    Channel(ChannelEntry),
 }
 
 /// How the user shows up to others.
@@ -174,11 +195,18 @@ pub(crate) enum UnknownPlace {
     Channel(ChannelId),
 }
 
-/// Everything the window shows apart from the theme.
+/// Everything the window shows apart from the theme and the data itself
+/// (servers, channels and messages live in [`State`]): where the user is, what
+/// they have not read and what they chose.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Shell {
     user: User,
     servers: Vec<Server>,
+    /// The channel list of each server, as the sidebar shows it.
+    entries: HashMap<ServerId, Vec<Entry>>,
+    /// Channels with something the user has not looked at, and how many of the
+    /// new messages mention them.
+    unread: HashMap<ChannelId, u32>,
     /// The channel last open in each server. A server not in here shows its
     /// first channel.
     channels: HashMap<ServerId, ChannelId>,
@@ -186,33 +214,177 @@ pub(crate) struct Shell {
 }
 
 impl Shell {
-    /// A shell filled with made-up data, to be replaced by the real thing once
-    /// Lumina can sign in. The names are invented and refer to nobody.
-    pub(crate) fn preview() -> Self {
-        let server = |id, name: &str, unread, mentions| Server {
-            id: ServerId(id),
-            name: name.to_owned(),
-            unread,
-            mentions,
-        };
+    /// A shell that knows nothing yet: nobody signed in, no servers.
+    pub(crate) fn new() -> Self {
         Self {
             user: User {
-                name: "Preview User".to_owned(),
+                name: NOBODY.to_owned(),
                 presence: Presence::Online,
             },
-            servers: vec![
-                server(1, "Lumina Lounge", true, 2),
-                server(2, "Rust Café", true, 0),
-                server(3, "Pixel Garden", false, 0),
-                server(4, "Late Night Radio", true, 11),
-                server(5, "Tabletop Club", false, 0),
-                server(6, "Study Hall", false, 0),
-                server(7, "Photo Walk", true, 0),
-                server(8, "Open Source Hub", false, 0),
-            ],
+            servers: Vec::new(),
+            entries: HashMap::new(),
+            unread: HashMap::new(),
             channels: HashMap::new(),
             nav: Navigator::new(Page::Home),
         }
+    }
+
+    /// Brings the lists in line with `data`: who is signed in, the servers and
+    /// their channels. What the user chose and has not read is kept for the
+    /// channels that still exist.
+    pub(crate) fn sync(&mut self, data: &State) {
+        data.me()
+            .map_or(NOBODY, |me| me.display_name())
+            .clone_into(&mut self.user.name);
+        self.servers = data
+            .guilds()
+            .iter()
+            .map(|guild| Server {
+                id: ServerId(guild.id.get()),
+                name: guild.name.clone(),
+                unread: false,
+                mentions: 0,
+            })
+            .collect();
+        self.entries = data
+            .guilds()
+            .iter()
+            .map(|guild| {
+                let mut entries: Vec<Entry> = Vec::new();
+                for channel in guild.ordered_channels() {
+                    let name = channel.name.clone().unwrap_or_default();
+                    if channel.kind == ChannelKind::Category {
+                        entries.push(Entry::Heading(name));
+                    } else if channel.kind.has_messages() {
+                        entries.push(Entry::Channel(ChannelEntry {
+                            id: ChannelId(channel.id.get()),
+                            name,
+                        }));
+                    }
+                }
+                // A category with no channel we can show is left out.
+                let mut shown = Vec::with_capacity(entries.len());
+                while let Some(entry) = entries.pop() {
+                    let empty_heading = matches!(entry, Entry::Heading(_))
+                        && !matches!(shown.last(), Some(Entry::Channel(_)));
+                    if !empty_heading {
+                        shown.push(entry);
+                    }
+                }
+                shown.reverse();
+                (ServerId(guild.id.get()), shown)
+            })
+            .collect();
+        let known = |channel: &ChannelId, entries: &HashMap<ServerId, Vec<Entry>>| {
+            entries
+                .values()
+                .flatten()
+                .any(|entry| matches!(entry, Entry::Channel(known) if known.id == *channel))
+        };
+        let entries = &self.entries;
+        self.unread.retain(|channel, _| known(channel, entries));
+        self.channels.retain(|server, channel| {
+            entries.get(server).is_some_and(|list| {
+                list.iter()
+                    .any(|entry| matches!(entry, Entry::Channel(known) if known.id == *channel))
+            })
+        });
+        self.refresh_flags();
+    }
+
+    /// Marks what the user has not looked at on the servers in the rail.
+    fn refresh_flags(&mut self) {
+        for server in &mut self.servers {
+            let (mut unread, mut mentions) = (false, 0);
+            for entry in self.entries.get(&server.id).into_iter().flatten() {
+                if let Entry::Channel(channel) = entry
+                    && let Some(count) = self.unread.get(&channel.id)
+                {
+                    unread = true;
+                    mentions += count;
+                }
+            }
+            server.unread = unread;
+            server.mentions = mentions;
+        }
+    }
+
+    /// The channel the user is looking at: the one open in the server shown.
+    fn viewing(&self) -> Option<ChannelId> {
+        match self.page() {
+            Page::Server(server) => self.channel(server),
+            Page::Home | Page::Settings => None,
+        }
+    }
+
+    /// The user is looking at a channel, so it has nothing unread any more.
+    fn mark_seen(&mut self) {
+        if let Some(channel) = self.viewing()
+            && self.unread.remove(&channel).is_some()
+        {
+            self.refresh_flags();
+        }
+    }
+
+    /// A message arrived in `channel`. Unless the user is looking at that channel
+    /// it becomes unread, counting `mentions_you` if it is for them.
+    pub(crate) fn note_message(&mut self, channel: ChannelId, mentions_you: bool) {
+        let known = self
+            .entries
+            .values()
+            .flatten()
+            .any(|entry| matches!(entry, Entry::Channel(known) if known.id == channel));
+        if !known || self.viewing() == Some(channel) {
+            return;
+        }
+        *self.unread.entry(channel).or_insert(0) += u32::from(mentions_you);
+        self.refresh_flags();
+    }
+
+    /// Marks `channel` as having `mentions` unread mentions, as the preview
+    /// starts out. Nothing happens for a channel that does not exist.
+    pub(crate) fn set_unread(&mut self, channel: ChannelId, mentions: u32) {
+        let known = self
+            .entries
+            .values()
+            .flatten()
+            .any(|entry| matches!(entry, Entry::Channel(known) if known.id == channel));
+        if known {
+            self.unread.insert(channel, mentions);
+            self.refresh_flags();
+        }
+    }
+
+    /// Forgets everything marked as new: the user has read it all.
+    pub(crate) fn clear_unread(&mut self) {
+        self.unread.clear();
+        self.refresh_flags();
+    }
+
+    /// Whether `channel` has something the user has not looked at.
+    pub(crate) fn is_unread(&self, channel: ChannelId) -> bool {
+        self.unread.contains_key(&channel)
+    }
+
+    /// The channel list of `server`.
+    pub(crate) fn entries(&self, server: ServerId) -> &[Entry] {
+        self.entries.get(&server).map_or(&[], Vec::as_slice)
+    }
+
+    /// The channels of `server`, without the headings.
+    fn channel_entries(&self, server: ServerId) -> impl Iterator<Item = &ChannelEntry> {
+        self.entries(server).iter().filter_map(|entry| match entry {
+            Entry::Channel(channel) => Some(channel),
+            Entry::Heading(_) => None,
+        })
+    }
+
+    /// The name of the channel open in `server`.
+    pub(crate) fn channel_name(&self, server: ServerId) -> Option<&str> {
+        let open = self.channel(server)?;
+        self.channel_entries(server)
+            .find(|channel| channel.id == open)
+            .map(|channel| channel.name.as_str())
     }
 
     pub(crate) const fn user(&self) -> &User {
@@ -232,12 +404,13 @@ impl Shell {
     }
 
     /// The channel open in `server`: the last one chosen there, else the first.
-    pub(crate) fn channel(&self, server: ServerId) -> ChannelId {
-        self.channels
-            .get(&server)
-            .copied()
-            .or_else(|| sample::channels().first().map(|channel| channel.id))
-            .unwrap_or(ChannelId(0))
+    /// `None` for a server with no channel that can be shown.
+    pub(crate) fn channel(&self, server: ServerId) -> Option<ChannelId> {
+        self.channels.get(&server).copied().or_else(|| {
+            self.channel_entries(server)
+                .next()
+                .map(|channel| channel.id)
+        })
     }
 
     /// Makes `channel` the one open in `server`. Opening the server is a
@@ -255,29 +428,31 @@ impl Shell {
         if self.server(server).is_none() {
             return Err(UnknownPlace::Server(server));
         }
-        if sample::channel_by_id(channel).is_none() {
+        if !self
+            .channel_entries(server)
+            .any(|known| known.id == channel)
+        {
             return Err(UnknownPlace::Channel(channel));
         }
         self.channels.insert(server, channel);
+        self.mark_seen();
         Ok(())
     }
 
     /// The channel before or after the one open, in the server being shown,
-    /// going round. `None` when no server is being shown.
+    /// going round. `None` when no server is being shown or it has no channel.
     pub(crate) fn adjacent_channel(&self, step: Step) -> Option<(ServerId, ChannelId)> {
         let Page::Server(server) = self.page() else {
             return None;
         };
-        let channels = sample::channels();
-        let here = channels
-            .iter()
-            .position(|channel| channel.id == self.channel(server))
-            .unwrap_or(0);
+        let channels: Vec<ChannelId> = self.channel_entries(server).map(|c| c.id).collect();
+        let open = self.channel(server)?;
+        let here = channels.iter().position(|id| *id == open).unwrap_or(0);
         let there = match step {
             Step::Next => (here + 1) % channels.len(),
             Step::Previous => (here + channels.len() - 1) % channels.len(),
         };
-        Some((server, channels[there].id))
+        Some((server, channels[there]))
     }
 
     /// The page before or after the current one in the rail: Home, then the
@@ -324,6 +499,7 @@ impl Shell {
             return Err(UnknownServer(id));
         }
         self.nav.go(page);
+        self.mark_seen();
         Ok(())
     }
 
@@ -335,10 +511,12 @@ impl Shell {
 
     pub(crate) fn back(&mut self) {
         self.nav.back();
+        self.mark_seen();
     }
 
     pub(crate) fn forward(&mut self) {
         self.nav.forward();
+        self.mark_seen();
     }
 }
 
@@ -346,7 +524,28 @@ impl Shell {
 mod tests {
     use std::collections::HashSet;
 
+    use lumina_discord::gateway::Event;
+
     use super::*;
+    use crate::preview::{channel_number, server_number};
+
+    fn now() -> lumina_discord::Timestamp {
+        "2026-12-06T10:30:00Z".parse().unwrap()
+    }
+
+    /// The made-up session: the state and the shell built from it.
+    fn session() -> (State, Shell) {
+        crate::preview::start(now())
+    }
+
+    fn preview() -> Shell {
+        session().1
+    }
+
+    /// The channels of `server`, in the order the sidebar lists them.
+    fn channels_of(shell: &Shell, server: ServerId) -> Vec<ChannelId> {
+        shell.channel_entries(server).map(|c| c.id).collect()
+    }
 
     fn server(id: u64, name: &str) -> Server {
         Server {
@@ -437,7 +636,7 @@ mod tests {
 
     #[test]
     fn a_server_must_exist_to_be_opened() {
-        let mut shell = Shell::preview();
+        let mut shell = preview();
         assert_eq!(
             shell.open(Page::Server(ServerId(999))),
             Err(UnknownServer(ServerId(999)))
@@ -452,7 +651,7 @@ mod tests {
 
     #[test]
     fn the_rail_goes_round_from_home_through_every_server() {
-        let mut shell = Shell::preview();
+        let mut shell = preview();
         let ids: Vec<ServerId> = shell.servers().iter().map(|s| s.id).collect();
         assert!(ids.len() >= 3);
 
@@ -481,7 +680,7 @@ mod tests {
 
     #[test]
     fn settings_counts_as_home_for_the_rail() {
-        let mut shell = Shell::preview();
+        let mut shell = preview();
         let first = Page::Server(shell.servers()[0].id);
         let last = Page::Server(shell.servers().last().unwrap().id);
         shell.open(Page::Settings).unwrap();
@@ -491,7 +690,7 @@ mod tests {
 
     #[test]
     fn an_empty_rail_only_has_home() {
-        let mut shell = Shell::preview();
+        let mut shell = preview();
         shell.servers.clear();
         for step in [Step::Next, Step::Previous] {
             assert_eq!(shell.adjacent(step), Page::Home);
@@ -500,24 +699,28 @@ mod tests {
 
     #[test]
     fn each_server_remembers_its_own_channel() {
-        let mut shell = Shell::preview();
+        let mut shell = preview();
         let (a, b) = (ServerId(1), ServerId(2));
-        let first = sample::channels()[0].id;
-        let other = sample::channels()[2].id;
-        assert_eq!(shell.channel(a), first, "the first one until chosen");
+        let first = channels_of(&shell, a)[0];
+        let other = channels_of(&shell, a)[2];
+        assert_eq!(shell.channel(a), Some(first), "the first one until chosen");
         assert_eq!(shell.select_channel(a, other), Ok(()));
-        assert_eq!(shell.channel(a), other);
-        assert_eq!(shell.channel(b), first, "other servers are not affected");
+        assert_eq!(shell.channel(a), Some(other));
+        assert_eq!(
+            shell.channel(b),
+            Some(channels_of(&shell, b)[0]),
+            "other servers are not affected"
+        );
         // Choosing a channel does not move to the server by itself.
         assert_eq!(shell.page(), Page::Home);
     }
 
     #[test]
     fn only_real_servers_and_channels_can_be_selected() {
-        let mut shell = Shell::preview();
+        let mut shell = preview();
         let before = shell.clone();
         assert_eq!(
-            shell.select_channel(ServerId(999), sample::channels()[0].id),
+            shell.select_channel(ServerId(999), channels_of(&shell, ServerId(1))[0]),
             Err(UnknownPlace::Server(ServerId(999)))
         );
         assert_eq!(
@@ -529,14 +732,14 @@ mod tests {
 
     #[test]
     fn channels_go_round_in_the_server_being_shown() {
-        let mut shell = Shell::preview();
+        let mut shell = preview();
         // Not on a server: nothing to move through.
         assert_eq!(shell.adjacent_channel(Step::Next), None);
         shell.open(Page::Settings).unwrap();
         assert_eq!(shell.adjacent_channel(Step::Previous), None);
 
         shell.open(Page::Server(ServerId(3))).unwrap();
-        let ids: Vec<ChannelId> = sample::channels().iter().map(|c| c.id).collect();
+        let ids = channels_of(&shell, ServerId(3));
         assert_eq!(
             shell.adjacent_channel(Step::Next),
             Some((ServerId(3), ids[1]))
@@ -558,7 +761,7 @@ mod tests {
 
     #[test]
     fn the_status_cycles_through_all_four_and_comes_back() {
-        let mut shell = Shell::preview();
+        let mut shell = preview();
         let start = shell.user().presence;
         let mut seen = vec![start];
         for _ in 0..3 {
@@ -573,14 +776,282 @@ mod tests {
 
     #[test]
     fn the_preview_is_well_formed() {
-        let shell = Shell::preview();
+        let shell = preview();
         let ids: HashSet<_> = shell.servers().iter().map(|s| s.id).collect();
         assert_eq!(ids.len(), shell.servers().len(), "ids are unique");
         assert!(shell.servers().len() >= 6, "enough to need scrolling");
         assert!(shell.servers().iter().any(|s| s.unread));
+        assert!(shell.servers().iter().any(|s| !s.unread));
         assert!(shell.servers().iter().any(|s| s.mentions > 0));
         assert!(shell.servers().iter().all(|s| s.initials() != "?"));
-        assert_ne!(shell.user().name, "");
+        assert_eq!(shell.user().name, crate::preview::USER_NAME);
         assert_eq!(shell.page(), Page::Home);
+    }
+
+    #[test]
+    fn the_preview_marks_what_the_made_up_data_says_is_new() {
+        let shell = preview();
+        for (server, room, mentions) in crate::preview::UNREAD {
+            assert!(shell.is_unread(ChannelId(channel_number(server, room))));
+            assert!(shell.server(ServerId(server)).unwrap().unread);
+            assert!(shell.server(ServerId(server)).unwrap().mentions >= mentions);
+        }
+        // Server 4 has eleven mentions waiting in one channel.
+        assert_eq!(shell.server(ServerId(4)).unwrap().mentions, 11);
+        assert!(!shell.server(ServerId(3)).unwrap().unread);
+        assert_eq!(shell.server(ServerId(3)).unwrap().mentions, 0);
+    }
+
+    #[test]
+    fn a_shell_that_knows_nothing_says_nobody_is_signed_in() {
+        let shell = Shell::new();
+        assert_eq!(shell.user().name, NOBODY);
+        assert_eq!(shell.servers(), []);
+        assert_eq!(shell.page(), Page::Home);
+        assert_eq!(shell.adjacent(Step::Next), Page::Home);
+        assert_eq!(shell.channel(ServerId(1)), None);
+        assert_eq!(shell.entries(ServerId(1)), []);
+    }
+
+    #[test]
+    fn the_sidebar_lists_categories_with_their_text_channels_only() {
+        let shell = preview();
+        let names: Vec<String> = shell
+            .entries(ServerId(1))
+            .iter()
+            .map(|entry| match entry {
+                Entry::Heading(name) => format!("# {name}"),
+                Entry::Channel(channel) => channel.name.clone(),
+            })
+            .collect();
+        // The voice channel is not listed, and nothing is left under "Hangout"
+        // but the one text channel in it.
+        assert_eq!(
+            names,
+            [
+                "# Community",
+                "general",
+                "showcase",
+                "questions",
+                "# Hangout",
+                "off-topic"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_category_with_nothing_to_show_is_left_out() {
+        let (mut state, mut shell) = session();
+        let text = r#"{"op":0,"s":9,"t":"GUILD_CREATE","d":{"id":"50","name":"Quiet",
+            "channels":[{"id":"501","type":4,"name":"Empty"},
+                        {"id":"502","type":2,"name":"Voice","parent_id":"501"},
+                        {"id":"503","type":4,"name":"Full"},
+                        {"id":"504","type":0,"name":"talk","parent_id":"503"}]}}"#;
+        let Ok(lumina_discord::gateway::Incoming::Dispatch { event, .. }) =
+            lumina_discord::gateway::parse(text)
+        else {
+            panic!("not an event");
+        };
+        state.apply(&event);
+        shell.sync(&state);
+        assert_eq!(
+            shell.entries(ServerId(50)),
+            [
+                Entry::Heading("Full".to_owned()),
+                Entry::Channel(ChannelEntry {
+                    id: ChannelId(504),
+                    name: "talk".to_owned()
+                })
+            ]
+        );
+    }
+
+    #[test]
+    fn a_server_with_no_text_channel_has_no_channel_to_open() {
+        let (mut state, mut shell) = session();
+        let text = r#"{"op":0,"s":9,"t":"GUILD_CREATE","d":{"id":"51","name":"Voice only",
+            "channels":[{"id":"511","type":2,"name":"Voice"}]}}"#;
+        let Ok(lumina_discord::gateway::Incoming::Dispatch { event, .. }) =
+            lumina_discord::gateway::parse(text)
+        else {
+            panic!("not an event");
+        };
+        state.apply(&event);
+        shell.sync(&state);
+        assert_eq!(shell.channel(ServerId(51)), None);
+        assert_eq!(shell.channel_name(ServerId(51)), None);
+        shell.open(Page::Server(ServerId(51))).unwrap();
+        assert_eq!(shell.adjacent_channel(Step::Next), None);
+        assert_eq!(shell.adjacent_channel(Step::Previous), None);
+    }
+
+    #[test]
+    fn the_name_of_the_open_channel_follows_the_choice() {
+        let mut shell = preview();
+        let server = ServerId(2);
+        assert_eq!(shell.channel_name(server), Some("general"));
+        shell
+            .select_channel(server, ChannelId(channel_number(2, 3)))
+            .unwrap();
+        assert_eq!(shell.channel_name(server), Some("questions"));
+    }
+
+    #[test]
+    fn a_message_in_a_channel_nobody_is_looking_at_is_unread() {
+        let mut shell = preview();
+        let channel = ChannelId(channel_number(3, 2));
+        assert!(!shell.is_unread(channel));
+        shell.note_message(channel, false);
+        assert!(shell.is_unread(channel));
+        assert!(shell.server(ServerId(3)).unwrap().unread);
+        assert_eq!(shell.server(ServerId(3)).unwrap().mentions, 0);
+        shell.note_message(channel, true);
+        shell.note_message(channel, true);
+        assert_eq!(shell.server(ServerId(3)).unwrap().mentions, 2);
+    }
+
+    #[test]
+    fn a_message_in_the_channel_being_looked_at_is_not_unread() {
+        let mut shell = preview();
+        shell.open(Page::Server(ServerId(3))).unwrap();
+        let open = shell.channel(ServerId(3)).unwrap();
+        shell.note_message(open, true);
+        assert!(!shell.is_unread(open));
+        assert!(!shell.server(ServerId(3)).unwrap().unread);
+        // Another channel of the same server is not being looked at.
+        let other = ChannelId(channel_number(3, 2));
+        shell.note_message(other, false);
+        assert!(shell.is_unread(other));
+    }
+
+    #[test]
+    fn a_message_while_in_settings_or_home_is_unread_even_in_the_open_channel() {
+        let mut shell = preview();
+        let channel = shell.channel(ServerId(3)).unwrap();
+        shell.open(Page::Settings).unwrap();
+        shell.note_message(channel, false);
+        assert!(shell.is_unread(channel));
+    }
+
+    #[test]
+    fn a_message_for_a_channel_we_do_not_know_is_ignored() {
+        let mut shell = preview();
+        let before = shell.clone();
+        shell.note_message(ChannelId(999_999), true);
+        shell.set_unread(ChannelId(999_999), 5);
+        assert_eq!(shell, before);
+    }
+
+    #[test]
+    fn looking_at_a_channel_clears_what_was_unread_in_it_only() {
+        let mut shell = preview();
+        // Server 1 has general and showcase unread.
+        let (general, showcase) = (
+            ChannelId(channel_number(1, 1)),
+            ChannelId(channel_number(1, 2)),
+        );
+        assert!(shell.is_unread(general) && shell.is_unread(showcase));
+        shell.open(Page::Server(ServerId(1))).unwrap();
+        assert!(!shell.is_unread(general), "the open channel was read");
+        assert!(shell.is_unread(showcase), "the other one was not");
+        assert!(shell.server(ServerId(1)).unwrap().unread);
+        assert_eq!(shell.server(ServerId(1)).unwrap().mentions, 1);
+        shell.select_channel(ServerId(1), showcase).unwrap();
+        assert!(!shell.is_unread(showcase));
+        assert!(!shell.server(ServerId(1)).unwrap().unread);
+        assert_eq!(shell.server(ServerId(1)).unwrap().mentions, 0);
+    }
+
+    #[test]
+    fn clearing_what_is_new_clears_the_rail_too() {
+        let mut shell = preview();
+        assert!(shell.servers().iter().any(|server| server.unread));
+        shell.clear_unread();
+        assert!(!shell.is_unread(ChannelId(channel_number(1, 1))));
+        for server in shell.servers() {
+            assert!(!server.unread, "{}", server.name);
+            assert_eq!(server.mentions, 0, "{}", server.name);
+        }
+    }
+
+    #[test]
+    fn selecting_a_channel_of_a_server_not_shown_does_not_read_it() {
+        let mut shell = preview();
+        let showcase = ChannelId(channel_number(1, 2));
+        shell.select_channel(ServerId(1), showcase).unwrap();
+        assert!(shell.is_unread(showcase), "the server is not on screen");
+        shell.open(Page::Server(ServerId(1))).unwrap();
+        assert!(!shell.is_unread(showcase));
+    }
+
+    #[test]
+    fn going_back_to_a_server_reads_its_open_channel() {
+        let mut shell = preview();
+        shell.open(Page::Server(ServerId(2))).unwrap();
+        shell.open(Page::Settings).unwrap();
+        let channel = shell.channel(ServerId(2)).unwrap();
+        shell.note_message(channel, false);
+        assert!(shell.is_unread(channel));
+        shell.back();
+        assert!(!shell.is_unread(channel));
+        shell.forward();
+        shell.note_message(channel, false);
+        shell.back();
+        assert!(!shell.is_unread(channel));
+    }
+
+    #[test]
+    fn syncing_keeps_unread_and_choices_for_what_still_exists() {
+        let (mut state, mut shell) = session();
+        let showcase = ChannelId(channel_number(1, 2));
+        shell
+            .select_channel(ServerId(2), ChannelId(channel_number(2, 3)))
+            .unwrap();
+        // A new server arrives.
+        let Event::GuildCreate(guild) = crate::preview::events(now())
+            .into_iter()
+            .find(|e| matches!(e, Event::GuildCreate(g) if g.id.get() == 3))
+            .unwrap()
+        else {
+            panic!("not a server");
+        };
+        let mut other = (*guild).clone();
+        other.id = lumina_discord::Snowflake::new(77).unwrap();
+        other.name = "Newcomer".to_owned();
+        other.channels.clear();
+        state.apply(&Event::GuildCreate(Box::new(other)));
+        shell.sync(&state);
+        assert_eq!(shell.servers().len(), 9);
+        assert!(shell.is_unread(showcase));
+        assert_eq!(
+            shell.channel(ServerId(2)),
+            Some(ChannelId(channel_number(2, 3)))
+        );
+        assert_eq!(shell.channel(ServerId(77)), None);
+    }
+
+    #[test]
+    fn syncing_forgets_unread_and_choices_for_what_is_gone() {
+        let (mut state, mut shell) = session();
+        shell
+            .select_channel(ServerId(2), ChannelId(channel_number(2, 3)))
+            .unwrap();
+        assert!(shell.is_unread(ChannelId(channel_number(2, 3))));
+        // A new session starts from nothing.
+        let ready = crate::preview::events(now()).into_iter().next().unwrap();
+        state.apply(&ready);
+        shell.sync(&state);
+        assert_eq!(shell.servers(), []);
+        assert!(!shell.is_unread(ChannelId(channel_number(2, 3))));
+        assert_eq!(shell.channel(ServerId(2)), None);
+        assert_eq!(shell.user().name, crate::preview::USER_NAME);
+    }
+
+    #[test]
+    fn server_numbers_match_the_rail_order() {
+        let shell = preview();
+        for (index, server) in shell.servers().iter().enumerate() {
+            assert_eq!(server.id, ServerId(server_number(index)));
+        }
     }
 }

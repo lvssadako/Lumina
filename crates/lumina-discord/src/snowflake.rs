@@ -37,6 +37,19 @@ pub enum SnowflakeError {
 }
 
 impl Snowflake {
+    /// An id from a number, or `None` for zero, which is never a real id.
+    ///
+    /// ```
+    /// use lumina_discord::Snowflake;
+    ///
+    /// assert_eq!(Snowflake::new(7).map(Snowflake::get), Some(7));
+    /// assert_eq!(Snowflake::new(0), None);
+    /// ```
+    #[must_use]
+    pub fn new(number: u64) -> Option<Self> {
+        (number != 0).then_some(Self(number))
+    }
+
     /// The number inside.
     #[must_use]
     pub fn get(self) -> u64 {
@@ -118,6 +131,14 @@ mod tests {
         assert_eq!("0".parse::<Snowflake>(), Err(SnowflakeError::Zero));
         assert_eq!("000".parse::<Snowflake>(), Err(SnowflakeError::Zero));
         assert_eq!("007".parse::<Snowflake>().map(Snowflake::get), Ok(7));
+    }
+
+    #[test]
+    fn an_id_made_from_a_number_is_never_zero() {
+        assert_eq!(Snowflake::new(0), None);
+        assert_eq!(Snowflake::new(1).map(Snowflake::get), Some(1));
+        assert_eq!(Snowflake::new(u64::MAX).map(Snowflake::get), Some(u64::MAX));
+        assert_eq!(Snowflake::new(42), "42".parse().ok());
     }
 
     #[test]
