@@ -189,10 +189,11 @@ the session tier only behind its opt-in.
       and videos of a card are not fetched (they live on other hosts than the
       content network of `cdn`), so a card that is only a picture is named, not
       drawn
-- [ ] Message list that keeps a bounded window of rows (a few hundred to about
-      1,000) and drops the far end when paging back, and does not rebuild on
-      every scroll step ([ADR 0001](adr/0001-ui-framework.md), "What was
-      found")
+- [x] Message list with a bounded window of rows: a channel keeps its newest
+      500 messages (`WINDOW`), paging back stops there and says so instead of
+      dropping the newest, and scrolling does not rebuild the view (nothing
+      listens to the scroll position). Measured in
+      [ADR 0001](adr/0001-ui-framework.md), "What was found"
 
 ## M5: Messaging
 
@@ -218,8 +219,14 @@ the session tier only behind its opt-in.
       own: log, private storage, a panel above the message box and the text of
       the messages on screen (for those allowed to read them); a plugin that
       fails is stopped and the window says so (`lumina-app::plugin_run`)
-- [ ] What a plugin may do that this build does not offer yet: styling,
-      notifications, the network and, as a user's act only, sending
+- [x] Styling for plugins: a plugin allowed `ui.style` sets the accent colour
+      of the window while it runs. The window uses it only if it reads on the
+      theme (the same contrast text needs, on the background, the panels and
+      the raised plates), says in Settings, "Plugins" when it does not, and goes
+      back to the theme's own accent when the plugin is turned off, stopped,
+      loaded afresh or loses the permission (`lumina-app::{plugin_run, look}`)
+- [ ] What a plugin may do that this build does not offer yet: notifications,
+      the network and, as a user's act only, sending
 - [x] Example plugins (`examples/plugins`, tested against the runtime) and the
       guide to writing one ([`PLUGINS.md`](PLUGINS.md), "Writing a plugin"). Open:
       a Rust toolchain recipe (no `wasm32` target was available to try it on)

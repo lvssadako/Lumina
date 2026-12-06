@@ -220,7 +220,13 @@ pub(crate) struct App {
     active: Option<ExtensionId>,
     /// The theme being prepared in the background, if any.
     switching: Option<ExtensionId>,
+    /// What the window is drawn with: the theme's own look, with the accent
+    /// colour a plugin asked for if that reads on the theme.
     look: Look,
+    /// The theme's own look.
+    theme_look: Look,
+    /// The accent colour `look` was made with, so that a change is noticed.
+    styled_with: Option<u32>,
     backdrop: Option<image::Handle>,
     /// Why the active theme is not exactly as made, to show in Settings.
     problem: Option<String>,
@@ -251,6 +257,16 @@ pub(crate) enum Earlier<'a> {
     Start,
     /// The channel holds as many messages as Lumina ever keeps of one.
     Full,
+}
+
+/// What became of the accent colour a plugin asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PluginAccent {
+    /// The window is drawn with it.
+    Used,
+    /// It is too close to the theme's background and panels to be read, so the
+    /// theme's own accent stays.
+    TooFaint,
 }
 
 /// Something that happened.
@@ -449,7 +465,9 @@ impl App {
             earlier_problem: None,
             switching: active.clone(),
             active,
+            theme_look: look.clone(),
             look,
+            styled_with: None,
             backdrop: None,
             problem: None,
             import: ImportForm::default(),
@@ -470,6 +488,10 @@ impl App {
         self.feed_plugins();
         // Or put avatars and icons on screen that were never asked for.
         let pictures = self.pictures_wanted();
+        // Or a plugin asked for another accent colour, or lost the one it had.
+        if self.running.accent() != self.styled_with {
+            self.restyle();
+        }
         Task::batch(
             [task]
                 .into_iter()
@@ -1454,11 +1476,12 @@ impl App {
             return;
         }
         self.switching = None;
-        self.look = Look::new(
+        self.theme_look = Look::new(
             &prepared.palette,
             prepared.effects,
             prepared.backdrop.is_some(),
         );
+        self.restyle();
         self.backdrop = prepared
             .backdrop
             .map(|b| image::Handle::from_rgba(b.width, b.height, b.rgba));
@@ -1466,6 +1489,31 @@ impl App {
             tracing::warn!(theme = prepared.id.as_str(), %problem, "theme is not fully usable");
         }
         self.problem = prepared.problem;
+    }
+
+    /// Makes the look the theme's own, with the accent colour a plugin that runs
+    /// asked for, if there is one and it reads on this theme.
+    fn restyle(&mut self) {
+        let wanted = self.running.accent();
+        self.look = wanted
+            .and_then(|rgb| self.theme_look.with_accent(rgb))
+            .unwrap_or_else(|| self.theme_look.clone());
+        self.styled_with = wanted;
+    }
+
+    /// What to say about the accent colour of the plugin `id`, if it is the one
+    /// in use or asked for: that it is used, or that it was not because it is
+    /// hard to read on this theme.
+    pub(crate) fn plugin_accent(&self, id: &ExtensionId) -> Option<PluginAccent> {
+        if self.running.accent_from() != Some(id) {
+            return None;
+        }
+        let rgb = self.running.accent()?;
+        Some(if self.theme_look.with_accent(rgb).is_some() {
+            PluginAccent::Used
+        } else {
+            PluginAccent::TooFaint
+        })
     }
 
     pub(crate) const fn catalog(&self) -> &ThemeCatalog {
@@ -2233,6 +2281,160 @@ extract_palette = true
         let (commands, queue) = std::sync::mpsc::sync_channel(64);
         app.running.attach(commands);
         (app, queue)
+    }
+
+    /// An application with a plugin that asks to style, and a runner.
+    fn app_with_painter(tmp: &TempDir) -> (App, std::sync::mpsc::Receiver<plugin_run::Command>) {
+        tmp.write(
+            "plugins/painter/plugin.toml",
+            plugin_manifest("painter", "\"ui.style\"", ""),
+        );
+        app_with_runner(tmp)
+    }
+
+    /// A colour that reads on the theme the test application shows, and one that
+    /// does not: black and white cannot both be hard to read.
+    fn accents(app: &App) -> (u32, u32) {
+        let reads = |rgb: u32| app.theme_look.with_accent(rgb).is_some();
+        let faint = [0x00_00_00, 0xff_ff_ff]
+            .into_iter()
+            .find(|rgb| !reads(*rgb))
+            .expect("black or white is hard to read on any theme");
+        let good = [0x00_00_00, 0xff_ff_ff, 0xff_d7_00, 0x00_ff_ff]
+            .into_iter()
+            .find(|rgb| reads(*rgb))
+            .expect("one of these reads on the theme");
+        (good, faint)
+    }
+
+    fn painter_on(app: &mut App) -> ExtensionId {
+        let painter = id("painter");
+        let _ = app.update(Message::PluginEnabled(painter.clone(), true));
+        let _ = app.update(Message::PluginPermission(
+            painter.clone(),
+            Permission::UiStyle,
+            true,
+        ));
+        painter
+    }
+
+    #[test]
+    fn a_plugin_allowed_to_style_changes_the_accent_while_it_runs() {
+        let tmp = TempDir::new();
+        let (mut app, _queue) = app_with_painter(&tmp);
+        let before = app.look().clone();
+        let painter = painter_on(&mut app);
+        let (good, _) = accents(&app);
+        let _ = app.update(Message::PluginReport(plugin_run::Report::Accent(
+            painter.clone(),
+            good,
+        )));
+        assert_ne!(app.look(), &before);
+        assert_eq!(
+            app.look(),
+            &app.theme_look.with_accent(good).unwrap(),
+            "only the accent changes"
+        );
+        assert_eq!(app.theme_look, before, "the theme's own look is kept");
+        assert_eq!(app.plugin_accent(&painter), Some(PluginAccent::Used));
+        // Turned off, the theme's own accent is back.
+        let _ = app.update(Message::PluginEnabled(painter.clone(), false));
+        assert_eq!(app.look(), &before);
+        assert_eq!(app.plugin_accent(&painter), None);
+    }
+
+    #[test]
+    fn an_accent_that_cannot_be_read_on_the_theme_is_not_used_and_says_so() {
+        let tmp = TempDir::new();
+        let (mut app, _queue) = app_with_painter(&tmp);
+        let before = app.look().clone();
+        let painter = painter_on(&mut app);
+        let (_, faint) = accents(&app);
+        let _ = app.update(Message::PluginReport(plugin_run::Report::Accent(
+            painter.clone(),
+            faint,
+        )));
+        assert_eq!(app.look(), &before);
+        assert_eq!(app.plugin_accent(&painter), Some(PluginAccent::TooFaint));
+    }
+
+    #[test]
+    fn a_plugin_that_may_not_style_cannot_change_the_accent() {
+        let tmp = TempDir::new();
+        let (mut app, _queue) = app_with_painter(&tmp);
+        let before = app.look().clone();
+        let painter = id("painter");
+        // On, but not allowed to style.
+        let _ = app.update(Message::PluginEnabled(painter.clone(), true));
+        let (good, _) = accents(&app);
+        let _ = app.update(Message::PluginReport(plugin_run::Report::Accent(
+            painter.clone(),
+            good,
+        )));
+        assert_eq!(app.look(), &before);
+        assert_eq!(app.plugin_accent(&painter), None);
+    }
+
+    #[test]
+    fn a_plugin_that_stops_or_loses_the_permission_gives_the_accent_back() {
+        let tmp = TempDir::new();
+        let (mut app, _queue) = app_with_painter(&tmp);
+        let before = app.look().clone();
+        let painter = painter_on(&mut app);
+        let (good, _) = accents(&app);
+        let asked = plugin_run::Report::Accent(painter.clone(), good);
+        let _ = app.update(Message::PluginReport(asked.clone()));
+        assert_ne!(app.look(), &before);
+        let _ = app.update(Message::PluginReport(plugin_run::Report::Stopped(
+            painter.clone(),
+            "it trapped".to_owned(),
+        )));
+        assert_eq!(app.look(), &before, "stopped");
+        // Turned off and on again, loaded afresh: it asks again.
+        let _ = app.update(Message::PluginEnabled(painter.clone(), false));
+        let painter = painter_on(&mut app);
+        let _ = app.update(Message::PluginReport(asked));
+        assert_ne!(app.look(), &before);
+        let _ = app.update(Message::PluginPermission(
+            painter,
+            Permission::UiStyle,
+            false,
+        ));
+        assert_eq!(app.look(), &before, "permission taken back");
+    }
+
+    #[test]
+    fn the_accent_of_a_plugin_follows_the_theme_that_is_shown() {
+        let tmp = TempDir::new();
+        let (mut app, _queue) = app_with_painter(&tmp);
+        let painter = painter_on(&mut app);
+        let (good, _) = accents(&app);
+        let _ = app.update(Message::PluginReport(plugin_run::Report::Accent(
+            painter.clone(),
+            good,
+        )));
+        // Another theme, as if the user chose it.
+        let catalog = built_in_catalog();
+        let other = catalog
+            .themes()
+            .iter()
+            .map(|theme| theme.theme().meta.id.clone())
+            .find(|candidate| app.active() != Some(candidate))
+            .unwrap();
+        let _ = app.update(Message::SelectTheme(other.clone()));
+        let prepared = prepare(catalog.get(&other).unwrap());
+        let theme = Look::new(&prepared.palette, prepared.effects, false);
+        let _ = app.update(Message::ThemeReady(Box::new(prepared)));
+        assert_eq!(app.theme_look, theme);
+        // The colour is used if it reads on this theme too, and the theme's own
+        // accent stays if it does not; the window says which.
+        if let Some(tinted) = theme.with_accent(good) {
+            assert_eq!(app.look(), &tinted);
+            assert_eq!(app.plugin_accent(&painter), Some(PluginAccent::Used));
+        } else {
+            assert_eq!(app.look(), &theme);
+            assert_eq!(app.plugin_accent(&painter), Some(PluginAccent::TooFaint));
+        }
     }
 
     #[test]

@@ -12,12 +12,13 @@ use iced::{
         text, text::IntoFragment, text_input,
     },
 };
+use lumina_core::ExtensionId;
 use lumina_discord::{Access, Message as Chat, Snowflake, Timestamp, cdn::ImageUrl, login::Method};
 use lumina_theme::{InstalledTheme, Scheme};
 
 use crate::{
     account::{self, SignIn},
-    app::{App, Earlier, Message, now},
+    app::{App, Earlier, Message, PluginAccent, now},
     body::{Card, Lookup, body},
     import::State,
     keys,
@@ -1929,20 +1930,12 @@ fn plugin_card<'a>(app: &'a App, plugin: &'a crate::plugins::Installed) -> Eleme
         );
     }
     if choice.enabled {
-        let (words, warn) = match app.plugin_status(plugin.id()) {
-            Some(PluginStatus::Running) => ("Running.".to_owned(), false),
-            Some(PluginStatus::Stopped(why)) => (
-                format!("Stopped: {why} Turn it off and on again to try again."),
-                true,
-            ),
-            Some(PluginStatus::Starting) | None => ("Starting…".to_owned(), false),
-        };
-        card =
-            card.push(
-                text(words)
-                    .size(12)
-                    .color(if warn { look.warning() } else { look.muted() }),
-            );
+        card = card.push(status_note(app, plugin.id()));
+    }
+    if choice.enabled
+        && let Some(note) = accent_note(app, plugin.id())
+    {
+        card = card.push(note);
     }
     let id = plugin.id().clone();
     let can_toggle = plugin.problem.is_none() || choice.enabled;
@@ -2000,6 +1993,41 @@ fn plugin_card<'a>(app: &'a App, plugin: &'a crate::plugins::Installed) -> Eleme
         .width(Length::Fill)
         .style(move |_| look.surface(Surface::Raised))
         .into()
+}
+
+/// How a plugin that is turned on is going, in words.
+fn status_note<'a>(app: &'a App, id: &ExtensionId) -> Element<'a, Message> {
+    let look = app.look();
+    let (words, warn) = match app.plugin_status(id) {
+        Some(PluginStatus::Running) => ("Running.".to_owned(), false),
+        Some(PluginStatus::Stopped(why)) => (
+            format!("Stopped: {why} Turn it off and on again to try again."),
+            true,
+        ),
+        Some(PluginStatus::Starting) | None => ("Starting…".to_owned(), false),
+    };
+    text(words)
+        .size(12)
+        .color(if warn { look.warning() } else { look.muted() })
+        .into()
+}
+
+/// What became of the accent colour a plugin asked for, if it did.
+fn accent_note<'a>(app: &'a App, id: &ExtensionId) -> Option<Element<'a, Message>> {
+    let look = app.look();
+    Some(match app.plugin_accent(id)? {
+        PluginAccent::Used => text("Its accent colour is in use.")
+            .size(12)
+            .color(look.muted())
+            .into(),
+        PluginAccent::TooFaint => text(
+            "It asked for an accent colour that is hard to read on this theme, \
+             so the theme's own is used.",
+        )
+        .size(12)
+        .color(look.warning())
+        .into(),
+    })
 }
 
 /// "Make a theme from your own wallpaper".

@@ -14,10 +14,11 @@
 //!
 //! What a plugin can do is [`PluginServices`], which this build offers in part:
 //! a line in the log, a private storage folder (bounded, with keys that never
-//! become paths), the text of its panel, and the text of the messages on screen
-//! if it was allowed to read them. It does **not** offer sending messages,
-//! notifications, the network or the accent colour: those answer "not
-//! available" (`-3`). This client only reads (ADR 0003), and a plugin never
+//! become paths), the text of its panel, the accent colour (which the window
+//! uses only if it stays readable on the theme) and the text of the messages on
+//! screen if it was allowed to read them. It does **not** offer sending
+//! messages, notifications or the network: those answer "not available"
+//! (`-3`). This client only reads (ADR 0003), and a plugin never
 //! reaches a credential, because there is no function for one.
 
 use std::{
@@ -95,6 +96,8 @@ pub(crate) enum Report {
     Stopped(ExtensionId, String),
     /// The plugin set the text of its panel.
     Panel(ExtensionId, String),
+    /// The plugin asked for this accent colour, as `0xRRGGBB`.
+    Accent(ExtensionId, u32),
 }
 
 /// How one plugin is going.
@@ -114,7 +117,7 @@ pub(crate) enum Status {
 pub(crate) const fn is_offered(permission: Permission) -> bool {
     matches!(
         permission,
-        Permission::MessagesRead | Permission::UiPanels | Permission::Storage
+        Permission::MessagesRead | Permission::UiPanels | Permission::UiStyle | Permission::Storage
     )
 }
 
@@ -125,6 +128,8 @@ pub(crate) struct Running {
     loaded: BTreeMap<ExtensionId, Want>,
     status: BTreeMap<ExtensionId, Status>,
     panels: BTreeMap<ExtensionId, String>,
+    /// The accent colour the plugin that asked last wants, and who that is.
+    accent: Option<(ExtensionId, u32)>,
     seen: HashSet<Snowflake>,
 }
 
@@ -152,6 +157,29 @@ impl Running {
             .map(|(id, text)| (id, text.as_str()))
     }
 
+    /// The accent colour a plugin that runs asked for, as `0xRRGGBB`: the one
+    /// that asked last. It is gone with the plugin: when it is turned off, is
+    /// stopped or is loaded afresh. Whether the window uses it is for the window
+    /// to say, by how readable it is.
+    pub(crate) fn accent(&self) -> Option<u32> {
+        let (id, rgb) = self.accent.as_ref()?;
+        matches!(
+            self.status.get(id),
+            Some(Status::Starting | Status::Running)
+        )
+        .then_some(*rgb)
+    }
+
+    /// Which plugin asked for the accent in use, if any.
+    pub(crate) fn accent_from(&self) -> Option<&ExtensionId> {
+        self.accent.as_ref().map(|(id, _)| id).filter(|id| {
+            matches!(
+                self.status.get(*id),
+                Some(Status::Starting | Status::Running)
+            )
+        })
+    }
+
     /// Makes the loaded plugins `wanted`: loads the new and the changed ones
     /// (a plugin that is allowed something else is loaded afresh, so that what
     /// it was allowed is what it gets) and unloads the ones that are no longer
@@ -167,6 +195,7 @@ impl Running {
             self.loaded.remove(&id);
             self.status.remove(&id);
             self.panels.remove(&id);
+            self.forget_accent(&id);
             self.send(Command::Unload(id));
         }
         for want in wanted {
@@ -175,6 +204,7 @@ impl Running {
                 continue;
             }
             self.panels.remove(&id);
+            self.forget_accent(&id);
             self.loaded.insert(id.clone(), want.clone());
             let status = if self.send(Command::Load(Box::new(want))) {
                 Status::Starting
@@ -206,6 +236,23 @@ impl Running {
                     self.panels.insert(id, text);
                 }
             }
+            Report::Accent(id, rgb) => {
+                // Only from a plugin that is loaded and was allowed to style.
+                let allowed = self
+                    .loaded
+                    .get(&id)
+                    .is_some_and(|want| want.allowed.contains(&Permission::UiStyle));
+                if allowed && rgb <= 0x00FF_FFFF {
+                    self.accent = Some((id, rgb));
+                }
+            }
+        }
+    }
+
+    /// Drops the accent `id` asked for, if it is the one in use.
+    fn forget_accent(&mut self, id: &ExtensionId) {
+        if self.accent.as_ref().is_some_and(|(who, _)| who == id) {
+            self.accent = None;
         }
     }
 
@@ -363,6 +410,7 @@ impl Worker {
                 .data
                 .as_ref()
                 .map(|data| Storage::new(data.join(id.as_str()))),
+            accent: None,
         };
         let loaded = Plugin::load_from_folder(
             &want.folder,
@@ -408,6 +456,9 @@ struct PluginServices {
     id: ExtensionId,
     reports: mpsc::UnboundedSender<Report>,
     storage: Option<Storage>,
+    /// The accent last asked for, so that asking again for the same colour (a
+    /// plugin may, every time a message arrives) is not a report each time.
+    accent: Option<u32>,
 }
 
 impl PluginServices {
@@ -441,6 +492,17 @@ impl Services for PluginServices {
         self.reports
             .unbounded_send(Report::Panel(self.id.clone(), text.to_owned()))
             .map_err(|_| ServiceError("the window is gone".to_owned()))
+    }
+
+    fn set_accent(&mut self, rgb: u32) -> Result<(), ServiceError> {
+        if self.accent == Some(rgb) {
+            return Ok(());
+        }
+        self.reports
+            .unbounded_send(Report::Accent(self.id.clone(), rgb))
+            .map_err(|_| ServiceError("the window is gone".to_owned()))?;
+        self.accent = Some(rgb);
+        Ok(())
     }
 }
 
@@ -631,6 +693,108 @@ mod tests {
             reports(&mut inbox),
             [Report::Panel(id("reader"), "hello there".to_owned())]
         );
+    }
+
+    /// Asks for the same accent colour on every message, and for another one
+    /// when the message is the single letter `b`.
+    const PAINT: &str = r#"(module
+        (import "lumina" "style_accent" (func $accent (param i32) (result i32)))
+        (memory (export "memory") 1)
+        (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+        (func (export "init") (drop (call $accent (i32.const 0x336699))))
+        (func (export "on_message") (param $ptr i32) (param $len i32)
+            (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 98))
+                (then (drop (call $accent (i32.const 0xcc3300))))
+                (else (drop (call $accent (i32.const 0x336699)))))))"#;
+
+    #[test]
+    fn a_plugin_allowed_to_style_reports_its_accent_once_per_colour() {
+        let tmp = TempDir::new();
+        let (mut worker, mut inbox) = worker(None);
+        let allowed = [Permission::UiStyle, Permission::MessagesRead];
+        worker.handle(Command::Load(Box::new(want(
+            &tmp,
+            "painter",
+            "\"ui.style\", \"messages.read\"",
+            &allowed,
+            PAINT,
+        ))));
+        assert_eq!(
+            reports(&mut inbox),
+            [
+                Report::Accent(id("painter"), 0x33_66_99),
+                Report::Running(id("painter"))
+            ]
+        );
+        // The same colour again is not news; another one is.
+        worker.handle(Command::Message("a".to_owned()));
+        worker.handle(Command::Message("a".to_owned()));
+        assert_eq!(reports(&mut inbox), []);
+        worker.handle(Command::Message("b".to_owned()));
+        worker.handle(Command::Message("b".to_owned()));
+        assert_eq!(
+            reports(&mut inbox),
+            [Report::Accent(id("painter"), 0xcc_33_00)]
+        );
+    }
+
+    #[test]
+    fn a_plugin_not_allowed_to_style_does_not_load() {
+        let tmp = TempDir::new();
+        let (mut worker, mut inbox) = worker(None);
+        worker.handle(Command::Load(Box::new(want(
+            &tmp,
+            "painter",
+            "\"ui.style\", \"messages.read\"",
+            &[Permission::MessagesRead],
+            PAINT,
+        ))));
+        let [Report::Stopped(who, why)] = &reports(&mut inbox)[..] else {
+            panic!("it should not have loaded");
+        };
+        assert_eq!(who, &id("painter"));
+        assert!(why.contains("ui.style"), "{why}");
+    }
+
+    #[test]
+    fn the_accent_belongs_to_the_plugin_that_asked_for_it_while_it_runs() {
+        let (mut running, _queue) = running();
+        let style = [Permission::UiStyle];
+        running.sync(vec![plain("one", &style), plain("two", &style)]);
+        assert_eq!(running.accent(), None);
+        running.report(Report::Accent(id("one"), 0x11_22_33));
+        assert_eq!(running.accent(), Some(0x11_22_33));
+        assert_eq!(running.accent_from(), Some(&id("one")));
+        // The one that asked last has it.
+        running.report(Report::Accent(id("two"), 0x44_55_66));
+        assert_eq!(running.accent(), Some(0x44_55_66));
+        assert_eq!(running.accent_from(), Some(&id("two")));
+        // It is gone when that plugin stops, even before it is unloaded.
+        running.report(Report::Stopped(id("two"), "it trapped".to_owned()));
+        assert_eq!(running.accent(), None);
+        // Or is turned off, or is loaded afresh with something else allowed.
+        running.report(Report::Accent(id("one"), 0x11_22_33));
+        running.sync(vec![plain("two", &style)]);
+        assert_eq!(running.accent(), None);
+        running.report(Report::Accent(id("two"), 0x44_55_66));
+        running.sync(vec![plain(
+            "two",
+            &[Permission::UiStyle, Permission::UiPanels],
+        )]);
+        assert_eq!(running.accent(), None);
+    }
+
+    #[test]
+    fn an_accent_nobody_may_ask_for_is_not_kept() {
+        let (mut running, _queue) = running();
+        running.sync(vec![plain("quiet", &[Permission::UiPanels])]);
+        // Not allowed to style, not loaded at all, or out of range.
+        running.report(Report::Accent(id("quiet"), 0x11_22_33));
+        running.report(Report::Accent(id("ghost"), 0x11_22_33));
+        assert_eq!(running.accent(), None);
+        running.sync(vec![plain("quiet", &[Permission::UiStyle])]);
+        running.report(Report::Accent(id("quiet"), 0x01_00_00_00));
+        assert_eq!(running.accent(), None);
     }
 
     #[test]
@@ -937,6 +1101,7 @@ mod tests {
                 id: id("kept"),
                 reports: sender,
                 storage: Some(Storage::new(tmp.path().join("data").join("kept"))),
+                accent: None,
             },
             receiver,
         )
@@ -1003,6 +1168,7 @@ mod tests {
             id: id("other"),
             reports: sender,
             storage: Some(Storage::new(tmp.path().join("data").join("other"))),
+            accent: None,
         };
         one.storage_set("k", b"mine").unwrap();
         assert_eq!(two.storage_get("k"), Ok(None));
@@ -1041,14 +1207,16 @@ mod tests {
             id: id("bare"),
             reports: sender,
             storage: None,
+            accent: None,
         };
         assert!(services.storage_get("k").is_err());
         assert!(services.storage_set("k", b"v").is_err());
-        // Sending, notifying, the network and the accent colour are not offered.
+        // Sending, notifying and the network are not offered; the accent colour
+        // needs no folder.
         assert!(services.send_message("hi").is_err());
         assert!(services.notify("hi").is_err());
         assert!(services.http_get("https://example.com").is_err());
-        assert!(services.set_accent(0x00ff_0000).is_err());
+        assert!(services.set_accent(0x00ff_0000).is_ok());
     }
 
     #[test]
@@ -1059,6 +1227,7 @@ mod tests {
             id: id("orphan"),
             reports: sender,
             storage: None,
+            accent: None,
         };
         assert!(services.set_panel("hello").is_err());
     }
@@ -1070,14 +1239,15 @@ mod tests {
             id: id("probe"),
             reports: sender,
             storage: Some(Storage::new(PathBuf::from("/nonexistent/probe"))),
+            accent: None,
         };
         // Not offered: the service refuses.
         assert!(!is_offered(Permission::MessagesSend) && services.send_message("x").is_err());
         assert!(!is_offered(Permission::Notifications) && services.notify("x").is_err());
         assert!(!is_offered(Permission::Network) && services.http_get("https://x").is_err());
-        assert!(!is_offered(Permission::UiStyle) && services.set_accent(0).is_err());
-        // Offered: the panel works, and messages are the worker's.
+        // Offered: the panel and the accent work, and messages are the worker's.
         assert!(is_offered(Permission::UiPanels) && services.set_panel("x").is_ok());
+        assert!(is_offered(Permission::UiStyle) && services.set_accent(0).is_ok());
         assert!(is_offered(Permission::Storage));
         assert!(is_offered(Permission::MessagesRead));
     }

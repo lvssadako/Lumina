@@ -17,9 +17,10 @@ and validated by the `lumina-plugin` crate.
 > stopped (a plugin that fails is stopped until it is turned off and on again).
 > This build offers `log`, `storage` (its own folder, 128 keys and 1 MiB at
 > most), `panel_set` (the text shows above the message box, in the plugin's
-> name) and, for `messages.read`, the text of the messages on screen, once each;
-> `send_message`, `notify`, `http_get` and `style_accent` answer `-3` ("not
-> available"): this client only reads, and nothing runs plugins in a release.
+> name), `style_accent` (the accent colour, if it reads on the theme) and, for
+> `messages.read`, the text of the messages on screen, once each;
+> `send_message`, `notify` and `http_get` answer `-3` ("not available"): this
+> client only reads, and nothing runs plugins in a release.
 > The manifest below is stable enough to build tooling
 > around; the interface in [Writing a plugin](#writing-a-plugin) is not stable
 > before Lumina 1.0.
@@ -138,7 +139,7 @@ a pointer and a length, and the plugin must export its memory as `memory`.
 | `storage_get(key_ptr, key_len, out_ptr, out_cap) -> i32` | `storage` | The value under a key in the plugin's private storage; its length, or a code |
 | `storage_set(key_ptr, key_len, value_ptr, value_len) -> i32` | `storage` | Keeps a value (at most 64 KiB; keys at most 128 bytes) |
 | `panel_set(ptr, len) -> i32` | `ui.panels` | The text of the plugin's own panel (at most 4 KiB) |
-| `style_accent(rgb) -> i32` | `ui.style` | The accent colour, as `0xRRGGBB` |
+| `style_accent(rgb) -> i32` | `ui.style` | The accent colour, as `0xRRGGBB`. Lumina uses it only while the plugin runs and only if it is as readable on the theme as text is (a colour too close to the background is ignored, and Settings says so); asking for the same colour again costs nothing |
 | `notify(ptr, len) -> i32` | `notifications` | A desktop notification (at most 512 bytes), three in ten seconds |
 | `http_get(url_ptr, url_len, out_ptr, out_cap) -> i32` | `network` | Fetches an address with the plugin's own request, never the user's session; the length of the answer, or a code |
 

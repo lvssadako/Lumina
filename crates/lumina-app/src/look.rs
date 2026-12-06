@@ -9,7 +9,7 @@ use iced::{
     theme,
     widget::{button, container, text_input},
 };
-use lumina_theme::{Color as ThemeColor, Effects, Palette};
+use lumina_theme::{Color as ThemeColor, Effects, MIN_TEXT_CONTRAST, Palette};
 
 /// Opacity of the "hovered" tint laid over a surface.
 const HOVER_ALPHA: f32 = 0.10;
@@ -70,6 +70,30 @@ impl Look {
             corner_radius: f32::from(effects.corner_radius),
             glass: effects.glass && has_backdrop,
         }
+    }
+
+    /// This look with `rgb` (`0xRRGGBB`) as its accent colour, or `None` if that
+    /// colour would be hard to read on this theme: the accent is drawn as text
+    /// (links, the names of buttons) and outlines on the background, the panels
+    /// and the raised plates, so it must stand out from all of them as much as
+    /// body text does.
+    pub(crate) fn with_accent(&self, rgb: u32) -> Option<Self> {
+        let [_, red, green, blue] = rgb.to_be_bytes();
+        let accent = ThemeColor::rgb(red, green, blue);
+        let p = &self.palette;
+        let readable = [p.background, p.surface, p.surface_raised]
+            .into_iter()
+            .all(|behind| accent.contrast_ratio(behind) >= MIN_TEXT_CONTRAST);
+        if !readable {
+            return None;
+        }
+        let mut palette = p.clone();
+        palette.accent = accent;
+        palette.accent_text = readable_on(accent, &palette);
+        Some(Self {
+            palette,
+            ..self.clone()
+        })
     }
 
     /// The toolkit theme: the palette's colours for the widgets we do not style
@@ -403,6 +427,31 @@ mod tests {
         assert!((alpha(&Look::new(palette, glass, true)) - GLASS_ALPHA).abs() < 1e-6);
         assert_eq!(alpha(&Look::new(palette, glass, false)), 1.0);
         assert_eq!(alpha(&Look::new(palette, flat, true)), 1.0);
+    }
+
+    #[test]
+    fn an_accent_is_taken_only_if_it_reads_on_every_surface() {
+        for built_in in builtin_themes().unwrap() {
+            let name = &built_in.theme().meta.name;
+            let palette = built_in.effective_palette().unwrap();
+            let look = Look::new(&palette, built_in.theme().effects, false);
+            let p = &palette;
+            let packed = |c: ThemeColor| u32::from_be_bytes([0, c.r, c.g, c.b]);
+            // The theme's own text colour reads on all three: it is taken.
+            let tinted = look.with_accent(packed(p.text)).unwrap();
+            assert_eq!(tinted.accent(), color(p.text), "{name}");
+            assert!(
+                tinted.palette.accent_text.contrast_ratio(p.text) >= 1.0,
+                "{name}"
+            );
+            // Nothing else about the look changes.
+            assert_eq!(tinted.radius(), look.radius(), "{name}");
+            assert_eq!(tinted.muted(), look.muted(), "{name}");
+            // The colour of the background itself, and of a panel, is not.
+            for behind in [p.background, p.surface, p.surface_raised] {
+                assert_eq!(look.with_accent(packed(behind)), None, "{name}");
+            }
+        }
     }
 
     /// Text must stay readable on the tints we lay over surfaces, for every
