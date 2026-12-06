@@ -17,6 +17,7 @@ lumina-core = { path = "crates/lumina-core" }
 lumina-theme = { path = "crates/lumina-theme" }
 lumina-discord = { path = "crates/lumina-discord" }
 lumina-net = { path = "crates/lumina-net" }
+lumina-plugin = { path = "crates/lumina-plugin" }
 
 # External crates
 # Wallpapers are untrusted files, so only the three formats themes may use are
@@ -59,6 +60,15 @@ ureq = { version = "3", default-features = false, features = ["rustls-no-provide
 tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 webpki-roots = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# The plugin runtime (ADR 0002, `lumina-plugin-host`): a pure-Rust WebAssembly
+# interpreter. Without `wat` (a plugin is a `.wasm` file, never text), without
+# `memory64` and without `simd`; `validate` stays on, because a plugin is
+# untrusted bytes. `portable-dispatch` is a loop, whereas the other dispatch
+# needs the compiler to turn tail calls into jumps and, without that (a debug
+# build), overflows the stack of whoever calls a plugin that runs long.
+wasmi = { version = "2", default-features = false, features = ["std", "validate", "stable", "portable-dispatch"] }
+# Assembles the WebAssembly text the plugin runtime's tests are written in.
+wat = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -69,6 +79,12 @@ rust_2018_idioms = { level = "warn", priority = -1 }
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 module_name_repetitions = "allow"
+
+# Debug builds keep line numbers (backtraces still work) but not the full debug
+# information of every dependency: a checkout of this workspace builds to several
+# gigabytes with it, and well under half of that without.
+[profile.dev]
+debug = "line-tables-only"
 
 [profile.release]
 lto = "thin"

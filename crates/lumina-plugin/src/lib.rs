@@ -3,7 +3,7 @@
 //! A plugin ships a manifest (`plugin.toml`) that declares its identity, its
 //! entry point and the [`Permission`]s it needs. This crate parses and
 //! validates that manifest and defines the permission model. It does **not**
-//! run plugins: the runtime is an open decision, see
+//! run plugins: the runtime is `lumina-plugin-host`, see
 //! `docs/adr/0002-plugin-runtime.md`.
 //!
 //! The manifest format is documented in `docs/PLUGINS.md`.

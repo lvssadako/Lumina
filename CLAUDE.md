@@ -8,8 +8,9 @@ Humans: see [CONTRIBUTING.md](CONTRIBUTING.md); the rules there apply to you too
 **Lumina** is a native, theme-first desktop client for Discord, written in Rust.
 Its identity is wallpaper-driven themes (palette extracted from an image, blur
 and glass effects) plus a safe plugin system. It is **pre-alpha**: the file
-formats, a few safety types and a window shell on made-up data exist; there is
-no Discord connection and no plugin runtime yet. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
+formats, a few safety types, a window shell on made-up data, the official
+tier's sign-in and a plugin runtime (not yet used by the window) exist; there is
+no session-tier Discord connection yet. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
 [docs/ROADMAP.md](docs/ROADMAP.md) before starting anything non-trivial.
 
 ## Commands
@@ -38,6 +39,8 @@ crates/lumina-theme     theme.toml format, Color (WCAG contrast), validation,
                         theme folder loader, wallpaper decoding, palette extraction,
                         `Backdrop` (blurred, dimmed wallpaper pixels)
 crates/lumina-plugin    plugin.toml format, Permission model
+crates/lumina-plugin-host  the plugin runtime: WebAssembly (wasmi), permission-gated
+                        host functions (`abi`), `Granted`, `Limits`, `Services`
 crates/lumina-discord   Discord layer, no sockets: redacting `Token`, access tiers
                         and consent (`Access`, `Consent`, `NOTICE`), `Snowflake`, the
                         plain-data model (`User`, `Guild`, `Channel`, `Message`),
@@ -74,6 +77,9 @@ Dependency rules (details in ARCHITECTURE.md):
 - `lumina-core` depends on no workspace crate.
 - `lumina-theme` and `lumina-plugin` depend only on `lumina-core`, never on each
   other or on `lumina-discord`.
+- `lumina-plugin-host` depends on `lumina-core`, `lumina-plugin` and the Wasm
+  engine only: never on `lumina-discord`, the UI or the network, so that no
+  credential can be reached from a plugin.
 - `lumina-discord` depends on no UI, theme or plugin code, and on no socket or
   TLS library: those live in `lumina-net`, which depends on `lumina-discord`.
 - GUI-toolkit code (iced) lives only in `lumina-app` (or a UI crate it depends on).

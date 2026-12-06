@@ -130,8 +130,14 @@ the session tier only behind its opt-in.
 
 ## M6: Plugins
 
-- [ ] Plugin runtime and API surface
-- [ ] Permission prompts and enforcement
+- [x] Plugin runtime and API surface: `lumina-plugin-host` loads a WebAssembly
+      module (wasmi), links only the host functions whose permission was
+      granted, bounds every call (fuel, memory, host calls) and stops a plugin
+      that fails; the interface is in [`PLUGINS.md`](PLUGINS.md). The
+      application does not use it yet
+- [x] Permission enforcement in the runtime: a plugin that imports what it was
+      not granted does not load; sending is only a user's act (no auto-reply)
+- [ ] Permission prompts: the install screen that asks the user
 - [ ] Plugin manager UI
 - [ ] Example plugins and a developer guide
 
