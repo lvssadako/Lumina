@@ -18,7 +18,7 @@ use lumina_theme::{InstalledTheme, Scheme};
 use crate::{
     account::{self, SignIn},
     app::{App, Earlier, Message, now},
-    body::{Lookup, body},
+    body::{Card, Lookup, body},
     import::State,
     keys,
     live::Status as ChatStatus,
@@ -983,12 +983,16 @@ fn message_row<'a>(
     for line in shown.extras {
         body = body.push(text(line).size(12).color(look.muted()));
     }
+    let revealed = app.is_revealed(message.id);
     // The pictures that came, under the words; a click offers to open the
     // original in the browser, like any link.
     for attachment in &message.attachments {
         if let Some((picture, address)) = app.thumbnail(attachment) {
             body = body.push(thumbnail(picture, address));
         }
+    }
+    for card in shown.cards {
+        body = body.push(card_view(card, look, message.id, revealed));
     }
     let content = row![picture, body].spacing(12);
 
@@ -1004,6 +1008,82 @@ fn message_row<'a>(
             .width(Length::Fill)
             .into()
     }
+}
+
+/// The widest a card is drawn.
+const CARD_WIDTH: f32 = 520.0;
+
+/// A card Discord made from a link: what it says, on a raised plate with a bar
+/// along its left edge in its own colour. Its pictures are not fetched. If its
+/// title leads somewhere, pressing it asks, like any link.
+fn card_view(card: Card, look: &Look, id: Snowflake, revealed: bool) -> Element<'_, Message> {
+    let edge = card.color.map_or_else(
+        || look.accent(),
+        |rgb| {
+            let [_, red, green, blue] = rgb.to_be_bytes();
+            Color::from_rgb8(red, green, blue)
+        },
+    );
+    let mut inside = column![].spacing(3);
+    if let Some(provider) = card.provider {
+        inside = inside.push(text(provider).size(11).color(look.muted()));
+    }
+    if let Some(author) = card.author {
+        inside = inside.push(text(author).font(bold()).size(12));
+    }
+    if let Some(title) = card.title {
+        inside = inside.push(match card.link {
+            Some(address) => rich_text::<Link, Message, _, _>([span(title)
+                .font(bold())
+                .color(look.accent())
+                .underline(true)
+                .link(Link::Address(address))])
+            .size(15)
+            .on_link_click(move |link| match link {
+                Link::Address(address) => Message::LinkClicked(address),
+                Link::Spoiler => Message::Reveal(id),
+            })
+            .into(),
+            None => Element::from(text(title).font(bold()).size(15)),
+        });
+    }
+    if let Some(description) = card.description {
+        inside = inside.push(said(&description, look, id, revealed));
+    }
+    for (name, value) in card.fields {
+        if !name.is_empty() {
+            inside = inside.push(text(name).font(bold()).size(12));
+        }
+        if !value.is_empty() {
+            inside = inside.push(said(&value, look, id, revealed));
+        }
+    }
+    if let Some(footer) = card.footer {
+        inside = inside.push(text(footer).size(11).color(look.muted()));
+    }
+    // The words set the height; the bar is drawn over the space left of them.
+    container(stack![
+        container(inside).padding(Padding {
+            top: 8.0,
+            right: 12.0,
+            bottom: 8.0,
+            left: 16.0,
+        }),
+        container(space())
+            .width(4)
+            .height(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(edge)),
+                border: Border {
+                    radius: 2.0.into(),
+                    ..Border::default()
+                },
+                ..container::Style::default()
+            }),
+    ])
+    .max_width(CARD_WIDTH)
+    .style(move |_| look.surface(Surface::Raised))
+    .into()
 }
 
 /// A picture attached to a message, no more than 320 pixels on a side. Pressing

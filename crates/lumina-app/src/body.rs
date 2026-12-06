@@ -1,12 +1,16 @@
 //! What a message shows besides its author and time: its text, the files and
 //! cards on it, or the note it is when the system wrote it.
 //!
-//! This is only words. Lumina does not fetch files or cards, so an attachment
-//! or a link preview is named, not drawn. What Discord writes into the text as
+//! This is only words. A file is named here (the window draws the pictures
+//! among them, see `pictures`), and a card Discord made from a link is turned
+//! into the words of its parts (its pictures are not fetched). What Discord
+//! writes into the text as
 //! `<@123>` or `<#456>` is turned into the name it stands for. The rules are
 //! plain functions so that tests can check them without a window.
 
-use lumina_discord::{Message, Snowflake, User};
+use lumina_discord::{Embed, Message, Snowflake, User};
+
+use crate::markdown;
 
 /// What the text of a message needs to know that the message does not say.
 pub(crate) struct Lookup<'a> {
@@ -30,9 +34,58 @@ pub(crate) struct Body {
     pub(crate) note: bool,
     /// Whether the author edited the message after sending it.
     pub(crate) edited: bool,
-    /// One line for each file and card on the message, then, if there is
-    /// nothing else to show at all, a line that says so.
+    /// One line for each file on the message and each card with nothing to
+    /// read on it, then, if there is nothing else to show at all, a line that
+    /// says so.
     pub(crate) extras: Vec<String>,
+    /// The cards Discord made from links, with what they say.
+    pub(crate) cards: Vec<Card>,
+}
+
+/// A card Discord made from a link, ready to draw: its texts written as words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Card {
+    /// The site or application it comes from.
+    pub(crate) provider: Option<String>,
+    /// Who made it.
+    pub(crate) author: Option<String>,
+    /// Its title.
+    pub(crate) title: Option<String>,
+    /// Where the title leads, if that is a web address that may be opened (after
+    /// the user says yes).
+    pub(crate) link: Option<String>,
+    /// What it says, still with its markup.
+    pub(crate) description: Option<String>,
+    /// Its fields: name and value, the value still with its markup.
+    pub(crate) fields: Vec<(String, String)>,
+    /// The small print at its foot.
+    pub(crate) footer: Option<String>,
+    /// The colour of its edge, as `0xRRGGBB`.
+    pub(crate) color: Option<u32>,
+}
+
+/// What a card says, with the markup Discord puts in a text written as words.
+fn card(embed: &Embed, message: &Message, lookup: &Lookup<'_>) -> Card {
+    let words = |text: &str| readable(text, &message.mentions, lookup);
+    let part = |text: &Option<String>| text.as_deref().filter(|text| !text.is_empty()).map(&words);
+    Card {
+        provider: part(&embed.provider),
+        author: part(&embed.author),
+        title: part(&embed.title),
+        link: embed
+            .url
+            .as_deref()
+            .filter(|address| markdown::is_web_address(address))
+            .map(str::to_owned),
+        description: part(&embed.description),
+        fields: embed
+            .fields
+            .iter()
+            .map(|field| (words(&field.name), words(&field.value)))
+            .collect(),
+        footer: part(&embed.footer),
+        color: embed.color,
+    }
 }
 
 /// Works out what to show for `message`.
@@ -43,6 +96,7 @@ pub(crate) fn body(message: &Message, lookup: &Lookup<'_>) -> Body {
             note: true,
             edited: false,
             extras: Vec::new(),
+            cards: Vec::new(),
         };
     }
     let mut extras: Vec<String> = message
@@ -56,14 +110,23 @@ pub(crate) fn body(message: &Message, lookup: &Lookup<'_>) -> Body {
             }
         })
         .collect();
+    // A card with something to read is drawn; one with only an address (a
+    // picture or a video, which Lumina does not fetch) is named.
     extras.extend(
         message
             .embeds
             .iter()
-            .filter_map(lumina_discord::Embed::label)
+            .filter(|embed| !embed.has_text())
+            .filter_map(Embed::label)
             .map(|label| format!("Link preview: {label}")),
     );
-    if message.content.is_empty() && extras.is_empty() {
+    let cards: Vec<Card> = message
+        .embeds
+        .iter()
+        .filter(|embed| embed.has_text())
+        .map(|embed| card(embed, message, lookup))
+        .collect();
+    if message.content.is_empty() && extras.is_empty() && cards.is_empty() {
         extras.push("This message has nothing Lumina can show yet.".to_owned());
     }
     Body {
@@ -71,6 +134,7 @@ pub(crate) fn body(message: &Message, lookup: &Lookup<'_>) -> Body {
         note: false,
         edited: message.edited.is_some(),
         extras,
+        cards,
     }
 }
 
@@ -212,6 +276,7 @@ mod tests {
                 note: false,
                 edited: false,
                 extras: Vec::new(),
+                cards: Vec::new(),
             }
         );
     }
@@ -229,12 +294,13 @@ mod tests {
     }
 
     #[test]
-    fn files_and_cards_are_named() {
+    fn files_are_named_and_cards_with_words_are_kept_for_drawing() {
         let shown = body_of(&message(|text| {
             text.replace(
                 r#""attachments":[],"embeds":[]"#,
                 r#""attachments":[{"filename":"cat.png","size":2500000},{"filename":"x.txt","size":0}],
-                   "embeds":[{"title":"A page","url":"https://x"},{"description":"no name"},{"url":"https://y"}]"#,
+                   "embeds":[{"title":"A page","url":"https://x.test/a"},{"description":"no name"},
+                             {"url":"https://y.test/b.png"},{}]"#,
             )
         }));
         assert_eq!(
@@ -242,10 +308,63 @@ mod tests {
             [
                 "Attachment: cat.png (2.5 MB)",
                 "Attachment: x.txt",
-                "Link preview: A page",
-                "Link preview: https://y",
+                "Link preview: https://y.test/b.png",
             ]
         );
+        assert_eq!(shown.cards.len(), 2);
+        assert_eq!(shown.cards[0].title.as_deref(), Some("A page"));
+        assert_eq!(shown.cards[0].link.as_deref(), Some("https://x.test/a"));
+        assert_eq!(shown.cards[1].description.as_deref(), Some("no name"));
+        assert_eq!(shown.cards[1].title, None);
+    }
+
+    #[test]
+    fn a_card_is_written_as_words_and_only_web_addresses_lead_anywhere() {
+        let shown = body_of(&message(|text| {
+            text.replace(
+                r#""attachments":[],"embeds":[]"#,
+                r#"
+                "mentions":[{"id":"3","username":"cy","global_name":"Cy"}],
+                "attachments":[],
+                "embeds":[
+                  {"provider":{"name":"Site"},"author":{"name":"Ann"},"title":"Hi <@3>",
+                   "url":"https://x.test/a","description":"see <#77> at <t:60:t>",
+                   "fields":[{"name":"In <#77>","value":"**bold**"}],
+                   "footer":{"text":"bye"},"color":255},
+                  {"title":"Not a web page","url":"javascript:alert(1)"},
+                  {"title":"File","url":"file:///etc/passwd"},
+                  {"title":"Near","url":"https://x.test/a b"}
+                ]"#,
+            )
+        }));
+        assert_eq!(shown.cards.len(), 4);
+        assert_eq!(
+            shown.cards[0],
+            Card {
+                provider: Some("Site".to_owned()),
+                author: Some("Ann".to_owned()),
+                title: Some("Hi @Cy".to_owned()),
+                link: Some("https://x.test/a".to_owned()),
+                description: Some("see #general at at 60".to_owned()),
+                fields: vec![("In #general".to_owned(), "**bold**".to_owned())],
+                footer: Some("bye".to_owned()),
+                color: Some(255),
+            }
+        );
+        for card in &shown.cards[1..] {
+            assert_eq!(card.link, None, "{card:?}");
+        }
+        assert_eq!(shown.extras, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_message_with_only_a_card_needs_no_apology() {
+        let shown = body_of(&message(|text| {
+            text.replace(r#""content":"hello","#, "")
+                .replace(r#""embeds":[]"#, r#""embeds":[{"title":"T"}]"#)
+        }));
+        assert_eq!(shown.extras, Vec::<String>::new());
+        assert_eq!(shown.cards.len(), 1);
     }
 
     #[test]

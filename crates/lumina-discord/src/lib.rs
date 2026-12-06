@@ -68,8 +68,8 @@ pub use gateway::{
     Action, GatewayUrl, GatewayUrlError, Intents, Link, LinkError, Outbound, Retry, Stop,
 };
 pub use model::{
-    Attachment, Channel, ChannelKind, Embed, Guild, MAX_SHOWN, Message, Timestamp, TimestampError,
-    User,
+    Attachment, Channel, ChannelKind, Embed, EmbedField, Guild, MAX_CARD_CHARS, MAX_FIELD_CHARS,
+    MAX_FIELDS, MAX_LINK_CHARS, MAX_SHOWN, Message, Timestamp, TimestampError, User,
 };
 pub use rate_limit::{Limits, MAX_WAIT, RateLimiter, Route, parse_seconds};
 pub use snowflake::{Snowflake, SnowflakeError};

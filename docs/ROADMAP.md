@@ -147,8 +147,7 @@ the session tier only behind its opt-in.
       messages per channel and in total (`State`)
 - [x] Servers and their text channels (session tier; the official tier lists servers only)
 - [x] Direct messages and group conversations (session tier; read only)
-- [x] Messages as they are: attachments and link cards named (nothing is
-      fetched), "(edited)", the notes of the system told as what the author did,
+- [x] Messages as they are: attachments named, "(edited)", the notes of the system told as what the author did,
       edits and deletions followed live (`lumina-discord::State`,
       `lumina-app::body`)
 - [x] Mentions, channels, custom emoji, times and links written as words, not
@@ -172,10 +171,18 @@ the session tier only behind its opt-in.
       bounded cache; Settings, "Pictures" turns it off
       (`lumina-net::PictureClient`, `lumina-app::pictures`). **Never run
       against Discord.**
+- [x] Link cards (what Discord calls embeds) drawn as cards: provider, author,
+      title (a link that asks first), description with its markup, fields,
+      footer and the colour of the edge, every part bounded and read loosely so
+      that an odd one never loses the message
+      (`lumina-discord::Embed`, `lumina-app::{body, view}`). Open: the pictures
+      and videos of a card are not fetched (they live on other hosts than the
+      content network of `cdn`), so a card that is only a picture is named, not
+      drawn
 - [ ] Message list that keeps a bounded window of rows (a few hundred to about
       1,000) and drops the far end when paging back, and does not rebuild on
       every scroll step ([ADR 0001](adr/0001-ui-framework.md), "What was
-      found"); drawing embeds (link cards) instead of naming them
+      found")
 
 ## M5: Messaging
 

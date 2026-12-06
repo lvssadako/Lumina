@@ -351,18 +351,225 @@ impl Attachment {
 }
 
 /// A card Discord made from a link (or that an application sent). Only what the
-/// window shows is read.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+/// window shows is read, and every part of it is bounded: a part of the wrong
+/// type is no part, so that one odd field does not lose the whole message.
+/// The pictures of a card are not read: Lumina does not fetch them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct Embed {
     /// Its title, if it has one.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "short_text")]
     pub title: Option<String>,
-    /// The address it is about, if it has one.
-    #[serde(default)]
+    /// The address it is about, if it has one and it is not longer than
+    /// [`MAX_LINK_CHARS`]. An address is never cut: a cut one leads elsewhere.
+    #[serde(default, deserialize_with = "link_text")]
     pub url: Option<String>,
+    /// What it says: at most [`MAX_CARD_CHARS`] characters, cut with `…`.
+    #[serde(default, deserialize_with = "card_text")]
+    pub description: Option<String>,
+    /// The name of the site or application it comes from.
+    #[serde(default, deserialize_with = "provider_name")]
+    pub provider: Option<String>,
+    /// The name of whoever made it.
+    #[serde(default, deserialize_with = "author_name")]
+    pub author: Option<String>,
+    /// The small print at its foot.
+    #[serde(default, deserialize_with = "footer_text")]
+    pub footer: Option<String>,
+    /// The colour of its edge, as `0xRRGGBB`.
+    #[serde(default, deserialize_with = "card_color")]
+    pub color: Option<u32>,
+    /// Its fields, the first [`MAX_FIELDS`] that have something in them.
+    #[serde(default, deserialize_with = "card_fields")]
+    pub fields: Vec<EmbedField>,
+}
+
+/// A titled piece of text in a card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmbedField {
+    /// What it is called. May be empty if the value is not.
+    pub name: String,
+    /// What it says: at most [`MAX_FIELD_CHARS`] characters, cut with `…`.
+    pub value: String,
+}
+
+/// The most characters of the description of a card that are kept.
+pub const MAX_CARD_CHARS: usize = 1000;
+
+/// The most characters of the value of a field that are kept.
+pub const MAX_FIELD_CHARS: usize = 300;
+
+/// The most fields of a card that are kept.
+pub const MAX_FIELDS: usize = 8;
+
+/// The longest address of a card that is kept.
+pub const MAX_LINK_CHARS: usize = 2000;
+
+/// The highest colour: `0xFFFFFF`.
+const MAX_COLOR: u64 = 0x00FF_FFFF;
+
+/// `text` if it has at most `max` characters, else its first `max - 1` and `…`.
+fn cut(text: &str, max: usize) -> String {
+    let mut chars = text.chars();
+    let mut kept: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        kept.pop();
+        kept.push('\u{2026}');
+    }
+    kept
+}
+
+/// A text of at most [`MAX_CARD_CHARS`] characters, if it is one.
+fn card_text<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match Option::<Loose>::deserialize(deserializer)? {
+        Some(Loose::Text(text)) => Some(cut(&text, MAX_CARD_CHARS)),
+        _ => None,
+    })
+}
+
+/// An address that is not longer than [`MAX_LINK_CHARS`], if it is one.
+fn link_text<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match Option::<Loose>::deserialize(deserializer)? {
+        Some(Loose::Text(text)) if text.len() <= MAX_LINK_CHARS => Some(text),
+        _ => None,
+    })
+}
+
+/// A colour, if it is a number in range.
+fn card_color<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Number {
+        Value(u64),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Option::<Number>::deserialize(deserializer)? {
+        Some(Number::Value(value)) if value <= MAX_COLOR => u32::try_from(value).ok(),
+        _ => None,
+    })
+}
+
+/// What Discord nests a name or a text in: `{"name": "..."}` or
+/// `{"text": "..."}`. Anything else is nothing.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Named {
+    Object(Name),
+    Other(serde::de::IgnoredAny),
+}
+
+/// The parts of such an object that are read.
+#[derive(Deserialize)]
+struct Name {
+    #[serde(default, deserialize_with = "short_text")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "short_text")]
+    text: Option<String>,
+}
+
+/// The `name` of an object, or nothing.
+fn nested_name<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match Option::<Named>::deserialize(deserializer)? {
+        Some(Named::Object(object)) => object.name,
+        _ => None,
+    })
+}
+
+/// The name of the provider of a card.
+fn provider_name<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    nested_name(deserializer)
+}
+
+/// The name of the author of a card.
+fn author_name<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    nested_name(deserializer)
+}
+
+/// The text of the footer of a card.
+fn footer_text<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match Option::<Named>::deserialize(deserializer)? {
+        Some(Named::Object(object)) => object.text,
+        _ => None,
+    })
+}
+
+/// The first [`MAX_FIELDS`] fields that have a name or a value; anything that is
+/// not a field is skipped.
+fn card_fields<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<EmbedField>, D::Error> {
+    #[derive(Deserialize)]
+    struct Raw {
+        #[serde(default, deserialize_with = "short_text")]
+        name: Option<String>,
+        #[serde(default, deserialize_with = "field_value")]
+        value: Option<String>,
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Item {
+        Field(Raw),
+        Other(serde::de::IgnoredAny),
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Items {
+        List(Vec<Item>),
+        Other(serde::de::IgnoredAny),
+    }
+    let items = match Option::<Items>::deserialize(deserializer)? {
+        Some(Items::List(items)) => items,
+        _ => Vec::new(),
+    };
+    Ok(items
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Field(raw) => {
+                let (name, value) = (raw.name.unwrap_or_default(), raw.value.unwrap_or_default());
+                (!name.is_empty() || !value.is_empty()).then_some(EmbedField { name, value })
+            }
+            Item::Other(_) => None,
+        })
+        .take(MAX_FIELDS)
+        .collect())
+}
+
+/// A text of at most [`MAX_FIELD_CHARS`] characters, if it is one.
+fn field_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match Option::<Loose>::deserialize(deserializer)? {
+        Some(Loose::Text(text)) => Some(cut(&text, MAX_FIELD_CHARS)),
+        _ => None,
+    })
 }
 
 impl Embed {
+    /// Whether the card says anything besides where it points: a title, a
+    /// description, a provider, an author, a footer or a field. One that does
+    /// not (a bare picture or video) has nothing Lumina draws.
+    #[must_use]
+    pub fn has_text(&self) -> bool {
+        let said = |part: &Option<String>| part.as_deref().is_some_and(|text| !text.is_empty());
+        said(&self.title)
+            || said(&self.description)
+            || said(&self.provider)
+            || said(&self.author)
+            || said(&self.footer)
+            || !self.fields.is_empty()
+    }
+
     /// What to call the card: its title, else its address, else nothing.
     #[must_use]
     pub fn label(&self) -> Option<String> {
@@ -1234,6 +1441,125 @@ mod tests {
     fn an_attachment_needs_a_name() {
         let text = MESSAGE.replace(r#""attachments":[]"#, r#""attachments":[{"size":1}]"#);
         assert!(serde_json::from_str::<Message>(&text).is_err());
+    }
+
+    #[test]
+    fn a_card_is_read_part_by_part() {
+        let card: Embed = serde_json::from_str(
+            r#"{"type":"rich","title":"T","url":"https://x.test/a","description":"D",
+                "provider":{"name":"P","url":"https://p.test"},"author":{"name":"A"},
+                "footer":{"text":"F","icon_url":"https://i.test/f.png"},"color":16711680,
+                "image":{"url":"https://cdn.discordapp.com/a.png"},
+                "fields":[{"name":"n1","value":"v1","inline":true},{"name":"n2","value":"v2"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(card.title.as_deref(), Some("T"));
+        assert_eq!(card.url.as_deref(), Some("https://x.test/a"));
+        assert_eq!(card.description.as_deref(), Some("D"));
+        assert_eq!(card.provider.as_deref(), Some("P"));
+        assert_eq!(card.author.as_deref(), Some("A"));
+        assert_eq!(card.footer.as_deref(), Some("F"));
+        assert_eq!(card.color, Some(0x00FF_0000));
+        assert_eq!(
+            card.fields,
+            vec![
+                EmbedField {
+                    name: "n1".into(),
+                    value: "v1".into()
+                },
+                EmbedField {
+                    name: "n2".into(),
+                    value: "v2".into()
+                }
+            ]
+        );
+        assert!(card.has_text());
+    }
+
+    #[test]
+    fn a_part_of_the_wrong_type_is_no_part_and_never_loses_the_message() {
+        let card: Embed = serde_json::from_str(
+            r#"{"title":5,"url":[1],"description":{"a":1},"provider":"P","author":7,
+                "footer":{"text":1},"color":"red","fields":[1,"x",null,{"name":4,"value":[]},
+                {"name":"ok","value":"fine"},{"value":"only a value"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(card.title, None);
+        assert_eq!(card.url, None);
+        assert_eq!(card.description, None);
+        assert_eq!(card.provider, None);
+        assert_eq!(card.author, None);
+        assert_eq!(card.footer, None);
+        assert_eq!(card.color, None);
+        let names: Vec<_> = card.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["ok", ""]);
+        // The same inside a whole message.
+        let text = MESSAGE.replace(
+            r#""embeds":[]"#,
+            r#""embeds":[{"title":5,"fields":"no","color":-1,"footer":9},{"title":"T"}]"#,
+        );
+        let message: Message = serde_json::from_str(&text).unwrap();
+        assert_eq!(message.embeds.last().unwrap().title.as_deref(), Some("T"));
+        assert!(!message.embeds[0].has_text());
+    }
+
+    #[test]
+    fn a_card_is_bounded() {
+        let long = |n: usize| "é".repeat(n);
+        let json = format!(
+            r#"{{"title":"{}","description":"{}","footer":{{"text":"{}"}},"fields":[{}],"color":16777216}}"#,
+            long(MAX_LABEL_CHARS * 2),
+            long(MAX_CARD_CHARS * 5),
+            long(MAX_LABEL_CHARS * 2),
+            vec![
+                format!(r#"{{"name":"n","value":"{}"}}"#, long(MAX_FIELD_CHARS * 3));
+                MAX_FIELDS + 4
+            ]
+            .join(","),
+        );
+        let card: Embed = serde_json::from_str(&json).unwrap();
+        let count = |text: &Option<String>| text.as_deref().map(|t| t.chars().count());
+        assert_eq!(count(&card.title), Some(MAX_LABEL_CHARS));
+        assert_eq!(count(&card.footer), Some(MAX_LABEL_CHARS));
+        let description = card.description.unwrap();
+        assert_eq!(description.chars().count(), MAX_CARD_CHARS);
+        assert!(description.ends_with('\u{2026}'));
+        assert_eq!(card.fields.len(), MAX_FIELDS);
+        assert_eq!(card.fields[0].value.chars().count(), MAX_FIELD_CHARS);
+        assert_eq!(card.color, None, "a colour out of range is none");
+        // What fits is not marked as cut.
+        let fits: Embed = serde_json::from_str(&format!(
+            r#"{{"description":"{}"}}"#,
+            "x".repeat(MAX_CARD_CHARS)
+        ))
+        .unwrap();
+        assert_eq!(fits.description, Some("x".repeat(MAX_CARD_CHARS)));
+    }
+
+    #[test]
+    fn an_address_is_never_cut() {
+        let at_most = format!("https://x.test/{}", "a".repeat(MAX_LINK_CHARS - 15));
+        let too_long = format!("{at_most}a");
+        let url = |address: &str| {
+            serde_json::from_str::<Embed>(&format!(r#"{{"url":"{address}"}}"#))
+                .unwrap()
+                .url
+        };
+        assert_eq!(url(&at_most).as_deref(), Some(at_most.as_str()));
+        assert_eq!(url(&too_long), None);
+    }
+
+    #[test]
+    fn a_card_with_only_an_address_has_no_text() {
+        let card: Embed =
+            serde_json::from_str(r#"{"type":"image","url":"https://x.test/a.png"}"#).unwrap();
+        assert!(!card.has_text());
+        assert_eq!(card.label().as_deref(), Some("https://x.test/a.png"));
+        assert!(!Embed::default().has_text());
+        let blank: Embed =
+            serde_json::from_str(r#"{"title":"","description":"","fields":[{"name":""}]}"#)
+                .unwrap();
+        assert!(!blank.has_text());
     }
 
     #[test]

@@ -11,7 +11,7 @@
 #[cfg(test)]
 use lumina_discord::State;
 use lumina_discord::{
-    Channel, ChannelKind, Guild, Message, Snowflake, Timestamp, User,
+    Channel, ChannelKind, Embed, Guild, Message, Snowflake, Timestamp, User,
     gateway::{Event, Ready},
 };
 
@@ -89,6 +89,18 @@ struct Line {
     text: &'static str,
     /// It mentions the user, so it is highlighted.
     mentions_you: bool,
+    /// The card Discord would have made from the link in it, if there is one.
+    card: Option<Card>,
+}
+
+/// A made-up link card.
+struct Card {
+    provider: &'static str,
+    title: &'static str,
+    url: &'static str,
+    description: &'static str,
+    footer: &'static str,
+    color: u32,
 }
 
 const fn line(
@@ -102,6 +114,15 @@ const fn line(
         minutes_ago,
         text,
         mentions_you,
+        card: None,
+    }
+}
+
+impl Line {
+    /// The same line with a card under it.
+    const fn with_card(mut self, card: Card) -> Self {
+        self.card = Some(card);
+        self
     }
 }
 
@@ -202,7 +223,15 @@ const OFF_TOPIC: [Line; 2] = [
         8604,
         "Anyone else watching the clouds today? https://example.com/clouds",
         false,
-    ),
+    )
+    .with_card(Card {
+        provider: "Example",
+        title: "Reading the sky",
+        url: "https://example.com/clouds",
+        description: "**Cumulus** are the fluffy ones; *cirrus* are the thin ones high above them.",
+        footer: "A made-up page, to show a link card",
+        color: 0x004F_7FD1,
+    }),
     line(
         "Ana",
         8600,
@@ -337,7 +366,19 @@ pub(crate) fn events(now: Timestamp) -> Vec<Event> {
                     kind: 0,
                     edited: None,
                     attachments: Vec::new(),
-                    embeds: Vec::new(),
+                    embeds: line
+                        .card
+                        .iter()
+                        .map(|card| Embed {
+                            title: Some(card.title.to_owned()),
+                            url: Some(card.url.to_owned()),
+                            description: Some(card.description.to_owned()),
+                            provider: Some(card.provider.to_owned()),
+                            footer: Some(card.footer.to_owned()),
+                            color: Some(card.color),
+                            ..Embed::default()
+                        })
+                        .collect(),
                 })));
             }
         }
@@ -493,6 +534,17 @@ mod tests {
                 "{}",
                 message.content
             );
+        }
+        // A link card, to see how one looks: it has words, and a title that
+        // leads to a web address.
+        let cards: Vec<&lumina_discord::Embed> =
+            all.iter().flat_map(|message| &message.embeds).collect();
+        assert!(!cards.is_empty(), "a link card");
+        for card in cards {
+            assert!(card.has_text());
+            assert!(crate::markdown::is_web_address(
+                card.url.as_deref().unwrap_or_default()
+            ));
         }
         // Several days, so that the time text has more than one form.
         let oldest = all.iter().map(|m| m.timestamp).min().unwrap();
