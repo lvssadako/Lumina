@@ -24,8 +24,9 @@ graph TD
     plugin --> core
 ```
 
-This is the **target** graph. Today `lumina-app` depends only on `lumina-core`;
-the other edges are added as each piece is wired in.
+This is the **target** graph. Today `lumina-app` depends on `lumina-core`,
+`lumina-theme` and the [iced](adr/0001-ui-framework.md) toolkit; the other edges
+are added as each piece is wired in.
 
 `lumina-discord` has no dependency on the other library crates. It is shown
 connected to the app only, on purpose: the Discord layer must stay usable and
@@ -36,10 +37,10 @@ testable without a window, a theme or a plugin.
 | Crate | Responsibility | State |
 | --- | --- | --- |
 | `lumina-core` | Types shared by several crates: `ExtensionId` (validated kebab-case identifier) and `is_safe_relative_path` (path-traversal guard). Kept tiny on purpose. | Implemented |
-| `lumina-theme` | The `theme.toml` format: `Theme`, `Palette`, `Color` (with WCAG contrast maths), wallpaper and effects. Parses and validates; does not render. | Implemented |
+| `lumina-theme` | The `theme.toml` format: `Theme`, `Palette`, `Color` (with WCAG contrast maths), wallpaper and effects. Parses and validates, loads theme folders from disk (`scan_themes`, `ThemeCatalog`, `ThemeReloader`), turns a wallpaper into a theme (`import_wallpaper`), decodes wallpaper images (untrusted input, with hard limits), derives a palette from their pixels (`extract_palette`) and prepares the wallpaper as a blurred, dimmed `Backdrop` of plain pixels; does not draw. | Implemented |
 | `lumina-plugin` | The `plugin.toml` format and the `Permission` model. Parses and validates; does not run plugins. | Implemented |
-| `lumina-discord` | Gateway, REST and (later) voice. Today only the redacting `Token` type. | Stub |
-| `lumina-app` | The `lumina` binary. Will own the window, wire everything together and host the plugin runtime. | Stub |
+| `lumina-discord` | Gateway, REST and (later) voice, in the two tiers of [ADR 0003](adr/0003-discord-access-model.md). Today no network code: the redacting `Token` type, `Access` (official by default, session only as an opt-in), the notice the user must read first (`NOTICE`), the `Consent` record of having accepted it, `Snowflake` ids, `State` (the account, the servers and a bounded window of recent messages per channel, folded from gateway events: what the window reads), `RateLimiter` (how long to wait before a REST request, from the rate-limit headers, with no clock of its own), the `CredentialStore` trait with an in-memory `MemoryStore` (the store backed by the operating system belongs in the application), plain data for accounts, servers, channels and messages read from untrusted JSON (`User`, `Guild`, `Channel`, `Message`, `Timestamp`), and the gateway protocol as a state machine over plain text with no socket and no clock (`gateway::Link`: hello, identify, heartbeats, resume, close codes; messages are size-capped and the resume address must be a host of `discord.gg`). | Partial |
+| `lumina-app` | The `lumina` binary and the only crate that knows iced. It works out where the user's files live (`paths`), remembers the chosen theme (`settings`), turns a dropped wallpaper into a theme (`import`), applies edits to the theme in use (`watch`, `ThemeReloader`), maps keys to actions (`keys`), loads the built-in and user themes into a `ThemeCatalog` (`themes`), keeps the state of the window as plain data (`app`, `shell`) with its made-up channels and messages (`sample`), turns a `Palette` and `Effects` into iced styles (`look`) and draws the window (`view`). The shell runs on **made-up preview data** until the Discord layer exists ([ADR 0003](adr/0003-discord-access-model.md)). Will wire in Discord and host the plugin runtime. | Partial |
 
 ## Dependency rules
 
@@ -86,6 +87,6 @@ not build on assumptions about them.
 
 | Decision | Record |
 | --- | --- |
-| Which UI framework renders the interface | [ADR 0001](adr/0001-ui-framework.md) |
+| Which UI framework renders the interface | [ADR 0001](adr/0001-ui-framework.md) (decided: iced) |
 | How plugins are executed and sandboxed | [ADR 0002](adr/0002-plugin-runtime.md) |
-| How Lumina authenticates and talks to Discord | [ADR 0003](adr/0003-discord-access-model.md) |
+| How Lumina authenticates and talks to Discord | [ADR 0003](adr/0003-discord-access-model.md) (decided: official APIs by default, session access as an opt-in) |

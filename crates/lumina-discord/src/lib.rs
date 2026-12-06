@@ -1,9 +1,27 @@
 //! Discord connectivity layer for Lumina.
 //!
-//! **Status: not implemented yet.** Only the credential type exists so far.
-//! The access model (user session, `OAuth2` or bot) is an open decision, see
-//! `docs/adr/0003-discord-access-model.md`; read it before adding any network
-//! code here.
+//! **Status: no network code yet.** So far there is the credential type and the
+//! rules for which kind of access is in force. The access model is decided in
+//! `docs/adr/0003-discord-access-model.md` (official APIs by default, signing in
+//! as the user's own account only as a labelled opt-in); read it before adding
+//! any network code here.
+//!
+//! # What exists
+//!
+//! - [`Token`]: a credential that cannot be logged by accident.
+//! - [`Access`], [`Consent`] and [`NOTICE`]: the two tiers, the notice the user
+//!   must read before the riskier one, and the record that they accepted it.
+//! - [`gateway`]: the gateway protocol as a state machine ([`Link`]) over plain
+//!   text messages, with no socket and no clock, so it is tested offline.
+//! - [`CredentialStore`] and [`MemoryStore`]: where a [`Token`] is kept between
+//!   runs. The store backed by the operating system lives in the application.
+//! - [`State`]: the account, the servers and a bounded window of recent messages
+//!   per channel, built by folding gateway events: what the window reads.
+//! - [`RateLimiter`]: how long to wait before a REST request, from the rate-limit
+//!   headers, with no clock of its own.
+//! - [`Snowflake`]: an id that has been checked to be a number.
+//! - [`User`], [`Guild`], [`Channel`], [`Message`] and [`Timestamp`]: what Discord
+//!   describes, as plain data read from untrusted JSON.
 //!
 //! # Planned scope
 //!
@@ -19,6 +37,22 @@
 //!   from the interface.
 //! - Keep the crate UI-free so it can be tested without a window.
 
+mod access;
+mod credentials;
+pub mod gateway;
+mod model;
+mod rate_limit;
+mod snowflake;
+mod state;
 mod token;
 
+pub use access::{Access, Consent, ConsentError, NOTICE, NOTICE_VERSION, Notice};
+pub use credentials::{CredentialStore, MemoryStore, StoreError};
+pub use gateway::{
+    Action, GatewayUrl, GatewayUrlError, Intents, Link, LinkError, Outbound, Retry, Stop,
+};
+pub use model::{Channel, ChannelKind, Guild, Message, Timestamp, TimestampError, User};
+pub use rate_limit::{Limits, MAX_WAIT, RateLimiter, Route, parse_seconds};
+pub use snowflake::{Snowflake, SnowflakeError};
+pub use state::{BUDGET, Change, State, WINDOW};
 pub use token::Token;

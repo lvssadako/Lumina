@@ -13,10 +13,12 @@ shared as a theme package. A plugin system, in the spirit of BetterDiscord and
 Vencord, extends the client without touching its core.
 
 > [!WARNING]
-> **Lumina is pre-alpha and cannot connect to Discord yet.** Today the repository
-> contains the project foundations only: the theme and plugin file formats with
-> validation, a safe credential type, and the build and CI setup. Read the
-> [disclaimer](#disclaimer) before using any third-party Discord client.
+> **Lumina is pre-alpha and cannot connect to Discord yet.** Today it has the
+> theme and plugin file formats with validation, a safe credential type, the
+> theme engine, and a window that shows **made-up servers and messages** so that
+> themes can be tried: you can switch theme, edit one and see it change, and make
+> a theme from your own wallpaper. Read the [disclaimer](#disclaimer) before using
+> any third-party Discord client.
 
 ## Goals
 
@@ -36,9 +38,9 @@ Vencord, extends the client without touching its core.
 | Theme format and validation (`lumina-theme`) | Implemented |
 | Plugin manifest and permission model (`lumina-plugin`) | Implemented |
 | Safe credential type (`lumina-discord::Token`) | Implemented |
-| Palette extraction from wallpapers | Planned |
-| User interface | Planned, framework not chosen yet |
-| Discord connection (gateway and REST) | Planned, access model not decided yet |
+| Theme loading from disk, wallpaper decoding, palette extraction | Implemented |
+| User interface | Early: window shell on made-up preview data (servers, channels, messages), live theme switching and editing, wallpaper import, keyboard shortcuts ([iced](docs/adr/0001-ui-framework.md)) |
+| Discord connection (gateway and REST) | Started: the access model is decided ([official APIs by default, own-account access as an opt-in](docs/DISCORD-ACCESS.md)) and the gateway protocol exists as a state machine; no network code yet |
 | Plugin runtime | Planned, runtime not chosen yet |
 | Voice and video | Planned |
 
@@ -56,8 +58,14 @@ cd Lumina
 
 cargo build --workspace       # build everything
 cargo test --workspace        # run the tests
-cargo run -p lumina-app       # run the application (a stub for now)
+cargo run -p lumina-app       # open the window (preview data, no Discord connection)
 ```
+
+On Linux the window needs the usual desktop libraries at run time (X11 or
+Wayland, and `libxkbcommon`; on Debian and Ubuntu, `libxkbcommon-x11-0`). It uses
+the GPU through `wgpu` and falls back to a software renderer if there is none, so
+it also starts on a machine without a graphics driver, only more slowly. Building
+and testing need no system packages.
 
 Before sending a pull request, run the same checks as CI:
 
@@ -74,8 +82,8 @@ crates/
   lumina-core/      Shared primitives: extension identifiers, path safety
   lumina-theme/     Theme file format, colours, validation
   lumina-plugin/    Plugin manifest and permission model
-  lumina-discord/   Discord connectivity (gateway, REST), credential type
-  lumina-app/       The desktop application (binary: `lumina`)
+  lumina-discord/   Discord connectivity (gateway protocol, later REST), credential type
+  lumina-app/       The desktop application (binary: `lumina`), built with iced
 themes/builtin/     Themes that ship with Lumina
 docs/               Architecture, file formats, roadmap, decision records
 ```
@@ -87,8 +95,9 @@ Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - [Theme format](docs/THEMES.md): palette, wallpaper and effects, with an example.
 - [Plugin format](docs/PLUGINS.md): manifest and permissions.
 
-Built-in themes ship with original artwork only. Lumina does not bundle
-third-party game art or other copyrighted wallpapers. Users can point a theme at
+Built-in wallpapers are original work or community-made images released under
+CC0 or into the public domain; each one is credited in its folder. Lumina does
+not bundle game art or other copyrighted wallpapers. Users can point a theme at
 their own images.
 
 ## Contributing
@@ -104,10 +113,12 @@ sponsored by Discord Inc. "Discord" is a trademark of Discord Inc.
 
 Using a third-party client with a regular user account can violate
 [Discord's Terms of Service](https://discord.com/terms) and may lead to
-account restrictions or termination. How Lumina connects to Discord is still an
-open decision, documented in
-[ADR 0003](docs/adr/0003-discord-access-model.md). Whatever is chosen, you use
-Lumina at your own risk.
+account restrictions or termination. Lumina therefore uses only what Discord's
+official APIs allow by default, and anything beyond that is an opt-in you make
+knowingly, after a clear warning: see
+[how Lumina connects to Discord](docs/DISCORD-ACCESS.md) and
+[ADR 0003](docs/adr/0003-discord-access-model.md). None of that is built yet.
+Whatever you choose, you use Lumina at your own risk.
 
 ## License
 

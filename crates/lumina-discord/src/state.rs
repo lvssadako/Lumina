@@ -1,0 +1,393 @@
+//! What the connection knows right now, as plain data built from events.
+//!
+//! [`State`] folds the events of the gateway ([`Event`]) into the account, the
+//! servers and the recent messages of each channel. It is what the window
+//! reads. It does no I/O, and it is bounded: a channel keeps a window of its
+//! newest messages ([`WINDOW`]) and all channels together keep at most
+//! [`BUDGET`], so a busy bot in a thousand channels cannot eat the memory, and
+//! the message list the window builds from a channel stays short enough to lay
+//! out in one frame (see ADR 0001, "What was found").
+
+use std::collections::{HashMap, VecDeque};
+
+use crate::gateway::Event;
+use crate::model::{Guild, Message, User};
+use crate::snowflake::Snowflake;
+
+/// The most messages kept for one channel: the newest ones.
+pub const WINDOW: usize = 500;
+
+/// The most messages kept in all channels together.
+pub const BUDGET: usize = 20_000;
+
+/// What an event changed, so the window knows what to redraw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// Nothing the window shows.
+    Nothing,
+    /// The signed-in account, or everything: a new session replaced the old.
+    Session,
+    /// A server was added or replaced.
+    Guild(Snowflake),
+    /// A message arrived in this channel.
+    Messages(Snowflake),
+}
+
+#[derive(Debug, Default)]
+struct Messages {
+    /// Oldest first, sorted by id (ids grow with time) and without repeats.
+    list: VecDeque<Message>,
+    /// When the channel last got a message, as a count of events.
+    touched: u64,
+}
+
+/// The account, the servers and the recent messages.
+///
+/// ```
+/// use lumina_discord::gateway::{Event, parse, Incoming};
+/// use lumina_discord::{Change, State};
+///
+/// let text = r#"{"op":0,"s":2,"t":"GUILD_CREATE","d":{"id":"10","name":"Workshop"}}"#;
+/// let Ok(Incoming::Dispatch { event, .. }) = parse(text) else { panic!() };
+/// let mut state = State::default();
+/// assert_eq!(state.apply(&event), Change::Guild("10".parse().unwrap()));
+/// assert_eq!(state.guilds()[0].name, "Workshop");
+/// ```
+#[derive(Debug, Default)]
+pub struct State {
+    me: Option<User>,
+    guilds: Vec<Guild>,
+    messages: HashMap<Snowflake, Messages>,
+    stored: usize,
+    clock: u64,
+}
+
+impl State {
+    /// The account the connection is signed in as, once it is ready.
+    #[must_use]
+    pub fn me(&self) -> Option<&User> {
+        self.me.as_ref()
+    }
+
+    /// The servers, in the order they were first seen.
+    #[must_use]
+    pub fn guilds(&self) -> &[Guild] {
+        &self.guilds
+    }
+
+    /// One server.
+    #[must_use]
+    pub fn guild(&self, id: Snowflake) -> Option<&Guild> {
+        self.guilds.iter().find(|guild| guild.id == id)
+    }
+
+    /// The recent messages of a channel, oldest first. Empty for a channel that
+    /// has had none since the connection started.
+    pub fn messages(&self, channel: Snowflake) -> impl Iterator<Item = &Message> {
+        self.messages
+            .get(&channel)
+            .into_iter()
+            .flat_map(|messages| messages.list.iter())
+    }
+
+    /// How many messages are kept in all channels.
+    #[must_use]
+    pub fn stored_messages(&self) -> usize {
+        self.stored
+    }
+
+    /// Folds one event into the state.
+    pub fn apply(&mut self, event: &Event) -> Change {
+        match event {
+            Event::Ready(ready) => {
+                // A new session starts from nothing: the servers follow as
+                // events, and what was kept belongs to the old session.
+                *self = Self {
+                    me: Some(ready.user.clone()),
+                    ..Self::default()
+                };
+                Change::Session
+            }
+            Event::GuildCreate(guild) => {
+                match self.guilds.iter_mut().find(|known| known.id == guild.id) {
+                    Some(known) => known.clone_from(guild),
+                    None => self.guilds.push(Guild::clone(guild)),
+                }
+                Change::Guild(guild.id)
+            }
+            Event::MessageCreate(message) => {
+                self.add(message);
+                Change::Messages(message.channel_id)
+            }
+            Event::Resumed | Event::Other(_) => Change::Nothing,
+        }
+    }
+
+    fn add(&mut self, message: &Message) {
+        self.clock += 1;
+        let channel = self.messages.entry(message.channel_id).or_default();
+        channel.touched = self.clock;
+        // Ids grow with time, so this is where the message belongs.
+        let at = channel.list.partition_point(|kept| kept.id < message.id);
+        if channel
+            .list
+            .get(at)
+            .is_some_and(|kept| kept.id == message.id)
+        {
+            return;
+        }
+        channel.list.insert(at, message.clone());
+        self.stored += 1;
+        if channel.list.len() > WINDOW {
+            channel.list.pop_front();
+            self.stored -= 1;
+        }
+        self.enforce_budget();
+    }
+
+    /// Drops the whole window of the channel that went longest without a
+    /// message, until the total fits. The channel that just got a message has the
+    /// newest stamp, so it is the last one that could go.
+    fn enforce_budget(&mut self) {
+        while self.stored > BUDGET {
+            let Some(oldest) = self
+                .messages
+                .iter()
+                .min_by_key(|(_, messages)| messages.touched)
+                .map(|(channel, _)| *channel)
+            else {
+                return;
+            };
+            if let Some(dropped) = self.messages.remove(&oldest) {
+                self.stored -= dropped.list.len();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gateway::{Incoming, parse};
+
+    fn event(text: &str) -> Event {
+        match parse(text).unwrap() {
+            Incoming::Dispatch { event, .. } => event,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn ready(user: &str) -> Event {
+        event(&format!(
+            r#"{{"op":0,"s":1,"t":"READY","d":{{"user":{{"id":"7","username":"{user}"}},
+                "session_id":"s","guilds":[]}}}}"#
+        ))
+    }
+
+    fn guild(id: u64, name: &str) -> Event {
+        event(&format!(
+            r#"{{"op":0,"s":2,"t":"GUILD_CREATE","d":{{"id":"{id}","name":"{name}"}}}}"#
+        ))
+    }
+
+    fn message(channel: u64, id: u64, content: &str) -> Event {
+        event(&format!(
+            r#"{{"op":0,"s":3,"t":"MESSAGE_CREATE","d":{{"id":"{id}","channel_id":"{channel}",
+                "author":{{"id":"2","username":"bo"}},"content":"{content}",
+                "timestamp":"2021-03-04T05:06:07+00:00"}}}}"#
+        ))
+    }
+
+    fn id(number: u64) -> Snowflake {
+        number.to_string().parse().unwrap()
+    }
+
+    fn ids(state: &State, channel: u64) -> Vec<u64> {
+        state.messages(id(channel)).map(|m| m.id.get()).collect()
+    }
+
+    #[test]
+    fn a_new_state_knows_nothing() {
+        let state = State::default();
+        assert!(state.me().is_none());
+        assert_eq!(state.guilds().len(), 0);
+        assert_eq!(state.messages(id(1)).count(), 0);
+        assert_eq!(state.stored_messages(), 0);
+    }
+
+    #[test]
+    fn ready_says_who_we_are() {
+        let mut state = State::default();
+        assert_eq!(state.apply(&ready("lumina-bot")), Change::Session);
+        assert_eq!(
+            state.me().map(|me| me.username.as_str()),
+            Some("lumina-bot")
+        );
+    }
+
+    #[test]
+    fn servers_are_kept_in_the_order_first_seen_and_replaced_by_id() {
+        let mut state = State::default();
+        assert_eq!(state.apply(&guild(10, "Workshop")), Change::Guild(id(10)));
+        state.apply(&guild(11, "Garden"));
+        state.apply(&guild(10, "Workshop 2"));
+        let names: Vec<&str> = state.guilds().iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["Workshop 2", "Garden"]);
+        assert_eq!(state.guild(id(11)).map(|g| g.name.as_str()), Some("Garden"));
+        assert!(state.guild(id(12)).is_none());
+    }
+
+    #[test]
+    fn a_new_session_forgets_the_old_one() {
+        let mut state = State::default();
+        state.apply(&ready("old"));
+        state.apply(&guild(10, "Workshop"));
+        state.apply(&message(5, 100, "hi"));
+        state.apply(&ready("new"));
+        assert_eq!(state.me().map(|me| me.username.as_str()), Some("new"));
+        assert_eq!(state.guilds().len(), 0);
+        assert_eq!(state.stored_messages(), 0);
+        assert_eq!(state.messages(id(5)).count(), 0);
+    }
+
+    #[test]
+    fn a_resumed_session_keeps_everything() {
+        let mut state = State::default();
+        state.apply(&ready("me"));
+        state.apply(&message(5, 100, "hi"));
+        assert_eq!(state.apply(&Event::Resumed), Change::Nothing);
+        assert_eq!(ids(&state, 5), [100]);
+    }
+
+    #[test]
+    fn events_nobody_reads_change_nothing() {
+        let mut state = State::default();
+        assert_eq!(
+            state.apply(&Event::Other("TYPING_START".to_owned())),
+            Change::Nothing
+        );
+    }
+
+    #[test]
+    fn messages_are_kept_per_channel_oldest_first() {
+        let mut state = State::default();
+        assert_eq!(state.apply(&message(5, 100, "a")), Change::Messages(id(5)));
+        state.apply(&message(6, 101, "other channel"));
+        state.apply(&message(5, 102, "b"));
+        assert_eq!(ids(&state, 5), [100, 102]);
+        assert_eq!(ids(&state, 6), [101]);
+        assert_eq!(state.stored_messages(), 3);
+    }
+
+    #[test]
+    fn a_message_that_arrives_late_is_put_where_it_belongs() {
+        let mut state = State::default();
+        for number in [100, 300, 200, 50] {
+            state.apply(&message(5, number, "x"));
+        }
+        assert_eq!(ids(&state, 5), [50, 100, 200, 300]);
+    }
+
+    #[test]
+    fn a_message_delivered_twice_is_kept_once() {
+        let mut state = State::default();
+        state.apply(&message(5, 100, "first"));
+        state.apply(&message(5, 100, "again"));
+        assert_eq!(ids(&state, 5), [100]);
+        assert_eq!(state.stored_messages(), 1);
+        assert_eq!(state.messages(id(5)).next().unwrap().content, "first");
+    }
+
+    #[test]
+    fn a_channel_keeps_only_its_newest_window_of_messages() {
+        let mut state = State::default();
+        let total = u64::try_from(WINDOW).unwrap() + 25;
+        for number in 1..=total {
+            state.apply(&message(5, number, "x"));
+        }
+        let kept = ids(&state, 5);
+        assert_eq!(kept.len(), WINDOW);
+        assert_eq!(kept.first(), Some(&26));
+        assert_eq!(kept.last(), Some(&total));
+        assert_eq!(state.stored_messages(), WINDOW);
+    }
+
+    #[test]
+    fn an_old_message_arriving_into_a_full_window_does_not_push_out_newer_ones() {
+        let mut state = State::default();
+        for number in 1000..1000 + u64::try_from(WINDOW).unwrap() {
+            state.apply(&message(5, number, "x"));
+        }
+        state.apply(&message(5, 1, "ancient"));
+        // It was the oldest, so it is the one dropped.
+        assert_eq!(ids(&state, 5).first(), Some(&1000));
+        assert_eq!(state.stored_messages(), WINDOW);
+    }
+
+    #[test]
+    fn all_channels_together_stay_within_the_budget() {
+        let mut state = State::default();
+        let per_channel = u64::try_from(WINDOW).unwrap();
+        let channels = u64::try_from(BUDGET / WINDOW).unwrap() + 3;
+        let mut number = 0;
+        for channel in 1..=channels {
+            for _ in 0..per_channel {
+                number += 1;
+                state.apply(&message(channel, number, "x"));
+            }
+        }
+        assert!(
+            state.stored_messages() <= BUDGET,
+            "{}",
+            state.stored_messages()
+        );
+        // The channels that went longest without a message were dropped, the
+        // newest are whole.
+        assert_eq!(ids(&state, 1), Vec::<u64>::new());
+        assert_eq!(ids(&state, channels).len(), WINDOW);
+        // Dropping a window keeps the count honest.
+        let counted: usize = (1..=channels).map(|c| ids(&state, c).len()).sum();
+        assert_eq!(counted, state.stored_messages());
+    }
+
+    #[test]
+    fn a_new_channel_at_the_budget_pushes_out_the_stalest_one_not_itself() {
+        let mut state = State::default();
+        let per_channel = u64::try_from(WINDOW).unwrap();
+        let mut number = 0;
+        for channel in 1..=u64::try_from(BUDGET / WINDOW).unwrap() {
+            for _ in 0..per_channel {
+                number += 1;
+                state.apply(&message(channel, number, "x"));
+            }
+        }
+        assert_eq!(state.stored_messages(), BUDGET);
+        number += 1;
+        state.apply(&message(999, number, "new"));
+        assert_eq!(ids(&state, 999), [number]);
+        assert_eq!(ids(&state, 1), Vec::<u64>::new());
+        assert_eq!(ids(&state, 2).len(), WINDOW);
+        assert_eq!(state.stored_messages(), BUDGET - WINDOW + 1);
+    }
+
+    #[test]
+    fn a_stale_channel_that_speaks_again_is_no_longer_the_stalest() {
+        let mut state = State::default();
+        let per_channel = u64::try_from(WINDOW).unwrap();
+        let mut number = 0;
+        for channel in 1..=u64::try_from(BUDGET / WINDOW).unwrap() {
+            for _ in 0..per_channel {
+                number += 1;
+                state.apply(&message(channel, number, "x"));
+            }
+        }
+        number += 1;
+        state.apply(&message(1, number, "again"));
+        number += 1;
+        state.apply(&message(999, number, "new"));
+        // Channel 1 spoke last of the old ones, so channel 2 went instead.
+        assert_eq!(ids(&state, 2), Vec::<u64>::new());
+        assert_eq!(ids(&state, 1).len(), WINDOW);
+        assert!(state.stored_messages() <= BUDGET);
+    }
+}

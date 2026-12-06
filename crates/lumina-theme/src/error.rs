@@ -25,4 +25,26 @@ pub enum ThemeError {
     /// The wallpaper dim amount is outside `0.0..=1.0`.
     #[error("wallpaper dim must be between 0 and 1, got {0}")]
     DimOutOfRange(f32),
+
+    /// The record of where a built-in wallpaper came from is missing a field,
+    /// has an unknown one, or names a licence Lumina does not accept.
+    #[error("invalid wallpaper provenance: {0}")]
+    Provenance(#[source] Box<toml::de::Error>),
+
+    /// A built-in theme and its embedded wallpaper do not match.
+    #[error("built-in theme `{id}` {problem}")]
+    BuiltInAsset {
+        /// Identifier of the theme.
+        id: Box<str>,
+        /// What is wrong.
+        problem: &'static str,
+    },
+}
+
+/// Reason a palette could not be extracted from an image.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ExtractError {
+    /// The image has no pixels, or every pixel is (almost) transparent.
+    #[error("the image has no visible pixels to extract a palette from")]
+    NoVisiblePixels,
 }

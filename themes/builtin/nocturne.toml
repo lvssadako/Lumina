@@ -1,6 +1,6 @@
 # Nocturne: a deep midnight-blue dark theme.
-# Palette-only on purpose. Wallpaper-driven built-in themes will ship with
-# original artwork that this project owns or has licensed.
+# Palette-only on purpose. Wallpaper-driven built-in themes live in folders
+# with a CC0 or public-domain image and its PROVENANCE.toml (docs/THEMES.md).
 
 [theme]
 schema = 1

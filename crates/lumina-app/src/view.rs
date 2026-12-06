@@ -1,0 +1,840 @@
+//! Drawing the window: server rail, sidebar with the user bar, and the main area.
+//!
+//! Everything here reads the [`App`] and builds widgets; nothing decides what
+//! happens. Colours and shapes come from the [`Look`](crate::look::Look).
+
+use iced::{
+    Alignment, Background, Border, ContentFit, Element, Font, Length, Padding,
+    border::Radius,
+    font::Weight,
+    widget::{button, column, container, image, row, scrollable, space, stack, text, text_input},
+};
+use lumina_theme::{InstalledTheme, Scheme};
+
+use crate::{
+    app::{App, Message},
+    import::State,
+    keys,
+    look::{Control, Surface, color},
+    sample::{self, Line},
+    shell::{Page, Presence, Server, ServerId},
+};
+
+const RAIL_WIDTH: f32 = 76.0;
+const SIDEBAR_WIDTH: f32 = 264.0;
+const RAIL_BUTTON: f32 = 48.0;
+
+fn bold() -> Font {
+    Font {
+        weight: Weight::Bold,
+        ..Font::DEFAULT
+    }
+}
+
+/// The whole window.
+pub(crate) fn view(app: &App) -> Element<'_, Message> {
+    let interface = row![rail(app), sidebar(app), main_area(app)];
+    match app.backdrop() {
+        // The wallpaper fills the window and the panels are drawn over it.
+        Some(wallpaper) => stack![
+            image(wallpaper.clone())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .content_fit(ContentFit::Cover),
+            interface,
+        ]
+        .into(),
+        None => interface.into(),
+    }
+}
+
+// The rail: Home, then the servers.
+
+fn rail(app: &App) -> Element<'_, Message> {
+    let look = app.look();
+    let page = app.shell().page();
+
+    let home = rail_entry(
+        "L",
+        page == Page::Home,
+        false,
+        0,
+        Message::Open(Page::Home),
+        app,
+    );
+    let servers = column(app.shell().servers().iter().map(|server| {
+        let selected = page == Page::Server(server.id);
+        rail_entry(
+            &server.initials(),
+            selected,
+            server.unread,
+            server.mentions,
+            Message::Open(Page::Server(server.id)),
+            app,
+        )
+    }))
+    .spacing(8);
+
+    let divider = container(space())
+        .width(32)
+        .height(2)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(look.muted().scale_alpha(0.35))),
+            border: Border {
+                radius: Radius::new(1.0),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        });
+
+    let content = column![
+        home,
+        divider,
+        scrollable(servers).height(Length::Fill).width(Length::Fill)
+    ]
+    .spacing(10)
+    .align_x(Alignment::Center)
+    .padding(Padding::from([12.0, 0.0]));
+
+    container(content)
+        .width(RAIL_WIDTH)
+        .height(Length::Fill)
+        .style(move |_| look.surface(Surface::Rail))
+        .into()
+}
+
+/// One round button in the rail, with the marker on its left that says whether
+/// it is open or has something new, and a badge for mentions.
+fn rail_entry<'a>(
+    label: &str,
+    selected: bool,
+    unread: bool,
+    mentions: u32,
+    on_press: Message,
+    app: &'a App,
+) -> Element<'a, Message> {
+    let look = app.look();
+    let marker_height = if selected {
+        32.0
+    } else if unread {
+        8.0
+    } else {
+        0.0
+    };
+    let marker = container(space())
+        .width(4)
+        .height(marker_height)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(look.text())),
+            border: Border {
+                radius: Radius::new(2.0).right(2.0),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        });
+
+    let face = button(
+        text(label.to_owned())
+            .font(bold())
+            .size(16)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center(),
+    )
+    .width(RAIL_BUTTON)
+    .height(RAIL_BUTTON)
+    .padding(0)
+    .on_press(on_press)
+    .style(move |_theme, status| look.control(Control::Rail { selected }, status));
+
+    let button: Element<'a, Message> = if mentions > 0 {
+        let badge = container(text(mentions_label(mentions)).size(11).font(bold()))
+            .padding(Padding::from([1.0, 5.0]))
+            .style(move |_| look.surface(Surface::Badge));
+        stack![
+            face,
+            container(badge)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::End)
+                .align_y(Alignment::End)
+        ]
+        .into()
+    } else {
+        face.into()
+    };
+
+    row![
+        container(marker)
+            .height(RAIL_BUTTON)
+            .align_y(Alignment::Center),
+        container(button).width(Length::Fill).center_x(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .into()
+}
+
+fn mentions_label(mentions: u32) -> String {
+    if mentions > 99 {
+        "99+".to_owned()
+    } else {
+        mentions.to_string()
+    }
+}
+
+// The sidebar: what is inside the current page, and the user bar.
+
+fn sidebar(app: &App) -> Element<'_, Message> {
+    let look = app.look();
+    let (title, body) = match app.shell().page() {
+        Page::Home => (
+            "Direct messages".to_owned(),
+            note("No conversations in the preview.", app),
+        ),
+        Page::Server(id) => (
+            app.shell()
+                .server(id)
+                .map_or_else(|| "Unknown server".to_owned(), |s| s.name.clone()),
+            channel_list(app, id),
+        ),
+        Page::Settings => ("Settings".to_owned(), settings_menu(app)),
+    };
+
+    let header = container(text(title).font(bold()).size(15))
+        .padding(Padding::from([16.0, 16.0]))
+        .width(Length::Fill);
+
+    container(column![
+        header,
+        container(body).height(Length::Fill).width(Length::Fill),
+        user_bar(app)
+    ])
+    .width(SIDEBAR_WIDTH)
+    .height(Length::Fill)
+    .style(move |_| look.surface(Surface::Sidebar))
+    .into()
+}
+
+/// The channels of a server, one button each.
+fn channel_list(app: &App, server: ServerId) -> Element<'_, Message> {
+    let look = app.look();
+    let open = app.shell().channel(server);
+    let entries = column(sample::channels().iter().map(|channel| {
+        let selected = channel.id == open;
+        let name =
+            text(format!("# {}", channel.name))
+                .size(14)
+                .font(if channel.unread && !selected {
+                    bold()
+                } else {
+                    Font::DEFAULT
+                });
+        let dot: Element<'_, Message> = if channel.unread {
+            container(space())
+                .width(8)
+                .height(8)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(look.accent())),
+                    border: Border {
+                        radius: Radius::new(4.0),
+                        ..Border::default()
+                    },
+                    ..container::Style::default()
+                })
+                .into()
+        } else {
+            space().into()
+        };
+        button(
+            row![name, space().width(Length::Fill), dot]
+                .align_y(Alignment::Center)
+                .spacing(8),
+        )
+        .width(Length::Fill)
+        .padding(Padding::from([7.0, 12.0]))
+        .on_press(Message::OpenChannel(server, channel.id))
+        .style(move |_theme, status| look.control(Control::Row { selected }, status))
+        .into()
+    }))
+    .spacing(2);
+    container(column![entries, note("These channels are made up.", app)].spacing(10))
+        .padding(Padding::from([0.0, 8.0]))
+        .into()
+}
+
+fn note<'a>(message: &'static str, app: &'a App) -> Element<'a, Message> {
+    let look = app.look();
+    container(text(message).size(13).color(look.muted()))
+        .padding(Padding::from([4.0, 16.0]))
+        .into()
+}
+
+fn settings_menu(app: &App) -> Element<'_, Message> {
+    let look = app.look();
+    let appearance = button(text("Appearance").size(14))
+        .width(Length::Fill)
+        .padding(Padding::from([8.0, 12.0]))
+        .style(move |_theme, status| look.control(Control::Row { selected: true }, status));
+    container(appearance)
+        .padding(Padding::from([0.0, 8.0]))
+        .into()
+}
+
+fn user_bar(app: &App) -> Element<'_, Message> {
+    let look = app.look();
+    let user = app.shell().user();
+
+    let initial: String = user
+        .name
+        .chars()
+        .take(1)
+        .flat_map(char::to_uppercase)
+        .collect();
+    let avatar = container(
+        text(initial)
+            .font(bold())
+            .size(15)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center(),
+    )
+    .width(36)
+    .height(36)
+    .style(move |_| container::Style {
+        text_color: Some(
+            look.surface(Surface::Badge)
+                .text_color
+                .unwrap_or(look.text()),
+        ),
+        background: Some(Background::Color(look.accent())),
+        border: Border {
+            radius: Radius::new(18.0),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    });
+
+    let presence_color = match user.presence {
+        Presence::Online => look.success(),
+        Presence::Idle => look.warning(),
+        Presence::DoNotDisturb => look.danger(),
+        Presence::Invisible => look.muted(),
+    };
+    let dot = container(space())
+        .width(8)
+        .height(8)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(presence_color)),
+            border: Border {
+                radius: Radius::new(4.0),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        });
+
+    let who = column![
+        text(user.name.clone()).font(bold()).size(13),
+        button(
+            row![
+                dot,
+                text(user.presence.label()).size(12).color(look.muted())
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding(0)
+        .on_press(Message::CyclePresence)
+        .style(move |_theme, _status| button::Style {
+            background: None,
+            text_color: look.muted(),
+            ..button::Style::default()
+        }),
+    ]
+    .spacing(2)
+    .width(Length::Fill);
+
+    let settings = button(text("⚙").size(18))
+        .padding(Padding::from([4.0, 8.0]))
+        .on_press(Message::Open(Page::Settings))
+        .style(move |_theme, status| look.control(Control::Bar, status));
+
+    container(
+        container(
+            row![avatar, who, settings]
+                .spacing(10)
+                .align_y(Alignment::Center),
+        )
+        .padding(8)
+        .style(move |_| look.surface(Surface::Raised)),
+    )
+    .padding(8)
+    .into()
+}
+
+// The main area: navigation buttons on top, then the page.
+
+fn main_area(app: &App) -> Element<'_, Message> {
+    let look = app.look();
+    let shell = app.shell();
+
+    let title = match shell.page() {
+        Page::Home => "Home".to_owned(),
+        Page::Server(id) => shell.server(id).map_or_else(
+            || "Unknown server".to_owned(),
+            |s| {
+                let channel = sample::channel_by_id(shell.channel(id)).map_or("", |c| c.name);
+                format!("{} · # {channel}", s.name)
+            },
+        ),
+        Page::Settings => "Appearance".to_owned(),
+    };
+
+    let nav_button = |glyph: &'static str, enabled: bool, message: Message| {
+        button(
+            text(glyph)
+                .size(22)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center(),
+        )
+        .width(36)
+        .height(36)
+        .padding(0)
+        .on_press_maybe(enabled.then_some(message))
+        .style(move |_theme, status| look.control(Control::Bar, status))
+    };
+    let mut bar = row![
+        nav_button("‹", shell.can_go_back(), Message::Back),
+        nav_button("›", shell.can_go_forward(), Message::Forward),
+        text(title).font(bold()).size(15),
+        space().width(Length::Fill),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center)
+    .padding(Padding::from([10.0, 14.0]));
+    // A theme author who saves a typo must see that it was not applied, on
+    // whatever page they are looking at.
+    if app.reload_error().is_some() && shell.page() != Page::Settings {
+        bar = bar.push(
+            button(
+                text("⚠ The last change to your theme was not applied")
+                    .size(13)
+                    .color(look.warning()),
+            )
+            .padding(Padding::from([6.0, 10.0]))
+            .on_press(Message::Open(Page::Settings))
+            .style(move |_theme, status| look.control(Control::Bar, status)),
+        );
+    }
+
+    let page: Element<'_, Message> = match shell.page() {
+        Page::Home => home_page(app),
+        Page::Server(id) => shell.server(id).map_or_else(
+            || note("This server is not in the list.", app),
+            |s| server_page(app, s),
+        ),
+        Page::Settings => settings_page(app),
+    };
+
+    container(column![bar, page])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| look.surface(Surface::Content))
+        .into()
+}
+
+fn heading(label: &str) -> iced::widget::Text<'_> {
+    text(label).font(bold()).size(26)
+}
+
+fn home_page(app: &App) -> Element<'_, Message> {
+    let look = app.look();
+    let card = container(
+        column![
+            text("This is a preview").font(bold()).size(15),
+            text(
+                "Lumina cannot connect to Discord yet. The servers and the user you see \
+                 are made up, so you can try the layout and the themes."
+            )
+            .size(14)
+            .color(look.muted()),
+            button(text("Choose a theme").size(14))
+                .padding(Padding::from([8.0, 16.0]))
+                .on_press(Message::Open(Page::Settings))
+                .style(move |_theme, status| look.control(Control::Primary, status)),
+        ]
+        .spacing(12),
+    )
+    .padding(20)
+    .max_width(520)
+    .style(move |_| look.surface(Surface::Raised));
+
+    column![heading("Welcome to Lumina"), card]
+        .spacing(20)
+        .padding(Padding::from([8.0, 28.0]))
+        .into()
+}
+
+fn server_page<'a>(app: &'a App, server: &'a Server) -> Element<'a, Message> {
+    let look = app.look();
+    let channel = app.shell().channel(server.id);
+    let lines = sample::lines(channel);
+
+    let notice = container(
+        text("Preview: these messages are made up. Lumina cannot connect to Discord yet.")
+            .size(12)
+            .color(look.muted()),
+    )
+    .padding(Padding::from([0.0, 20.0]));
+
+    let messages = scrollable(
+        column(lines.iter().map(|line| message_row(app, line)))
+            .spacing(6)
+            .padding(Padding::from([4.0, 12.0])),
+    )
+    .anchor_bottom()
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    // Sending is not possible without a connection: the field is there so that
+    // the theme can be judged on it, and says why it does nothing.
+    let composer = container(
+        text_input("Messages cannot be sent in the preview", "")
+            .size(14)
+            .padding(Padding::from([10.0, 12.0]))
+            .style(move |_theme, status| look.input(status)),
+    )
+    .padding(Padding::from([8.0, 16.0]));
+
+    column![notice, messages, composer].spacing(6).into()
+}
+
+/// One made-up message: a round picture, who and when, and what was said.
+fn message_row<'a>(app: &'a App, line: &'a Line) -> Element<'a, Message> {
+    let look = app.look();
+    let initial: String = line.author.chars().take(1).collect();
+    let picture = container(text(initial).font(bold()).size(15).center())
+        .width(36)
+        .height(36)
+        .center(36)
+        .style(move |_| look.avatar(line.author));
+    let who = row![
+        text(line.author).font(bold()).size(14),
+        text(line.time).size(12).color(look.muted()),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    let body = column![who, text(line.text).size(14)]
+        .spacing(2)
+        .width(Length::Fill);
+    let content = row![picture, body].spacing(12);
+
+    if line.mentions_you {
+        container(content)
+            .padding(Padding::from([6.0, 8.0]))
+            .width(Length::Fill)
+            .style(move |_| look.surface(Surface::Mention))
+            .into()
+    } else {
+        container(content)
+            .padding(Padding::from([6.0, 8.0]))
+            .width(Length::Fill)
+            .into()
+    }
+}
+
+// Settings: choosing a theme.
+
+fn settings_page(app: &App) -> Element<'_, Message> {
+    let look = app.look();
+    let active = app.active();
+
+    let rows = column(app.catalog().themes().iter().map(|installed| {
+        let theme = installed.theme();
+        let selected = active == Some(&theme.meta.id);
+        theme_row(app, installed, selected)
+    }))
+    .spacing(4);
+
+    let mut page = column![
+        heading("Appearance"),
+        text("Pick a theme. It changes straight away.")
+            .size(14)
+            .color(look.muted()),
+        rows,
+    ]
+    .spacing(14)
+    .max_width(640);
+
+    if app.is_switching() {
+        page = page.push(
+            text("Preparing the wallpaper…")
+                .size(13)
+                .color(look.muted()),
+        );
+    }
+    if let Some(credit) = active
+        .and_then(|id| app.catalog().get(id))
+        .and_then(credit_line)
+    {
+        page = page.push(text(credit).size(12).color(look.muted()));
+    }
+    if let Some(problem) = app.problem() {
+        page = page.push(
+            text(format!("This theme is not fully usable: {problem}"))
+                .size(13)
+                .color(look.warning()),
+        );
+    }
+    if let Some(error) = app.reload_error() {
+        page = page.push(
+            text(format!(
+                "The last change to this theme could not be applied, so the previous \
+                 version is still shown: {error}"
+            ))
+            .size(13)
+            .color(look.warning()),
+        );
+    }
+    for error in app.catalog().errors() {
+        page = page.push(
+            text(format!("Skipped a theme: {error}"))
+                .size(13)
+                .color(look.warning()),
+        );
+    }
+    page = page.push(import_section(app));
+    page = page.push(keyboard_section(app));
+    if app.is_watching() {
+        page = page.push(
+            text("Changes you save to this theme's files show up straight away.")
+                .size(12)
+                .color(look.muted()),
+        );
+    }
+    page = page.push(
+        text(match app.user_dir() {
+            Some(dir) => format!("Your own themes go in {}", dir.display()),
+            None => "Your own themes cannot be loaded: no folder could be worked out.".to_owned(),
+        })
+        .size(12)
+        .color(look.muted()),
+    );
+
+    scrollable(container(page).padding(Padding::from([8.0, 28.0])))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+/// The list of keyboard shortcuts.
+fn keyboard_section(app: &App) -> Element<'_, Message> {
+    let look = app.look();
+    let rows = column(keys::help().into_iter().map(|(shortcut, what)| {
+        row![
+            text(shortcut).size(13).width(Length::FillPortion(2)),
+            text(what)
+                .size(13)
+                .color(look.muted())
+                .width(Length::FillPortion(3)),
+        ]
+        .spacing(12)
+        .into()
+    }))
+    .spacing(4);
+    column![text("Keyboard").font(bold()).size(18), rows]
+        .spacing(10)
+        .into()
+}
+
+/// "Make a theme from your own wallpaper".
+fn import_section(app: &App) -> Element<'_, Message> {
+    let look = app.look();
+    let form = app.import();
+    let working = form.is_working();
+
+    let field = |label: &'static str,
+                 placeholder: &'static str,
+                 value: &str,
+                 edited: fn(String) -> Message| {
+        let input = text_input(placeholder, value)
+            .on_input_maybe((!working).then_some(edited))
+            .on_submit_maybe((!working).then_some(Message::ImportSubmitted))
+            .size(14)
+            .padding(Padding::from([8.0, 10.0]))
+            .style(move |_theme, status| look.input(status));
+        column![text(label).size(13).color(look.muted()), input].spacing(4)
+    };
+
+    let scheme_button = |label: &'static str, scheme: Scheme| {
+        button(text(label).size(13))
+            .padding(Padding::from([6.0, 12.0]))
+            .on_press_maybe((!working).then_some(Message::ImportSchemeChosen(scheme)))
+            .style(move |_theme, status| {
+                look.control(
+                    Control::Row {
+                        selected: form.scheme() == scheme,
+                    },
+                    status,
+                )
+            })
+    };
+    let schemes = row![
+        text("Colours").size(13).color(look.muted()),
+        scheme_button("Match the image", Scheme::Auto),
+        scheme_button("Dark", Scheme::Dark),
+        scheme_button("Light", Scheme::Light),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    let submit = button(text(if working { "Importing…" } else { "Import" }).size(14))
+        .padding(Padding::from([8.0, 18.0]))
+        .on_press_maybe((!working).then_some(Message::ImportSubmitted))
+        .style(move |_theme, status| look.control(Control::Primary, status));
+
+    let mut section = column![
+        text("Use your own wallpaper").font(bold()).size(18),
+        text(
+            "Lumina makes a theme from an image of yours, taking its colours from \
+             the picture. Drop a PNG, JPEG or WebP file on the window, or type where it is."
+        )
+        .size(13)
+        .color(look.muted()),
+        field(
+            "Image",
+            "Path to a PNG, JPEG or WebP file",
+            form.path(),
+            Message::ImportPathEdited,
+        ),
+        field(
+            "Name of the new theme",
+            "For example: Night over the bay",
+            form.name(),
+            Message::ImportNameEdited,
+        ),
+        schemes,
+    ]
+    .spacing(10);
+
+    let outcome: Element<'_, Message> = match form.state() {
+        State::Idle | State::Working => space().into(),
+        State::Done(message) => text(message).size(13).color(look.success()).into(),
+        State::Failed(problem) => text(problem).size(13).color(look.danger()).into(),
+    };
+    section = section.push(
+        row![submit, container(outcome).width(Length::Fill)]
+            .spacing(12)
+            .align_y(Alignment::Center),
+    );
+    section.into()
+}
+
+fn theme_row<'a>(
+    app: &'a App,
+    installed: &'a InstalledTheme,
+    selected: bool,
+) -> Element<'a, Message> {
+    let look = app.look();
+    let theme = installed.theme();
+    let p = &theme.palette;
+
+    let swatch = |c| {
+        container(space())
+            .width(20)
+            .height(20)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(color(c))),
+                border: Border {
+                    color: look.muted().scale_alpha(0.5),
+                    width: 1.0,
+                    radius: Radius::new(5.0),
+                },
+                ..container::Style::default()
+            })
+    };
+    let swatches = row![swatch(p.background), swatch(p.surface), swatch(p.accent)].spacing(4);
+
+    let origin = if installed.is_built_in() {
+        "Built in"
+    } else {
+        "Yours"
+    };
+    let details = column![
+        text(theme.meta.name.clone()).font(bold()).size(14),
+        text(theme.meta.description.clone())
+            .size(12)
+            .color(look.muted()),
+    ]
+    .spacing(2)
+    .width(Length::Fill);
+
+    button(
+        row![swatches, details, text(origin).size(12).color(look.muted())]
+            .spacing(14)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding(Padding::from([10.0, 12.0]))
+    .on_press(Message::SelectTheme(theme.meta.id.clone()))
+    .style(move |_theme, status| look.control(Control::Row { selected }, status))
+    .into()
+}
+
+/// "Wallpaper: title, by author (licence)" for a built-in theme that has one.
+fn credit_line(installed: &InstalledTheme) -> Option<String> {
+    let InstalledTheme::BuiltIn(built_in) = installed else {
+        return None;
+    };
+    let credit = built_in.credit()?;
+    let title = credit
+        .title
+        .strip_prefix("File:")
+        .unwrap_or(&credit.title)
+        .rsplit_once('.')
+        .map_or(credit.title.as_str(), |(name, _)| name);
+    Some(format!(
+        "Wallpaper: {title}, by {} ({}).",
+        credit.author,
+        credit.license.name()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use lumina_theme::builtin_themes;
+
+    use super::*;
+
+    #[test]
+    fn mentions_are_capped_for_the_badge() {
+        assert_eq!(mentions_label(1), "1");
+        assert_eq!(mentions_label(99), "99");
+        assert_eq!(mentions_label(100), "99+");
+        assert_eq!(mentions_label(u32::MAX), "99+");
+    }
+
+    #[test]
+    fn the_credit_line_names_the_work_its_author_and_the_licence() {
+        let themes = builtin_themes().unwrap();
+        let lake = themes
+            .into_iter()
+            .find(|t| t.theme().meta.id.as_str() == "sunset-lake")
+            .unwrap();
+        let line = credit_line(&InstalledTheme::BuiltIn(lake)).unwrap();
+        assert_eq!(
+            line,
+            "Wallpaper: Mount Fuji at sunset, March 2025, by Romain Guy from San Francisco, USA (CC0 1.0)."
+        );
+    }
+
+    #[test]
+    fn a_theme_without_a_wallpaper_has_no_credit_line() {
+        let nocturne = builtin_themes()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.theme().meta.id.as_str() == "nocturne")
+            .unwrap();
+        assert_eq!(credit_line(&InstalledTheme::BuiltIn(nocturne)), None);
+    }
+}

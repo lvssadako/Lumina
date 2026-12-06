@@ -8,8 +8,8 @@ Humans: see [CONTRIBUTING.md](CONTRIBUTING.md); the rules there apply to you too
 **Lumina** is a native, theme-first desktop client for Discord, written in Rust.
 Its identity is wallpaper-driven themes (palette extracted from an image, blur
 and glass effects) plus a safe plugin system. It is **pre-alpha**: the file
-formats and a few safety types exist; there is no UI, no Discord connection and
-no plugin runtime yet. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
+formats, a few safety types and a window shell on made-up data exist; there is
+no Discord connection and no plugin runtime yet. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
 [docs/ROADMAP.md](docs/ROADMAP.md) before starting anything non-trivial.
 
 ## Commands
@@ -34,11 +34,25 @@ CI uses the latest stable Rust. If CI reports a lint you cannot reproduce, run
 
 ```text
 crates/lumina-core      ExtensionId, is_safe_relative_path
-crates/lumina-theme     theme.toml format, Color (WCAG contrast), validation
+crates/lumina-theme     theme.toml format, Color (WCAG contrast), validation,
+                        theme folder loader, wallpaper decoding, palette extraction,
+                        `Backdrop` (blurred, dimmed wallpaper pixels)
 crates/lumina-plugin    plugin.toml format, Permission model
-crates/lumina-discord   Discord layer; today only the redacting `Token`
-crates/lumina-app       binary `lumina`; will own the window and wiring
-themes/builtin/         palette-only built-in themes (tests parse every file)
+crates/lumina-discord   Discord layer, no network code yet: redacting `Token`, access tiers
+                        and consent (`Access`, `Consent`, `NOTICE`), `Snowflake`, the
+                        plain-data model (`User`, `Guild`, `Channel`, `Message`),
+                        the gateway protocol as an I/O-free state machine (`gateway`)
+                        and `State`, the bounded read model the window will show
+crates/lumina-app       binary `lumina`; the only crate that knows iced: window state
+                        (`app`, `shell`, made-up `sample` conversation), styles from a
+                        palette (`look`), drawing
+                        (`view`), config and themes folders (`paths`), saved choices
+                        (`settings`), wallpaper import form (`import`), theme
+                        catalog (`themes`), a polling clock (`watch`),
+                        keyboard shortcuts (`keys`).
+                        Runs on made-up preview data until the Discord layer exists
+themes/builtin/         built-in themes: `<id>.toml` (palette only) or `<id>/` with
+                        theme.toml, wallpaper and PROVENANCE.toml (tests check all)
 docs/                   ARCHITECTURE, THEMES, PLUGINS, ROADMAP, adr/
 ```
 
@@ -48,7 +62,7 @@ Dependency rules (details in ARCHITECTURE.md):
 - `lumina-theme` and `lumina-plugin` depend only on `lumina-core`, never on each
   other or on `lumina-discord`.
 - `lumina-discord` depends on no UI, theme or plugin code.
-- GUI-toolkit code lives only in `lumina-app` (or a UI crate it depends on).
+- GUI-toolkit code (iced) lives only in `lumina-app` (or a UI crate it depends on).
 - No dependency cycles. Shared types go down into `lumina-core`.
 
 ## Conventions
@@ -83,23 +97,35 @@ Dependency rules (details in ARCHITECTURE.md):
    `lumina_core::is_safe_relative_path` before using it.
 3. **Plugin permissions are enforced, not advisory.** Never add a way for a
    plugin to act without having requested the matching `Permission`.
-4. **No third-party copyrighted art.** Do not add wallpapers, icons or fonts from
-   games, anime or other franchises, and do not name those franchises in
-   built-in assets. Built-in themes use original artwork only. Wallpaper-driven
-   "inspired by" looks come from the user's own images plus palette extraction.
+4. **Only artwork we may redistribute.** Built-in wallpapers are either original
+   work or freely licensed images made by the community (the maintainer's
+   decision), and nothing else. Accepted licences are CC0 and public domain
+   only (the `License` enum in `lumina-theme`): the files are resized,
+   re-encoded and shipped inside the binary, so no attribution, share-alike,
+   non-commercial or no-derivatives terms. Every wallpaper folder has a
+   `PROVENANCE.toml` (author, source page, file, licence, changes) that a test
+   checks. Do not add wallpapers, icons or fonts from games, anime or other
+   franchises, or fan art of them, even if some licence is attached, and do not
+   name those franchises in built-in assets. Wallpaper-driven "inspired by"
+   looks come from the user's own images plus palette extraction.
 5. **No account automation.** No self-bot, mass-action, scraping or auto-reply
    features.
-6. **Do not publish releases or installers**, and do not remove the README
-   disclaimer, until ADR 0003 is accepted.
+6. **Do not publish releases or installers** without the maintainer's explicit
+   go-ahead, and do not remove the README disclaimer. ADR 0003 is accepted, but
+   whether and how to distribute is still the maintainer's call and the risk
+   notice has to be checked against Discord's current terms first.
+   The session tier of ADR 0003 is never enabled by default, an update, a
+   settings file, a plugin or a flag: only by the user, in the window, after the
+   notice.
 7. No `unsafe` code.
 
 ## Open decisions: do not assume the answer
 
 | Decision | Record | What it blocks |
 | --- | --- | --- |
-| UI framework | [ADR 0001](docs/adr/0001-ui-framework.md) | Any real UI work |
+| ~~UI framework~~ | [ADR 0001](docs/adr/0001-ui-framework.md): **iced**, accepted 2026-12-05 | nothing; UI work may start |
 | Plugin runtime | [ADR 0002](docs/adr/0002-plugin-runtime.md) | Running plugin code |
-| How Lumina talks to Discord | [ADR 0003](docs/adr/0003-discord-access-model.md) | Final design of `lumina-discord`, releases |
+| ~~How Lumina talks to Discord~~ | [ADR 0003](docs/adr/0003-discord-access-model.md): **official APIs by default, session access only as a labelled opt-in** (option C), accepted 2026-12-06 | nothing, except the points it leaves open (distribution, notice text, how the session tier identifies itself, the `OAuth2` application): ask the maintainer |
 
 If a task needs one of these, **stop and ask the maintainer** rather than picking
 silently. If the maintainer decides, update the ADR (status, decision,
@@ -110,11 +136,19 @@ consequences) in the same change as the code, and update the index in
 
 In order, see [docs/ROADMAP.md](docs/ROADMAP.md) for the full list:
 
-1. Run the UI framework spike described in ADR 0001 and record the result.
-2. Implement palette extraction from an image in `lumina-theme` (a pure function
-   from pixels to `Palette`, no UI types).
-3. Load themes from disk (built-in and user folders) with a small, testable
-   loader.
+1. M3, finish the application shell in `lumina-app`. The window, server rail,
+   navigation, user bar, theme picker and live theme switching exist, on made-up
+   preview data that the window labels as such: the Discord connection must not
+   be faked as if it worked.
+   Still open: screen-reader support and focus rings on buttons (iced 0.14 has
+   neither; see ADR 0001, "What was found").
+2. Check the remaining risks listed in ADR 0001 early (IME and emoji input,
+   accessibility) on Windows, macOS and Linux. The long message list is measured
+   (see "What was found"): keep a bounded window of rows.
+3. M4, Discord, follows [ADR 0003](docs/adr/0003-discord-access-model.md): the
+   official tier first, the session tier only behind its labelled opt-in. Stop
+   and ask on the points the ADR leaves open. Anything that runs plugins still
+   needs ADR 0002 first.
 
 ## Definition of done
 

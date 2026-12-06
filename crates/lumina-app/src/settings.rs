@@ -1,0 +1,336 @@
+//! The choices that survive a restart.
+//!
+//! Today that is the theme the user picked. The file is `settings.toml` in the
+//! folder [`paths::user_config_dir`](crate::paths::user_config_dir) finds.
+//!
+//! Like every file Lumina reads, it is **untrusted input**: it is size-limited,
+//! strictly parsed (`deny_unknown_fields`), versioned (`schema`) and the theme
+//! is an [`ExtensionId`], so a hand-edited or hostile file cannot smuggle in a
+//! path or anything else. A file that cannot be used is reported and replaced
+//! by the defaults: it must never stop the application from starting.
+//!
+//! Nothing secret belongs here. Credentials go to the operating system's
+//! credential store, never to a plain file.
+
+use std::{
+    fs,
+    io::{self, Read as _},
+    path::{Path, PathBuf},
+};
+
+use lumina_core::ExtensionId;
+use serde::{Deserialize, Serialize};
+
+/// The version of the file format this build reads and writes.
+const SCHEMA: u32 = 1;
+
+/// Largest settings file that is read. Real ones are a few dozen bytes.
+const MAX_BYTES: u64 = 16 * 1024;
+
+/// What can go wrong reading or writing the settings.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SettingsError {
+    /// The file exists but cannot be read, or is not text.
+    #[error("cannot read {}: {source}", path.display())]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    /// The file is much bigger than any settings file can be.
+    #[error("{} is larger than {MAX_BYTES} bytes", path.display())]
+    TooLarge { path: PathBuf },
+    /// The file is not valid settings.
+    #[error("{} is not valid settings: {source}", path.display())]
+    Invalid {
+        path: PathBuf,
+        #[source]
+        source: Box<toml::de::Error>,
+    },
+    /// The file was written by a different version of the format.
+    #[error("{} uses settings schema {found}, but this version understands {SCHEMA}", path.display())]
+    UnsupportedSchema { path: PathBuf, found: u32 },
+    /// The settings could not be turned into text.
+    #[error("cannot encode the settings: {0}")]
+    Encode(#[from] toml::ser::Error),
+    /// The file or its folder cannot be written.
+    #[error("cannot write {}: {source}", path.display())]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// The user's saved choices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Settings {
+    schema: u32,
+    /// The theme chosen in Settings, by id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    theme: Option<ExtensionId>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            schema: SCHEMA,
+            theme: None,
+        }
+    }
+}
+
+impl Settings {
+    /// The theme the user chose last, if any.
+    pub(crate) const fn theme(&self) -> Option<&ExtensionId> {
+        self.theme.as_ref()
+    }
+
+    /// Remembers `theme`. Returns `false` if it already was the saved one.
+    pub(crate) fn set_theme(&mut self, theme: &ExtensionId) -> bool {
+        if self.theme.as_ref() == Some(theme) {
+            return false;
+        }
+        self.theme = Some(theme.clone());
+        true
+    }
+
+    /// Reads the settings from `path`. A file that does not exist is not an
+    /// error: it is a first run, and gives the defaults.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SettingsError`] if the file exists but is unreadable, too
+    /// large, not valid settings, or from another schema version.
+    pub(crate) fn load(path: &Path) -> Result<Self, SettingsError> {
+        let read_error = |source| SettingsError::Read {
+            path: path.to_owned(),
+            source,
+        };
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(read_error(error)),
+        };
+
+        // One byte more than the limit tells "exactly full" from "too big"
+        // without ever holding more than that in memory.
+        let mut text = String::new();
+        file.take(MAX_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(read_error)?;
+        if text.len() as u64 > MAX_BYTES {
+            return Err(SettingsError::TooLarge {
+                path: path.to_owned(),
+            });
+        }
+
+        let settings: Self = toml::from_str(&text).map_err(|source| SettingsError::Invalid {
+            path: path.to_owned(),
+            source: Box::new(source),
+        })?;
+        if settings.schema != SCHEMA {
+            return Err(SettingsError::UnsupportedSchema {
+                path: path.to_owned(),
+                found: settings.schema,
+            });
+        }
+        Ok(settings)
+    }
+
+    /// [`load`](Self::load), but a file that cannot be used is logged and
+    /// replaced by the defaults, so that the application always starts.
+    pub(crate) fn load_or_default(path: &Path) -> Self {
+        Self::load(path).unwrap_or_else(|error| {
+            tracing::warn!(%error, "ignoring the saved settings");
+            Self::default()
+        })
+    }
+
+    /// Writes the settings to `path`, creating its folder if needed.
+    ///
+    /// The text goes to a temporary file next to it which then replaces the
+    /// real one, so a crash or a full disk cannot leave half a file behind.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SettingsError`] if the folder or the file cannot be written.
+    pub(crate) fn save(&self, path: &Path) -> Result<(), SettingsError> {
+        let write_error = |source| SettingsError::Write {
+            path: path.to_owned(),
+            source,
+        };
+        let text = toml::to_string(self)?;
+
+        if let Some(folder) = path.parent() {
+            fs::create_dir_all(folder).map_err(write_error)?;
+        }
+        let mut temporary = path.as_os_str().to_owned();
+        temporary.push(".tmp");
+        let temporary = PathBuf::from(temporary);
+
+        fs::write(&temporary, text).map_err(write_error)?;
+        fs::rename(&temporary, path).map_err(|error| {
+            let _ = fs::remove_file(&temporary);
+            write_error(error)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::TempDir;
+
+    fn id(text: &str) -> ExtensionId {
+        ExtensionId::new(text).unwrap()
+    }
+
+    fn file(tmp: &TempDir, contents: &str) -> PathBuf {
+        tmp.write("settings.toml", contents)
+    }
+
+    #[test]
+    fn a_missing_file_gives_the_defaults() {
+        let tmp = TempDir::new();
+        let settings = Settings::load(&tmp.path().join("settings.toml")).unwrap();
+        assert_eq!(settings, Settings::default());
+        assert_eq!(settings.theme(), None);
+    }
+
+    #[test]
+    fn what_is_saved_is_loaded_back() {
+        let tmp = TempDir::new();
+        let path = tmp.path().join("settings.toml");
+        let mut settings = Settings::default();
+        assert!(settings.set_theme(&id("sunset-lake")));
+        settings.save(&path).unwrap();
+
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded, settings);
+        assert_eq!(loaded.theme(), Some(&id("sunset-lake")));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "schema = 1\ntheme = \"sunset-lake\"\n"
+        );
+    }
+
+    #[test]
+    fn saving_creates_the_folder_replaces_the_file_and_leaves_no_litter() {
+        let tmp = TempDir::new();
+        let path = tmp.path().join("deep").join("er").join("settings.toml");
+        let mut settings = Settings::default();
+        settings.set_theme(&id("argent"));
+        settings.save(&path).unwrap();
+        settings.set_theme(&id("nocturne"));
+        settings.save(&path).unwrap();
+
+        assert_eq!(
+            Settings::load(&path).unwrap().theme(),
+            Some(&id("nocturne"))
+        );
+        let names: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["settings.toml"], "no temporary file is left");
+    }
+
+    #[test]
+    fn saving_where_it_cannot_is_an_error_not_a_panic() {
+        let tmp = TempDir::new();
+        // The "folder" is a file, so nothing can be created under it.
+        let blocker = tmp.write("blocker", "x");
+        let error = Settings::default()
+            .save(&blocker.join("settings.toml"))
+            .unwrap_err();
+        assert!(matches!(error, SettingsError::Write { .. }), "{error}");
+    }
+
+    #[test]
+    fn choosing_the_saved_theme_again_changes_nothing() {
+        let mut settings = Settings::default();
+        assert!(settings.set_theme(&id("argent")));
+        assert!(!settings.set_theme(&id("argent")));
+        assert!(settings.set_theme(&id("nocturne")));
+    }
+
+    #[test]
+    fn a_file_without_a_theme_is_fine() {
+        let tmp = TempDir::new();
+        let settings = Settings::load(&file(&tmp, "schema = 1\n")).unwrap();
+        assert_eq!(settings.theme(), None);
+    }
+
+    #[test]
+    fn files_that_are_not_valid_settings_are_rejected() {
+        let tmp = TempDir::new();
+        for (name, contents) in [
+            ("not toml", "this is {{ not toml"),
+            ("no schema", "theme = \"argent\"\n"),
+            ("unknown field", "schema = 1\ntoken = \"hunter2\"\n"),
+            ("wrong type", "schema = 1\ntheme = 5\n"),
+            ("path as id", "schema = 1\ntheme = \"../../etc/passwd\"\n"),
+            ("not an id", "schema = 1\ntheme = \"Not An Id\"\n"),
+            ("empty id", "schema = 1\ntheme = \"\"\n"),
+        ] {
+            let error = Settings::load(&file(&tmp, contents)).unwrap_err();
+            assert!(
+                matches!(error, SettingsError::Invalid { .. }),
+                "{name}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn another_schema_version_is_rejected() {
+        let tmp = TempDir::new();
+        for found in [0, 2, u32::MAX] {
+            let error = Settings::load(&file(&tmp, &format!("schema = {found}\n"))).unwrap_err();
+            assert!(
+                matches!(error, SettingsError::UnsupportedSchema { found: f, .. } if f == found),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_huge_file_is_refused_without_being_parsed() {
+        let tmp = TempDir::new();
+        let padding = "# padding\n".repeat(3000);
+        assert!(padding.len() as u64 > MAX_BYTES);
+        let error = Settings::load(&file(&tmp, &format!("schema = 1\n{padding}"))).unwrap_err();
+        assert!(matches!(error, SettingsError::TooLarge { .. }), "{error}");
+
+        // A file right at the limit is still accepted.
+        let header = "schema = 1\n#";
+        let limit = usize::try_from(MAX_BYTES).unwrap();
+        let at_limit = format!("{header}{}", "x".repeat(limit - header.len()));
+        assert_eq!(at_limit.len() as u64, MAX_BYTES);
+        assert!(Settings::load(&file(&tmp, &at_limit)).is_ok());
+    }
+
+    #[test]
+    fn a_file_that_is_not_text_is_an_error() {
+        let tmp = TempDir::new();
+        let path = tmp.write("settings.toml", [0xff, 0xfe, 0x00, 0x80]);
+        let error = Settings::load(&path).unwrap_err();
+        assert!(matches!(error, SettingsError::Read { .. }), "{error}");
+    }
+
+    #[test]
+    fn a_folder_where_the_file_should_be_is_an_error() {
+        let tmp = TempDir::new();
+        fs::create_dir_all(tmp.path().join("settings.toml")).unwrap();
+        let error = Settings::load(&tmp.path().join("settings.toml")).unwrap_err();
+        assert!(matches!(error, SettingsError::Read { .. }), "{error}");
+    }
+
+    #[test]
+    fn an_unusable_file_falls_back_to_the_defaults() {
+        let tmp = TempDir::new();
+        let path = file(&tmp, "schema = 99\n");
+        assert_eq!(Settings::load_or_default(&path), Settings::default());
+    }
+}

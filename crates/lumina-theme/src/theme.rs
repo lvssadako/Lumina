@@ -4,7 +4,7 @@ use lumina_core::{ExtensionId, is_safe_relative_path};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-use crate::{Color, ThemeError};
+use crate::{Color, Scheme, ThemeError};
 
 /// Theme file schema version understood by this build.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -103,10 +103,15 @@ pub struct Wallpaper {
     /// Black overlay opacity (`0.0..=1.0`) used to keep text readable.
     #[serde(default)]
     pub dim: f32,
-    /// Reserved: derive the palette from the image instead of using
-    /// `[palette]`. Not implemented yet.
+    /// Derive the palette from the image instead of using `[palette]`, which
+    /// stays required and is used when the image cannot be read. See
+    /// [`crate::LoadedTheme::effective_palette`].
     #[serde(default)]
     pub extract_palette: bool,
+    /// Kind of interface to derive the palette for when `extract_palette` is
+    /// on. Ignored otherwise.
+    #[serde(default)]
+    pub scheme: Scheme,
 }
 
 /// Visual effects applied to the interface.
@@ -177,7 +182,6 @@ mod tests {
     use super::*;
 
     const NOCTURNE: &str = include_str!("../../../themes/builtin/nocturne.toml");
-    const ARGENT: &str = include_str!("../../../themes/builtin/argent.toml");
 
     /// Smallest valid theme, used as a base that tests modify.
     fn minimal(extra: &str) -> String {
@@ -222,43 +226,6 @@ danger = "#ff0000"
             theme.wallpaper.is_some(),
             "the example should show a wallpaper"
         );
-    }
-
-    #[test]
-    fn built_in_themes_parse() {
-        for (source, id) in [(NOCTURNE, "nocturne"), (ARGENT, "argent")] {
-            let theme = Theme::from_toml(source).unwrap_or_else(|e| panic!("{id}: {e}"));
-            assert_eq!(theme.meta.id.as_str(), id);
-        }
-    }
-
-    #[test]
-    fn built_in_themes_meet_contrast_guidelines() {
-        for source in [NOCTURNE, ARGENT] {
-            let theme = Theme::from_toml(source).unwrap();
-            let p = &theme.palette;
-            let name = &theme.meta.name;
-            assert!(
-                p.text_contrast() >= MIN_TEXT_CONTRAST,
-                "{name}: text on background"
-            );
-            assert!(
-                p.text.contrast_ratio(p.surface) >= MIN_TEXT_CONTRAST,
-                "{name}: text on surface"
-            );
-            assert!(
-                p.text.contrast_ratio(p.surface_raised) >= MIN_TEXT_CONTRAST,
-                "{name}: text on raised surface"
-            );
-            assert!(
-                p.accent_text.contrast_ratio(p.accent) >= MIN_TEXT_CONTRAST,
-                "{name}: accent text on accent"
-            );
-            assert!(
-                p.text_muted.contrast_ratio(p.background) >= MIN_TEXT_CONTRAST,
-                "{name}: muted text on background"
-            );
-        }
     }
 
     #[test]

@@ -16,33 +16,82 @@ decisions are made; nothing here is a promise.
 
 ## M1: Decisions and spikes
 
-- [ ] [ADR 0001](adr/0001-ui-framework.md): choose the UI framework after a spike
+- [x] [ADR 0001](adr/0001-ui-framework.md): UI framework, **iced** (accepted 2026-12-05)
       that renders a blurred wallpaper, a glass panel and a long scrolling list
-- [ ] [ADR 0003](adr/0003-discord-access-model.md): decide how Lumina connects to
-      Discord, and write the user-facing risk notice that goes with it
+- [x] [ADR 0003](adr/0003-discord-access-model.md): official APIs by default,
+      session access only as a labelled opt-in (accepted 2026-12-06); the
+      user-facing notice is drafted in [`DISCORD-ACCESS.md`](DISCORD-ACCESS.md) and
+      still needs a maintainer's review against Discord's current terms
 - [ ] [ADR 0002](adr/0002-plugin-runtime.md): choose the plugin runtime
 
 ## M2: Theme engine
 
-- [ ] Load themes from disk (user and built-in folders)
-- [ ] Palette extraction from an image (`extract_palette`)
-- [ ] Live switching and hot reload while editing a theme
-- [ ] Original artwork for the default wallpaper-driven themes
-- [ ] Import-your-own-wallpaper flow
+- [x] Load themes from disk: user folders, with built-in themes embedded
+      (`scan_themes`, `builtin_themes`)
+- [x] Palette extraction as a pure function from pixels (`extract_palette`)
+- [x] Decode a wallpaper safely and wire it to `extract_palette = true`
+      (`WallpaperImage`, `LoadedTheme::effective_palette`)
+- [x] Detect edits to a theme folder (`ThemeReloader`, by polling)
+- [x] Switching theme live in the UI, with the wallpaper blurred and dimmed once
+      per theme and size (`Backdrop`, `lumina-app`)
+- [x] Applying edits to the theme in use in the UI, once a second
+      (`ThemeReloader`), and noticing theme folders added or removed by hand
+- [x] Freely licensed (CC0 or public domain) community wallpapers for the
+      default wallpaper-driven themes, embedded with their credits
+      (`BuiltInTheme`)
+- [x] Import-your-own-wallpaper, core logic (`import_wallpaper`, `ThemeCatalog`)
+- [x] The application loads the built-in and user themes at startup and logs
+      what it found (`lumina-app`)
+- [x] Import-your-own-wallpaper in the UI: drop an image or type its path
+      (`import`, `lumina-app`)
 
 ## M3: Application shell
 
-- [ ] Window, layout and navigation scaffold in the chosen framework
-- [ ] Theme applied to every surface, including glass and blur effects
-- [ ] Settings screen, including the theme picker
-- [ ] Accessibility pass: keyboard navigation, focus rings, screen-reader labels
+Built with [iced](adr/0001-ui-framework.md) on **made-up preview data**: Lumina
+cannot sign in yet (see M4), and the window says so instead of pretending.
+
+- [x] Window, layout and navigation scaffold: server rail, back and forward
+      buttons, user bar, Home, server and Settings pages
+- [x] Made-up channels and conversation (`sample`), to judge a theme on
+      something that looks like chat: avatars, a highlighted mention, long
+      lines that wrap, a composer that says why it does nothing
+- [x] Theme applied to every surface, including glass and a pre-blurred wallpaper
+- [x] Settings screen with the theme picker, theme credits and load problems
+- [x] Remember the chosen theme between runs (`settings.toml`)
+- [x] Keyboard: a shortcut for every navigation button, for switching theme and
+      for moving between text fields, listed in Settings; text fields show a
+      focus ring (`keys`)
+- [ ] Accessibility, the rest: focus and focus rings for buttons, and
+      screen-reader support. iced 0.14 has neither (buttons cannot take focus and
+      there is no accessibility tree), so this waits on upstream or on a new ADR;
+      see [ADR 0001](adr/0001-ui-framework.md)
+- [ ] Check the remaining [ADR 0001](adr/0001-ui-framework.md) risks (IME and
+      emoji input, accessibility) on all three systems
 
 ## M4: Discord, read-only
 
-- [ ] Sign-in and secure credential storage in the OS credential store
-- [ ] Gateway connection with heartbeat, resume and reconnect
+Follows [ADR 0003](adr/0003-discord-access-model.md): the official tier first,
+the session tier only behind its opt-in.
+
+- [x] Access tiers and the consent record, with the notice text and its version
+      (`lumina-discord`: `Access`, `Consent`, `NOTICE`)
+- [x] The gateway protocol as a state machine without I/O: hello, identify,
+      heartbeats, resume, close codes (`lumina-discord::Link`)
+- [x] Accounts, servers, channels and messages as checked plain data, with the
+      gateway events that carry them (`User`, `Guild`, `Channel`, `Message`)
+- [x] Where a credential is kept: the `CredentialStore` trait and an in-memory
+      store for "do not remember me" and tests (`lumina-discord`)
+- [ ] Sign-in, and the credential store backed by the operating system's
+      (official tier first)
+- [ ] Gateway connection: the WebSocket that drives `Link`, with backoff
+- [x] REST rate-limit bookkeeping without I/O (`RateLimiter`)
+- [x] What the connection knows, built from events, with a bounded window of
+      messages per channel and in total (`State`)
 - [ ] Servers, channels and direct messages
-- [ ] Message list with virtualised scrolling, markdown, embeds and attachments
+- [ ] Message list that keeps a bounded window of rows (a few hundred to about
+      1,000), pages older messages in and drops the far end, and does not rebuild
+      on every scroll step ([ADR 0001](adr/0001-ui-framework.md), "What was
+      found"); markdown, embeds and attachments
 
 ## M5: Messaging
 

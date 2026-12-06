@@ -1,6 +1,7 @@
 # ADR 0001: UI framework
 
-- **Status:** Proposed
+- **Status:** Accepted
+- **Date:** 2026-12-05
 - **Deciders:** project maintainers
 
 ## Context
@@ -45,22 +46,88 @@ themes drop in.
 
 ## Decision
 
-**Not decided.** Run a time-boxed spike before choosing. Build the same small
-prototype in the two or three most promising candidates:
+**Lumina uses [iced](https://iced.rs) (0.14, MIT) with its `wgpu` renderer and
+the `tiny-skia` software renderer as a fallback.**
 
-- a window with a blurred, dimmed wallpaper behind a translucent panel,
-- a scrolling list of 10,000 mixed messages (text, emoji, images),
-- live switching between the two built-in themes,
-- a text input with IME and emoji.
+The maintainer chose it from the options above. The reasons:
 
-Compare frame rate, memory, binary size, text quality and the effort needed.
-Record the result here and change the status to Accepted.
+- It is Rust only and native: no web engine, which keeps the footprint low and
+  matches the project's identity as a native client.
+- Its Elm-style architecture (state, messages, a pure `view`) fits what Lumina
+  already has: a `ThemeCatalog` that is plain data, edits reported by
+  `ThemeReloader::poll`, and an `InstalledTheme::effective_palette()` to draw
+  with. Switching theme is replacing one value in the state.
+- The `wgpu` renderer gives a path to translucent panels, shadows and animation.
+- The licence (MIT) is compatible with the project's MIT OR Apache-2.0.
+
+The time-boxed spike proposed above was not completed in this repository, so the
+comparison with egui, Slint and a webview was not made. These are the risks to
+check **early** in the first milestones, each with a way out:
+
+| Risk | Check | If it fails |
+| --- | --- | --- |
+| No built-in blur | Pre-blur the wallpaper on the CPU once per theme and image size (`lumina-app`), then draw it dimmed under translucent panels | Write a custom `wgpu` shader widget |
+| Virtualised message list with mixed content | Measured, see below: a bounded window of rows, not a virtualised widget. Re-measure with real rows in M4 | Custom widget, or a new ADR |
+| Text input with IME and colour emoji | Test on Windows, macOS and Linux before M4 | Report upstream, or a new ADR |
+| Accessibility (screen readers) | Test during the M3 accessibility pass | Track upstream support, or a new ADR |
+
+If a risk cannot be mitigated, write a new record that supersedes this one.
+
+### What was found
+
+Checked while building the application shell (2026-12-06), on Linux; Windows and
+macOS were only compiled and linted, not run:
+
+- **Blur.** Works as planned. The wallpaper is blurred and dimmed once per theme
+  on the CPU (`Backdrop`, in `lumina-theme`, off the interface thread) and drawn
+  under translucent panels. It looks right with both renderers; the software one
+  starts on a machine with no GPU driver. Nothing moves yet, so animated blur is
+  untested.
+- **Long message list.** Measured headlessly (2026-12-06, release build, tiny-skia
+  renderer, one thread of a cloud machine; source in
+  [`0001-message-list-benchmark.rs`](0001-message-list-benchmark.rs)). A
+  scrollable column of message rows (avatar, name, time, 3 to 60 words that wrap)
+  that iced has to lay out in full whenever the view is rebuilt:
+
+  | Rows | First layout | Rebuild on the kept widget tree | One scroll step, with rebuild | Rasterise |
+  | ---: | ---: | ---: | ---: | ---: |
+  | 100 | 112 ms | 0.1 ms | 0.4 ms | 15 ms |
+  | 1,000 | 119 ms | 2 ms | 4 ms | 10 ms |
+  | 5,000 | 577 ms | 8 ms | 17 ms | 8 ms |
+  | 10,000 | 811 ms | 21 ms | 46 ms | 8 ms |
+  | 20,000 | 1.6 s | 68 ms | 114 ms | 8 ms |
+  | 50,000 | 4.8 s | 128 ms | 345 ms | 8 ms |
+
+  Drawing and rasterising only touch what is on screen, so they stay flat. The
+  cost is in building the rows and laying them out, and it grows with the number
+  of rows, not with what is visible. iced 0.14 has no virtualised list. Up to
+  about 2,000 rows a step fits in one 60 Hz frame (16 ms); at 5,000 it does not
+  once the view is rebuilt on every scroll step, and the first layout of a big
+  list is a visible stall. Real messages with embeds and markdown will cost more
+  than these rows. **Conclusion:** no new ADR is needed, but the M4 message list
+  must keep a window of messages (a few hundred to about 1,000 rows) instead of
+  everything that was ever loaded, load older pages when the user scrolls to the
+  top and drop the far end, and must not rebuild the list on every scroll step.
+  The GPU renderer was not measured; layout is the same CPU work for both.
+- **IME and colour emoji.** Not checked: there is no composer yet (M4).
+- **Accessibility.** This one does not pass. iced 0.14 has no accessibility tree
+  (no AccessKit), so screen readers see nothing, and its buttons cannot take
+  keyboard focus. Text fields can (Tab, with a visible focus ring). The
+  mitigation so far is a keyboard shortcut for every action in the window. If
+  screen-reader support is a requirement, this needs upstream work or a new
+  record that supersedes this one; that is the maintainer's call and has not
+  been made.
 
 ## Consequences
 
-Until this is accepted:
-
-- UI code belongs in `lumina-app` (or a UI crate it depends on), never in the
-  other crates. Spike code may live there or on a throwaway branch.
-- `lumina-theme` must stay free of rendering types, so it works with whichever
-  framework wins.
+- UI code, and the `iced` dependency, live only in `lumina-app` (or a UI crate it
+  depends on), never in the other crates. `iced` is declared once in the root
+  `Cargo.toml` with the narrowest feature set that works.
+- `lumina-theme` stays free of rendering types. `lumina-app` translates a
+  `Palette` and `Effects` into iced styles; the translation is the only place
+  that knows both.
+- The application state is plain data with its own tests (navigation, server
+  list, selected theme); the `view` is thin. This keeps most behaviour testable
+  without a window.
+- Existing community themes written in CSS still do not drop in; that was never
+  an option with a native toolkit.

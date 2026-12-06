@@ -1,0 +1,1482 @@
+//! The application's state, the messages that change it, and how it changes.
+
+use std::path::{Path, PathBuf};
+
+use iced::{Event, Subscription, Task, event, keyboard, widget::image, window};
+use lumina_core::ExtensionId;
+use lumina_theme::{
+    Backdrop, Color, Effects, InstalledTheme, Palette, Reload, Scheme, ThemeCatalog, ThemeReloader,
+};
+
+use crate::{
+    import::{ImportForm, Request},
+    keys::{self, Shortcut, Step},
+    look::Look,
+    paths,
+    sample::ChannelId,
+    settings::Settings,
+    shell::{Page, ServerId, Shell},
+    themes, watch,
+};
+
+/// Environment variable that picks the theme to start with, by id. Handy for
+/// trying a theme and for taking screenshots.
+pub(crate) const THEME_VAR: &str = "LUMINA_THEME";
+
+/// The theme used when nothing else is asked for.
+const DEFAULT_THEME: &str = "nocturne";
+
+/// The name of the settings file inside the configuration folder.
+const SETTINGS_FILE: &str = "settings.toml";
+
+/// The wallpaper is prepared at most this many pixels on its longer side. A
+/// little above a 1080p window; the renderer scales it to the window.
+pub(crate) const BACKDROP_MAX_DIMENSION: u32 = 1920;
+
+/// Everything the window needs to switch to a theme.
+#[derive(Debug, Clone)]
+pub(crate) struct Prepared {
+    pub id: ExtensionId,
+    pub palette: Palette,
+    pub effects: Effects,
+    pub backdrop: Option<Backdrop>,
+    /// Why the theme is not exactly as its author made it, if it is not.
+    pub problem: Option<String>,
+}
+
+/// Works out the palette and the wallpaper of a theme.
+///
+/// This reads and processes the wallpaper, so it runs off the interface thread.
+/// It never fails: a wallpaper that cannot be used is reported in `problem`, and
+/// the theme is shown with the palette from its manifest and no wallpaper, so a
+/// broken theme does not leave the user without an interface.
+pub(crate) fn prepare(installed: &InstalledTheme) -> Prepared {
+    let theme = installed.theme();
+    let mut problems = Vec::new();
+
+    let palette = installed.effective_palette().unwrap_or_else(|error| {
+        problems.push(error.to_string());
+        theme.palette.clone()
+    });
+    let backdrop = installed
+        .backdrop(BACKDROP_MAX_DIMENSION)
+        .unwrap_or_else(|error| {
+            // The same file usually fails both ways; say it once.
+            let message = error.to_string();
+            if !problems.contains(&message) {
+                problems.push(message);
+            }
+            None
+        });
+
+    Prepared {
+        id: theme.meta.id.clone(),
+        palette,
+        effects: theme.effects,
+        backdrop,
+        problem: (!problems.is_empty()).then(|| problems.join("; ")),
+    }
+}
+
+/// Which theme to start with: the first of the one asked for (`LUMINA_THEME`),
+/// the one the user chose last time and the default that exists, else the first
+/// theme there is. An id that is malformed or no longer installed is skipped,
+/// not trusted.
+fn initial_theme(
+    catalog: &ThemeCatalog,
+    asked: Option<&str>,
+    saved: Option<&str>,
+) -> Option<ExtensionId> {
+    [asked, saved, Some(DEFAULT_THEME)]
+        .into_iter()
+        .flatten()
+        .filter_map(|text| ExtensionId::new(text).ok())
+        .find(|id| catalog.get(id).is_some())
+        .or_else(|| catalog.themes().first().map(|t| t.theme().meta.id.clone()))
+}
+
+/// Used only if there is not a single theme, which would be a bug: the
+/// built-in ones are checked by the tests.
+fn fallback_palette() -> Palette {
+    Palette {
+        background: Color::rgb(0x12, 0x12, 0x18),
+        surface: Color::rgb(0x1a, 0x1a, 0x24),
+        surface_raised: Color::rgb(0x24, 0x24, 0x30),
+        text: Color::rgb(0xee, 0xee, 0xf4),
+        text_muted: Color::rgb(0xa8, 0xa8, 0xbc),
+        accent: Color::rgb(0x8b, 0x9b, 0xff),
+        accent_text: Color::rgb(0x12, 0x12, 0x18),
+        success: Color::rgb(0x5e, 0xe0, 0xa0),
+        warning: Color::rgb(0xff, 0xcf, 0x5c),
+        danger: Color::rgb(0xff, 0x6b, 0x81),
+    }
+}
+
+/// The whole application.
+#[derive(Debug)]
+pub(crate) struct App {
+    catalog: ThemeCatalog,
+    user_dir: Option<PathBuf>,
+    /// What the user chose in earlier runs, and where it is kept (`None` when
+    /// the system gives no place for it).
+    settings: Settings,
+    settings_file: Option<PathBuf>,
+    shell: Shell,
+    /// The theme the user chose, which may still be being prepared.
+    active: Option<ExtensionId>,
+    /// The theme being prepared in the background, if any.
+    switching: Option<ExtensionId>,
+    look: Look,
+    backdrop: Option<image::Handle>,
+    /// Why the active theme is not exactly as made, to show in Settings.
+    problem: Option<String>,
+    /// The "import a wallpaper" form in Settings.
+    import: ImportForm,
+    /// Watches the folder of the active theme, if it is one of the user's, so
+    /// that edits show up without restarting.
+    reloader: Option<ThemeReloader>,
+    /// Why the last edit of the active theme could not be applied.
+    reload_error: Option<String>,
+    /// What the themes folder looked like at the last scan.
+    folder_state: themes::FolderState,
+}
+
+/// Something that happened.
+#[derive(Debug, Clone)]
+pub(crate) enum Message {
+    Back,
+    Forward,
+    Open(Page),
+    /// A channel was chosen in the sidebar.
+    OpenChannel(ServerId, ChannelId),
+    CyclePresence,
+    SelectTheme(ExtensionId),
+    /// A theme finished preparing.
+    ThemeReady(Box<Prepared>),
+    /// The path field of the import form changed.
+    ImportPathEdited(String),
+    /// The name field of the import form changed.
+    ImportNameEdited(String),
+    /// A colour scheme was chosen in the import form.
+    ImportSchemeChosen(Scheme),
+    /// The import form was submitted.
+    ImportSubmitted,
+    /// An import ended: the id of the new theme, or why it failed.
+    Imported(Result<ExtensionId, String>),
+    /// A file was dropped on the window.
+    FileDropped(PathBuf),
+    /// Time to look at the theme in use and at the themes folder for changes.
+    CheckFiles,
+    /// A key was pressed that means something.
+    Shortcut(Shortcut),
+}
+
+impl App {
+    /// Loads the themes and builds the first state. Returns the work to do next:
+    /// preparing the wallpaper of the starting theme.
+    pub(crate) fn boot() -> (Self, Task<Message>) {
+        let user_dir = paths::user_themes_dir();
+        let catalog = themes::load_catalog(user_dir.as_deref());
+        themes::log_catalog(&catalog, user_dir.as_deref());
+
+        let settings_file = paths::user_config_dir().map(|dir| dir.join(SETTINGS_FILE));
+        let settings = settings_file
+            .as_deref()
+            .map_or_default(Settings::load_or_default);
+
+        let asked = std::env::var(THEME_VAR).ok();
+        let active = initial_theme(
+            &catalog,
+            asked.as_deref(),
+            settings.theme().map(ExtensionId::as_str),
+        );
+        tracing::info!(
+            theme = active.as_ref().map_or("none", ExtensionId::as_str),
+            saved = settings.theme().map_or("none", ExtensionId::as_str),
+            "starting theme"
+        );
+        let (mut app, task) = Self::with(catalog, Shell::preview(), active);
+        app.folder_state = themes::folder_state(user_dir.as_deref());
+        app.user_dir = user_dir;
+        app.settings = settings;
+        app.settings_file = settings_file;
+        app.watch_active();
+        (app, task)
+    }
+
+    /// The state for `catalog` showing `shell`, starting on `active`.
+    fn with(
+        catalog: ThemeCatalog,
+        shell: Shell,
+        active: Option<ExtensionId>,
+    ) -> (Self, Task<Message>) {
+        // Show the manifest palette straight away; the extracted one and the
+        // wallpaper follow when they are ready.
+        let first = active.as_ref().and_then(|id| catalog.get(id));
+        let look = first.map_or_else(
+            || Look::new(&fallback_palette(), Effects::default(), false),
+            |t| Look::new(&t.theme().palette, t.theme().effects, false),
+        );
+        let task = first.map(prepare_in_background);
+        let app = Self {
+            catalog,
+            user_dir: None,
+            settings: Settings::default(),
+            settings_file: None,
+            shell,
+            switching: active.clone(),
+            active,
+            look,
+            backdrop: None,
+            problem: None,
+            import: ImportForm::default(),
+            reloader: None,
+            reload_error: None,
+            folder_state: Vec::new(),
+        };
+        (app, task.unwrap_or_else(Task::none))
+    }
+
+    pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Back => self.shell.back(),
+            Message::Forward => self.shell.forward(),
+            Message::CyclePresence => self.shell.cycle_presence(),
+            Message::Open(page) => {
+                if let Err(error) = self.shell.open(page) {
+                    tracing::warn!(%error, "ignoring a request to open a page");
+                }
+            }
+            Message::OpenChannel(server, channel) => self.open_channel(server, channel),
+            Message::SelectTheme(id) => return self.select_theme(&id),
+            Message::ThemeReady(prepared) => self.apply(*prepared),
+            Message::ImportPathEdited(path) => self.import.set_path(path),
+            Message::ImportNameEdited(name) => self.import.set_name(name),
+            Message::ImportSchemeChosen(scheme) => self.import.set_scheme(scheme),
+            Message::ImportSubmitted => return self.start_import(),
+            Message::Imported(result) => return self.finish_import(result),
+            Message::CheckFiles => return self.check_files(),
+            Message::Shortcut(shortcut) => return self.run_shortcut(shortcut),
+            Message::FileDropped(file) => {
+                let _ = self.shell.open(Page::Settings);
+                self.import.drop_file(&file);
+            }
+        }
+        Task::none()
+    }
+
+    /// What the window listens to besides its own widgets: files dropped on it,
+    /// shortcut keys and a clock, which runs while the theme in use is one of the
+    /// user's (to notice edits) or Settings is open (to notice new themes).
+    pub(crate) fn subscription(&self) -> Subscription<Message> {
+        let input = event::listen_with(|event, status, _window| input_event(event, status));
+        if self.is_watching() || self.shell.page() == Page::Settings {
+            let clock = Subscription::run(watch::theme_ticks).map(|()| Message::CheckFiles);
+            Subscription::batch([input, clock])
+        } else {
+            input
+        }
+    }
+
+    /// Opens `channel` of `server`, and the server with it.
+    fn open_channel(&mut self, server: ServerId, channel: ChannelId) {
+        match self.shell.select_channel(server, channel) {
+            Ok(()) => {
+                let _ = self.shell.open(Page::Server(server));
+            }
+            Err(error) => tracing::warn!(%error, "ignoring a request to open a channel"),
+        }
+    }
+
+    /// Does what a shortcut key asks for.
+    fn run_shortcut(&mut self, shortcut: Shortcut) -> Task<Message> {
+        let page = match shortcut {
+            Shortcut::Back => {
+                self.shell.back();
+                return Task::none();
+            }
+            Shortcut::Forward => {
+                self.shell.forward();
+                return Task::none();
+            }
+            Shortcut::Home => Page::Home,
+            Shortcut::Settings => Page::Settings,
+            Shortcut::Server(place) => match self.shell.servers().get(place) {
+                Some(server) => Page::Server(server.id),
+                None => return Task::none(),
+            },
+            Shortcut::AdjacentServer(step) => self.shell.adjacent(step),
+            Shortcut::AdjacentChannel(step) => {
+                if let Some((server, channel)) = self.shell.adjacent_channel(step) {
+                    self.open_channel(server, channel);
+                }
+                return Task::none();
+            }
+            Shortcut::Theme(step) => return self.step_theme(step),
+            Shortcut::Focus(Step::Next) => return iced::widget::operation::focus_next(),
+            Shortcut::Focus(Step::Previous) => return iced::widget::operation::focus_previous(),
+        };
+        let _ = self.shell.open(page);
+        Task::none()
+    }
+
+    /// Switches to the theme after or before the current one in the list,
+    /// going round at the ends.
+    fn step_theme(&mut self, step: Step) -> Task<Message> {
+        let themes = self.catalog.themes();
+        let here = self
+            .active
+            .as_ref()
+            .and_then(|id| themes.iter().position(|t| t.theme().meta.id == *id));
+        let count = themes.len();
+        let there = match (here, step) {
+            (_, _) if count == 0 => return Task::none(),
+            (None, Step::Next) => 0,
+            (None, Step::Previous) => count - 1,
+            (Some(index), Step::Next) => (index + 1) % count,
+            (Some(index), Step::Previous) => (index + count - 1) % count,
+        };
+        let id = themes[there].theme().meta.id.clone();
+        self.select_theme(&id)
+    }
+
+    fn start_import(&mut self) -> Task<Message> {
+        let Some(request) = self.import.start(self.user_dir.as_deref()) else {
+            return Task::none();
+        };
+        import_in_background(request)
+    }
+
+    /// Shows how the import ended and, if it worked, makes the new theme the
+    /// current one.
+    fn finish_import(&mut self, result: Result<ExtensionId, String>) -> Task<Message> {
+        self.import.finish(&result);
+        let Ok(id) = result else {
+            return Task::none();
+        };
+        self.rescan();
+        // The new theme is what the user wants to see.
+        self.select_theme(&id)
+    }
+
+    /// Looks for themes again, and notes what the themes folder looks like now.
+    ///
+    /// The theme in use stays in use even if it is no longer in the list, for
+    /// example because the edit being made to it has a typo: the last good
+    /// version stays on screen, and the problem is reported (see
+    /// [`check_theme`](Self::check_theme)).
+    fn rescan(&mut self) {
+        self.catalog = themes::load_catalog(self.user_dir.as_deref());
+        themes::log_catalog(&self.catalog, self.user_dir.as_deref());
+        self.folder_state = themes::folder_state(self.user_dir.as_deref());
+    }
+
+    /// Starts watching the folder of the theme in use if it is one of the
+    /// user's, and stops watching anything else.
+    fn watch_active(&mut self) {
+        self.reload_error = None;
+        self.reloader = self
+            .active
+            .as_ref()
+            .and_then(|id| self.catalog.get(id))
+            .and_then(|installed| match installed {
+                InstalledTheme::User(loaded) => {
+                    let mut reloader = ThemeReloader::new(loaded.dir.clone());
+                    // The first look always "loads" the theme. It is the one we
+                    // already have; this only records what the files look like.
+                    let _ = reloader.poll();
+                    Some(reloader)
+                }
+                InstalledTheme::BuiltIn(_) => None,
+            });
+    }
+
+    /// The periodic look at the files: first the theme in use, then the whole
+    /// themes folder.
+    fn check_files(&mut self) -> Task<Message> {
+        let edited = self.check_theme();
+        // A theme added or removed by hand shows up in Settings without
+        // restarting. An edit that `check_theme` already dealt with has been
+        // noted by its rescan and does not count again.
+        if themes::folder_state(self.user_dir.as_deref()) != self.folder_state {
+            tracing::info!("the themes folder changed");
+            self.rescan();
+        }
+        edited
+    }
+
+    /// Looks at the folder of the theme in use. If it was edited and still
+    /// loads, the edit is shown; if it does not, the last good version stays and
+    /// the reason is reported once.
+    fn check_theme(&mut self) -> Task<Message> {
+        let Some(reloader) = &mut self.reloader else {
+            return Task::none();
+        };
+        match reloader.poll() {
+            Reload::Unchanged => Task::none(),
+            Reload::Failed(error) => {
+                tracing::warn!(%error, "an edit of the theme in use cannot be loaded");
+                self.reload_error = Some(error.to_string());
+                Task::none()
+            }
+            Reload::Loaded(loaded) => {
+                self.reload_error = None;
+                // The id may have been edited too: follow the folder. Only the
+                // theme from this very folder will do: an id that now belongs
+                // to a built-in theme is that theme's, not ours.
+                let id = loaded.theme.meta.id;
+                self.rescan();
+                let from_this_folder = self
+                    .catalog
+                    .get(&id)
+                    .filter(|t| matches!(t, InstalledTheme::User(user) if user.dir == loaded.dir));
+                let Some(installed) = from_this_folder else {
+                    // The catalog says why, in the list of skipped themes.
+                    self.reload_error = Some(
+                        "the edited theme was left out of the list; see the problems below"
+                            .to_owned(),
+                    );
+                    return Task::none();
+                };
+                let task = prepare_in_background(installed);
+                self.active = Some(id.clone());
+                self.switching = Some(id.clone());
+                self.remember_theme(&id);
+                task
+            }
+        }
+    }
+
+    fn select_theme(&mut self, id: &ExtensionId) -> Task<Message> {
+        let Some(installed) = self.catalog.get(id) else {
+            tracing::warn!(id = id.as_str(), "ignoring a request for an unknown theme");
+            return Task::none();
+        };
+        if self.active.as_ref() == Some(id) && self.switching.is_none() {
+            return Task::none();
+        }
+        let task = prepare_in_background(installed);
+        self.active = Some(id.clone());
+        self.switching = Some(id.clone());
+        self.watch_active();
+        self.remember_theme(id);
+        task
+    }
+
+    /// Saves the choice for the next run. A file that cannot be written is
+    /// logged and nothing more: the theme works for this run either way.
+    ///
+    /// The file is a few bytes, so this is written right away rather than from
+    /// a task: two quick choices must not be saved in the wrong order.
+    fn remember_theme(&mut self, id: &ExtensionId) {
+        if !self.settings.set_theme(id) {
+            return;
+        }
+        let Some(path) = &self.settings_file else {
+            return;
+        };
+        if let Err(error) = self.settings.save(path) {
+            tracing::warn!(%error, "could not remember the theme for next time");
+        }
+    }
+
+    /// Switches to a prepared theme, unless the user has chosen another one
+    /// since it was asked for.
+    fn apply(&mut self, prepared: Prepared) {
+        if self.active.as_ref() != Some(&prepared.id) {
+            return;
+        }
+        self.switching = None;
+        self.look = Look::new(
+            &prepared.palette,
+            prepared.effects,
+            prepared.backdrop.is_some(),
+        );
+        self.backdrop = prepared
+            .backdrop
+            .map(|b| image::Handle::from_rgba(b.width, b.height, b.rgba));
+        if let Some(problem) = &prepared.problem {
+            tracing::warn!(theme = prepared.id.as_str(), %problem, "theme is not fully usable");
+        }
+        self.problem = prepared.problem;
+    }
+
+    pub(crate) const fn catalog(&self) -> &ThemeCatalog {
+        &self.catalog
+    }
+
+    pub(crate) const fn shell(&self) -> &Shell {
+        &self.shell
+    }
+
+    pub(crate) fn active(&self) -> Option<&ExtensionId> {
+        self.active.as_ref()
+    }
+
+    /// Whether the chosen theme is still being prepared.
+    pub(crate) fn is_switching(&self) -> bool {
+        self.switching.is_some()
+    }
+
+    pub(crate) const fn look(&self) -> &Look {
+        &self.look
+    }
+
+    pub(crate) fn backdrop(&self) -> Option<&image::Handle> {
+        self.backdrop.as_ref()
+    }
+
+    pub(crate) fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
+    }
+
+    /// Why the last edit of the active theme was not applied, if it was not.
+    pub(crate) fn reload_error(&self) -> Option<&str> {
+        self.reload_error.as_deref()
+    }
+
+    /// `true` while the folder of the active theme is being watched for edits.
+    pub(crate) const fn is_watching(&self) -> bool {
+        self.reloader.is_some()
+    }
+
+    pub(crate) const fn import(&self) -> &ImportForm {
+        &self.import
+    }
+
+    /// Where the user's themes are looked for, for the Settings page.
+    pub(crate) fn user_dir(&self) -> Option<&Path> {
+        self.user_dir.as_deref()
+    }
+}
+
+/// What an event from the window means to the application, if anything: a file
+/// dropped on it, or a shortcut key that no widget has already used (typing in a
+/// text field, say, is not a shortcut).
+fn input_event(event: Event, status: event::Status) -> Option<Message> {
+    match event {
+        Event::Window(window::Event::FileDropped(file)) => Some(Message::FileDropped(file)),
+        Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if status == event::Status::Ignored =>
+        {
+            keys::shortcut(&key, modifiers).map(Message::Shortcut)
+        }
+        _ => None,
+    }
+}
+
+/// Imports a wallpaper as a theme without blocking the interface.
+fn import_in_background(request: Request) -> Task<Message> {
+    Task::future(async move { Message::Imported(request.run()) })
+}
+
+fn prepare_in_background(installed: &InstalledTheme) -> Task<Message> {
+    let installed = installed.clone();
+    Task::future(async move { Message::ThemeReady(Box::new(prepare(&installed))) })
+}
+
+#[cfg(test)]
+mod tests {
+    use lumina_theme::{ThemeScan, builtin_themes, scan_themes};
+
+    use super::*;
+    use crate::test_util::TempDir;
+
+    fn id(text: &str) -> ExtensionId {
+        ExtensionId::new(text).unwrap()
+    }
+
+    fn built_in_catalog() -> ThemeCatalog {
+        ThemeCatalog::new(builtin_themes().unwrap(), ThemeScan::default())
+    }
+
+    fn app() -> App {
+        App::with(built_in_catalog(), Shell::preview(), Some(id("nocturne"))).0
+    }
+
+    #[test]
+    fn the_starting_theme_is_asked_for_then_saved_then_the_default_then_the_first() {
+        let catalog = built_in_catalog();
+        let start = |asked, saved| initial_theme(&catalog, asked, saved);
+        assert_eq!(
+            start(Some("argent"), Some("sunset-lake")),
+            Some(id("argent"))
+        );
+        assert_eq!(start(None, Some("sunset-lake")), Some(id("sunset-lake")));
+        assert_eq!(start(None, None), Some(id("nocturne")));
+        // Unknown, malformed and hostile values are skipped, not trusted: the
+        // next one in line is used.
+        for bad in ["no-such-theme", "", "../../etc", "NOCTURNE", "a b"] {
+            assert_eq!(start(Some(bad), None), Some(id("nocturne")), "{bad:?}");
+            assert_eq!(
+                start(Some(bad), Some("argent")),
+                Some(id("argent")),
+                "{bad:?}"
+            );
+            assert_eq!(start(None, Some(bad)), Some(id("nocturne")), "{bad:?}");
+        }
+        assert_eq!(initial_theme(&ThemeCatalog::default(), None, None), None);
+    }
+
+    #[test]
+    fn without_the_default_theme_the_first_one_starts() {
+        let mut themes = builtin_themes().unwrap();
+        themes.retain(|t| t.theme().meta.id.as_str() != DEFAULT_THEME);
+        let first = themes[0].theme().meta.id.clone();
+        let catalog = ThemeCatalog::new(themes, ThemeScan::default());
+        assert_eq!(initial_theme(&catalog, None, None), Some(first));
+    }
+
+    #[test]
+    fn without_any_theme_the_application_still_has_a_look() {
+        let (app, _task) = App::with(ThemeCatalog::default(), Shell::preview(), None);
+        assert!(app.active().is_none());
+        assert_eq!(app.catalog().themes(), []);
+        // The fallback palette is itself readable.
+        let p = fallback_palette();
+        assert!(p.text_contrast() >= lumina_theme::MIN_TEXT_CONTRAST);
+        assert!(p.accent_text.contrast_ratio(p.accent) >= lumina_theme::MIN_TEXT_CONTRAST);
+    }
+
+    #[test]
+    fn preparing_a_wallpaper_theme_gives_its_palette_and_backdrop() {
+        let catalog = built_in_catalog();
+        let installed = catalog.get(&id("sunset-lake")).unwrap();
+        let prepared = prepare(installed);
+        assert_eq!(prepared.id, id("sunset-lake"));
+        assert!(prepared.backdrop.is_some());
+        assert_ne!(prepared.palette, installed.theme().palette, "extracted");
+        assert!(prepared.problem.is_none(), "{:?}", prepared.problem);
+    }
+
+    #[test]
+    fn preparing_a_palette_only_theme_has_no_backdrop() {
+        let catalog = built_in_catalog();
+        let prepared = prepare(catalog.get(&id("nocturne")).unwrap());
+        assert!(prepared.backdrop.is_none());
+        assert!(prepared.problem.is_none());
+    }
+
+    #[test]
+    fn a_broken_wallpaper_falls_back_to_the_manifest_and_says_why() {
+        let tmp = TempDir::new();
+        tmp.write("broken/bg.png", "not an image");
+        tmp.write(
+            "broken/theme.toml",
+            r##"
+[theme]
+schema = 1
+id = "broken-art"
+name = "Broken art"
+version = "0.1.0"
+
+[palette]
+background = "#000000"
+surface = "#111111"
+surface_raised = "#222222"
+text = "#ffffff"
+text_muted = "#aaaaaa"
+accent = "#8888ff"
+accent_text = "#000000"
+success = "#00ff00"
+warning = "#ffff00"
+danger = "#ff0000"
+
+[wallpaper]
+path = "bg.png"
+extract_palette = true
+"##,
+        );
+        let catalog = ThemeCatalog::new(builtin_themes().unwrap(), scan_themes(tmp.path()));
+        let installed = catalog
+            .get(&id("broken-art"))
+            .expect("the theme itself loads");
+
+        let prepared = prepare(installed);
+
+        assert_eq!(prepared.palette, installed.theme().palette);
+        assert!(prepared.backdrop.is_none());
+        let problem = prepared.problem.expect("the user is told");
+        assert!(problem.contains("bg.png"), "{problem}");
+    }
+
+    #[test]
+    fn navigation_messages_change_the_page() {
+        let mut app = app();
+        let _ = app.update(Message::Open(Page::Settings));
+        assert_eq!(app.shell().page(), Page::Settings);
+        let _ = app.update(Message::Back);
+        assert_eq!(app.shell().page(), Page::Home);
+        let _ = app.update(Message::Forward);
+        assert_eq!(app.shell().page(), Page::Settings);
+        // A page that does not exist is ignored.
+        let _ = app.update(Message::Open(Page::Server(crate::shell::ServerId(404))));
+        assert_eq!(app.shell().page(), Page::Settings);
+    }
+
+    #[test]
+    fn choosing_a_theme_applies_it_when_it_is_ready() {
+        let mut app = app();
+        let catalog = built_in_catalog();
+
+        let _task = app.update(Message::SelectTheme(id("argent")));
+        assert_eq!(app.active(), Some(&id("argent")));
+        assert!(app.is_switching());
+
+        let prepared = prepare(catalog.get(&id("argent")).unwrap());
+        let expected = Look::new(&prepared.palette, prepared.effects, false);
+        let _ = app.update(Message::ThemeReady(Box::new(prepared)));
+        assert!(!app.is_switching());
+        assert_eq!(app.look(), &expected);
+    }
+
+    #[test]
+    fn a_theme_that_arrives_late_is_dropped() {
+        let mut app = app();
+        let catalog = built_in_catalog();
+        let _ = app.update(Message::SelectTheme(id("sunset-lake")));
+        let _ = app.update(Message::SelectTheme(id("argent")));
+
+        // The slow one finishes after the user moved on.
+        let late = prepare(catalog.get(&id("sunset-lake")).unwrap());
+        let before = app.look().clone();
+        let _ = app.update(Message::ThemeReady(Box::new(late)));
+
+        assert_eq!(app.look(), &before, "the late theme must not be applied");
+        assert!(app.backdrop().is_none());
+        assert!(app.is_switching(), "still waiting for argent");
+        assert_eq!(app.active(), Some(&id("argent")));
+    }
+
+    #[test]
+    fn the_chosen_theme_is_remembered_for_the_next_run() {
+        let tmp = TempDir::new();
+        let file = tmp.path().join("config").join("settings.toml");
+        let mut app = app();
+        app.settings_file = Some(file.clone());
+
+        let _ = app.update(Message::SelectTheme(id("sunset-lake")));
+        assert_eq!(
+            Settings::load(&file).unwrap().theme(),
+            Some(&id("sunset-lake"))
+        );
+
+        // The last choice wins, and an unknown theme is not saved.
+        let _ = app.update(Message::SelectTheme(id("argent")));
+        let _ = app.update(Message::SelectTheme(id("no-such-theme")));
+        assert_eq!(Settings::load(&file).unwrap().theme(), Some(&id("argent")));
+
+        // A new run starts on it.
+        let saved = Settings::load(&file).unwrap();
+        let start = initial_theme(
+            &built_in_catalog(),
+            None,
+            saved.theme().map(ExtensionId::as_str),
+        );
+        assert_eq!(start, Some(id("argent")));
+    }
+
+    #[test]
+    fn choosing_the_same_theme_again_does_not_touch_the_file() {
+        let tmp = TempDir::new();
+        let file = tmp.path().join("settings.toml");
+        let mut app = app();
+        app.settings_file = Some(file.clone());
+        let _ = app.update(Message::SelectTheme(id("argent")));
+        std::fs::remove_file(&file).unwrap();
+
+        let _ = app.update(Message::SelectTheme(id("argent")));
+        assert!(!file.exists(), "nothing changed, so nothing is written");
+    }
+
+    #[test]
+    fn a_theme_that_cannot_be_remembered_still_applies() {
+        let tmp = TempDir::new();
+        let blocker = tmp.write("blocker", "a file, not a folder");
+        let mut app = app();
+        app.settings_file = Some(blocker.join("settings.toml"));
+
+        let task = app.update(Message::SelectTheme(id("argent")));
+        assert_eq!(task.units(), 1);
+        assert_eq!(app.active(), Some(&id("argent")));
+    }
+
+    #[test]
+    fn without_a_settings_folder_nothing_is_saved() {
+        let mut app = app();
+        assert!(app.settings_file.is_none());
+        let _ = app.update(Message::SelectTheme(id("argent")));
+        assert_eq!(app.active(), Some(&id("argent")));
+    }
+
+    /// An app whose user themes live in `tmp/themes`, with a wallpaper ready at
+    /// the returned path.
+    fn app_with_themes_dir(tmp: &TempDir) -> (App, PathBuf) {
+        let lake = builtin_themes()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.theme().meta.id.as_str() == "sunset-lake")
+            .unwrap();
+        let image = tmp.write("my photo.jpg", lake.wallpaper_bytes().unwrap());
+        let mut app = app();
+        app.user_dir = Some(tmp.path().join("themes"));
+        (app, image)
+    }
+
+    fn type_into_the_form(app: &mut App, path: &Path, name: &str) {
+        let _ = app.update(Message::ImportPathEdited(path.display().to_string()));
+        let _ = app.update(Message::ImportNameEdited(name.to_owned()));
+    }
+
+    #[test]
+    fn submitting_an_incomplete_form_does_no_work() {
+        let tmp = TempDir::new();
+        let (mut app, _image) = app_with_themes_dir(&tmp);
+        let task = app.update(Message::ImportSubmitted);
+        assert_eq!(task.units(), 0);
+        assert!(!app.import().is_working());
+        assert!(matches!(
+            app.import().state(),
+            crate::import::State::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn a_wallpaper_becomes_a_theme_that_is_then_shown() {
+        let tmp = TempDir::new();
+        let (mut app, image) = app_with_themes_dir(&tmp);
+        type_into_the_form(&mut app, &image, "My Photo");
+        let _ = app.update(Message::ImportSchemeChosen(Scheme::Dark));
+
+        // What the background task will do, on a copy so that the form itself
+        // can be submitted below.
+        let result = app
+            .import()
+            .clone()
+            .start(app.user_dir.as_deref())
+            .unwrap()
+            .run();
+        let new_id = result.clone().unwrap();
+        assert_eq!(new_id, id("my-photo"));
+
+        let task = app.update(Message::ImportSubmitted);
+        assert_eq!(task.units(), 1, "the import runs in the background");
+        assert!(app.import().is_working());
+        // Pressing again while it runs starts nothing.
+        assert_eq!(app.update(Message::ImportSubmitted).units(), 0);
+
+        let task = app.update(Message::Imported(result));
+        assert!(task.units() >= 1, "the new theme is prepared");
+        assert!(matches!(
+            app.import().state(),
+            crate::import::State::Done(_)
+        ));
+        assert_eq!(
+            app.import().path(),
+            "",
+            "the form is ready for the next one"
+        );
+        assert_eq!(app.active(), Some(&new_id));
+        assert!(app.is_switching());
+        let installed = app
+            .catalog()
+            .get(&new_id)
+            .expect("the catalog was reloaded");
+        assert!(!installed.is_built_in());
+        assert_eq!(installed.theme().meta.name, "My Photo");
+
+        // When its wallpaper is ready the window shows it.
+        let prepared = prepare(installed);
+        let _ = app.update(Message::ThemeReady(Box::new(prepared)));
+        assert!(app.backdrop().is_some());
+        assert!(!app.is_switching());
+    }
+
+    #[test]
+    fn a_failed_import_changes_nothing_but_the_message() {
+        let tmp = TempDir::new();
+        let (mut app, _image) = app_with_themes_dir(&tmp);
+        let themes_before = app.catalog().themes().len();
+        type_into_the_form(&mut app, &tmp.path().join("missing.png"), "Nope");
+        let result = app
+            .import()
+            .clone()
+            .start(app.user_dir.as_deref())
+            .unwrap()
+            .run();
+        assert!(result.is_err());
+        let _ = app.update(Message::ImportSubmitted);
+
+        let task = app.update(Message::Imported(result));
+        assert_eq!(task.units(), 0);
+        assert!(matches!(
+            app.import().state(),
+            crate::import::State::Failed(_)
+        ));
+        assert_eq!(app.import().name(), "Nope", "what was typed is kept");
+        assert_eq!(app.catalog().themes().len(), themes_before);
+        assert_eq!(app.active(), Some(&id("nocturne")));
+    }
+
+    #[test]
+    fn dropping_a_file_opens_settings_and_fills_the_form() {
+        let mut first = app();
+        assert_eq!(first.shell().page(), Page::Home);
+        let _ = first.update(Message::FileDropped(PathBuf::from("/pics/lake_view.png")));
+        assert_eq!(first.shell().page(), Page::Settings);
+        assert_eq!(first.import().path(), "/pics/lake_view.png");
+        assert_eq!(first.import().name(), "lake view");
+
+        // Something that is not an image still brings the user to the message.
+        let mut second = app();
+        let _ = second.update(Message::FileDropped(PathBuf::from("/docs/notes.txt")));
+        assert_eq!(second.shell().page(), Page::Settings);
+        assert_eq!(second.import().path(), "");
+        assert!(matches!(
+            second.import().state(),
+            crate::import::State::Failed(_)
+        ));
+    }
+
+    /// A valid theme manifest (no wallpaper) with this id and name.
+    fn manifest(id: &str, name: &str) -> String {
+        format!(
+            r##"
+[theme]
+schema = 1
+id = "{id}"
+name = "{name}"
+version = "0.1.0"
+
+[palette]
+background = "#000000"
+surface = "#111111"
+surface_raised = "#222222"
+text = "#ffffff"
+text_muted = "#aaaaaa"
+accent = "#8888ff"
+accent_text = "#000000"
+success = "#00ff00"
+warning = "#ffff00"
+danger = "#ff0000"
+"##
+        )
+    }
+
+    /// An app showing the user theme `mine`, whose files are in the returned
+    /// folder (inside `tmp`).
+    fn app_showing_a_user_theme(tmp: &TempDir) -> (App, PathBuf) {
+        let file = tmp.write("themes/mine/theme.toml", manifest("mine", "Mine"));
+        let mut app = app();
+        app.user_dir = Some(tmp.path().join("themes"));
+        app.rescan();
+        let task = app.select_theme(&id("mine"));
+        assert_eq!(task.units(), 1);
+        assert_eq!(app.active(), Some(&id("mine")));
+        (app, file)
+    }
+
+    fn name_of(app: &App, theme: &str) -> Option<String> {
+        app.catalog()
+            .get(&id(theme))
+            .map(|t| t.theme().meta.name.clone())
+    }
+
+    #[test]
+    fn only_a_theme_from_the_users_folder_is_watched() {
+        let tmp = TempDir::new();
+        let (mut app, _file) = app_showing_a_user_theme(&tmp);
+        assert!(app.is_watching());
+
+        let _ = app.update(Message::SelectTheme(id("argent")));
+        assert!(!app.is_watching(), "built-in themes cannot change");
+        assert_eq!(app.update(Message::CheckFiles).units(), 0);
+
+        let _ = app.update(Message::SelectTheme(id("mine")));
+        assert!(app.is_watching());
+    }
+
+    #[test]
+    fn the_clock_runs_while_a_user_theme_is_in_use_or_settings_is_open() {
+        let tmp = TempDir::new();
+        let (mut app, _file) = app_showing_a_user_theme(&tmp);
+        let with_clock = app.subscription().units();
+
+        let _ = app.update(Message::SelectTheme(id("argent")));
+        let without_clock = app.subscription().units();
+        assert_eq!(without_clock, 1, "only the keys and dropped files");
+        assert_eq!(with_clock, without_clock + 1, "and the clock");
+
+        // Settings shows the list of themes, which has to be current.
+        let _ = app.update(Message::Open(Page::Settings));
+        assert_eq!(app.subscription().units(), without_clock + 1);
+        let _ = app.update(Message::Open(Page::Home));
+        assert_eq!(app.subscription().units(), without_clock);
+    }
+
+    #[test]
+    fn a_theme_added_by_hand_shows_up_without_restarting() {
+        let tmp = TempDir::new();
+        let (mut app, _file) = app_showing_a_user_theme(&tmp);
+        let _ = app.update(Message::Open(Page::Settings));
+        assert!(app.catalog().get(&id("fresh")).is_none());
+        assert_eq!(app.update(Message::CheckFiles).units(), 0);
+
+        tmp.write("themes/fresh/theme.toml", manifest("fresh", "Fresh"));
+        let task = app.update(Message::CheckFiles);
+
+        assert_eq!(task.units(), 0, "nothing needs preparing");
+        assert_eq!(name_of(&app, "fresh").as_deref(), Some("Fresh"));
+        assert_eq!(app.active(), Some(&id("mine")), "the theme in use stays");
+    }
+
+    #[test]
+    fn a_theme_deleted_by_hand_leaves_the_list_but_the_one_in_use_stays_shown() {
+        let tmp = TempDir::new();
+        let (mut app, _file) = app_showing_a_user_theme(&tmp);
+        tmp.write("themes/other/theme.toml", manifest("other", "Other"));
+        let _ = app.update(Message::CheckFiles);
+        assert!(app.catalog().get(&id("other")).is_some());
+        let look = app.look().clone();
+
+        std::fs::remove_dir_all(tmp.path().join("themes/other")).unwrap();
+        let _ = app.update(Message::CheckFiles);
+        assert!(app.catalog().get(&id("other")).is_none());
+
+        // The theme being shown can go too: it keeps its look, and says why.
+        std::fs::remove_dir_all(tmp.path().join("themes/mine")).unwrap();
+        let _ = app.update(Message::CheckFiles);
+        assert!(app.catalog().get(&id("mine")).is_none());
+        assert_eq!(app.active(), Some(&id("mine")));
+        assert_eq!(app.look(), &look);
+        assert!(app.reload_error().is_some());
+
+        // Choosing another theme works, and the old complaint goes away.
+        let _ = app.update(Message::SelectTheme(id("argent")));
+        assert_eq!(app.active(), Some(&id("argent")));
+        assert_eq!(app.reload_error(), None);
+    }
+
+    #[test]
+    fn a_typo_in_the_theme_in_use_does_not_switch_it_away() {
+        let tmp = TempDir::new();
+        let (mut app, file) = app_showing_a_user_theme(&tmp);
+        let look = app.look().clone();
+
+        // Both the theme and the folder checks see this edit in the same look.
+        std::fs::write(&file, "typo {{").unwrap();
+        let task = app.update(Message::CheckFiles);
+
+        assert_eq!(task.units(), 0);
+        assert_eq!(app.active(), Some(&id("mine")), "still the theme in use");
+        assert_eq!(app.look(), &look, "still looks the same");
+        assert!(app.reload_error().is_some());
+        assert!(
+            app.catalog().get(&id("mine")).is_none(),
+            "not listed while broken"
+        );
+        assert!(
+            matches!(
+                app.catalog().errors(),
+                [lumina_theme::LoadError::Invalid { .. }]
+            ),
+            "{:?}",
+            app.catalog().errors()
+        );
+
+        // Fixing it brings it back, in the list and on screen.
+        std::fs::write(&file, manifest("mine", "Mine, fixed")).unwrap();
+        assert_eq!(app.update(Message::CheckFiles).units(), 1);
+        assert_eq!(name_of(&app, "mine").as_deref(), Some("Mine, fixed"));
+        assert_eq!(app.reload_error(), None);
+        assert!(app.catalog().errors().is_empty());
+    }
+
+    #[test]
+    fn renaming_the_theme_in_use_updates_what_is_remembered() {
+        let tmp = TempDir::new();
+        let (mut app, file) = app_showing_a_user_theme(&tmp);
+        let saved = tmp.path().join("config").join("settings.toml");
+        app.settings_file = Some(saved.clone());
+
+        std::fs::write(&file, manifest("renamed", "Renamed")).unwrap();
+        let _ = app.update(Message::CheckFiles);
+
+        assert_eq!(
+            Settings::load(&saved).unwrap().theme(),
+            Some(&id("renamed"))
+        );
+    }
+
+    #[test]
+    fn an_edit_of_the_theme_in_use_is_shown_without_restarting() {
+        let tmp = TempDir::new();
+        let (mut app, file) = app_showing_a_user_theme(&tmp);
+        assert_eq!(app.update(Message::CheckFiles).units(), 0, "nothing yet");
+
+        std::fs::write(&file, manifest("mine", "Mine, edited")).unwrap();
+        let task = app.update(Message::CheckFiles);
+
+        assert_eq!(task.units(), 1, "the edited theme is prepared");
+        assert_eq!(name_of(&app, "mine").as_deref(), Some("Mine, edited"));
+        assert!(app.is_switching());
+        assert_eq!(app.reload_error(), None);
+        assert_eq!(app.active(), Some(&id("mine")));
+        // And it is looked at once, not on every tick.
+        assert_eq!(app.update(Message::CheckFiles).units(), 0);
+    }
+
+    #[test]
+    fn a_broken_edit_keeps_the_last_good_theme_and_says_why_once() {
+        let tmp = TempDir::new();
+        let (mut app, file) = app_showing_a_user_theme(&tmp);
+        let look = app.look().clone();
+
+        std::fs::write(&file, "half saved {{").unwrap();
+        assert_eq!(app.update(Message::CheckFiles).units(), 0);
+        let error = app.reload_error().expect("the user is told").to_owned();
+        assert_ne!(error, "");
+        assert_eq!(app.look(), &look);
+        assert_eq!(app.active(), Some(&id("mine")));
+
+        // Still broken on the next look: nothing new happens.
+        assert_eq!(app.update(Message::CheckFiles).units(), 0);
+        assert_eq!(app.reload_error(), Some(error.as_str()));
+
+        // Fixing it clears the message and applies the fix.
+        std::fs::write(&file, manifest("mine", "Mine, fixed")).unwrap();
+        assert_eq!(app.update(Message::CheckFiles).units(), 1);
+        assert_eq!(app.reload_error(), None);
+        assert_eq!(name_of(&app, "mine").as_deref(), Some("Mine, fixed"));
+    }
+
+    #[test]
+    fn changing_the_id_in_the_manifest_follows_the_folder() {
+        let tmp = TempDir::new();
+        let (mut app, file) = app_showing_a_user_theme(&tmp);
+
+        std::fs::write(&file, manifest("renamed", "Renamed")).unwrap();
+        assert_eq!(app.update(Message::CheckFiles).units(), 1);
+
+        assert_eq!(app.active(), Some(&id("renamed")));
+        assert!(app.catalog().get(&id("mine")).is_none());
+        assert_eq!(name_of(&app, "renamed").as_deref(), Some("Renamed"));
+        assert!(app.is_watching());
+    }
+
+    #[test]
+    fn taking_the_id_of_a_built_in_theme_is_reported_and_can_be_undone() {
+        let tmp = TempDir::new();
+        let (mut app, file) = app_showing_a_user_theme(&tmp);
+
+        std::fs::write(&file, manifest("nocturne", "Impostor")).unwrap();
+        assert_eq!(app.update(Message::CheckFiles).units(), 0);
+        assert!(app.reload_error().is_some());
+        assert!(app.catalog().get(&id("nocturne")).unwrap().is_built_in());
+        assert!(matches!(
+            app.catalog().errors(),
+            [lumina_theme::LoadError::ShadowsBuiltIn { .. }]
+        ));
+
+        std::fs::write(&file, manifest("mine", "Mine again")).unwrap();
+        assert_eq!(app.update(Message::CheckFiles).units(), 1);
+        assert_eq!(app.reload_error(), None);
+        assert_eq!(name_of(&app, "mine").as_deref(), Some("Mine again"));
+        assert!(app.catalog().errors().is_empty());
+    }
+
+    #[test]
+    fn choosing_another_theme_forgets_an_old_edit_error() {
+        let tmp = TempDir::new();
+        let (mut app, file) = app_showing_a_user_theme(&tmp);
+        std::fs::write(&file, "broken {{").unwrap();
+        let _ = app.update(Message::CheckFiles);
+        assert!(app.reload_error().is_some());
+
+        let _ = app.update(Message::SelectTheme(id("argent")));
+        assert_eq!(app.reload_error(), None);
+    }
+
+    #[test]
+    fn shortcuts_navigate_like_the_buttons() {
+        let mut app = app();
+        let first = app.shell().servers()[0].id;
+        let second = app.shell().servers()[1].id;
+        let press = |app: &mut App, shortcut| {
+            let task = app.update(Message::Shortcut(shortcut));
+            assert_eq!(task.units(), 0, "{shortcut:?} needs no background work");
+        };
+
+        press(&mut app, Shortcut::Server(1));
+        assert_eq!(app.shell().page(), Page::Server(second));
+        press(&mut app, Shortcut::Server(0));
+        assert_eq!(app.shell().page(), Page::Server(first));
+        press(&mut app, Shortcut::Back);
+        assert_eq!(app.shell().page(), Page::Server(second));
+        press(&mut app, Shortcut::Forward);
+        assert_eq!(app.shell().page(), Page::Server(first));
+        press(&mut app, Shortcut::Settings);
+        assert_eq!(app.shell().page(), Page::Settings);
+        press(&mut app, Shortcut::Home);
+        assert_eq!(app.shell().page(), Page::Home);
+        press(&mut app, Shortcut::AdjacentServer(Step::Next));
+        assert_eq!(app.shell().page(), Page::Server(first));
+        press(&mut app, Shortcut::AdjacentServer(Step::Previous));
+        assert_eq!(app.shell().page(), Page::Home);
+
+        // A place with no server behind it does nothing.
+        press(&mut app, Shortcut::Server(8));
+        press(&mut app, Shortcut::Server(usize::MAX));
+        assert_eq!(app.shell().page(), Page::Home);
+        // Nothing to go back to is not an error either.
+        let mut fresh = self::app();
+        press(&mut fresh, Shortcut::Back);
+        press(&mut fresh, Shortcut::Forward);
+        assert_eq!(fresh.shell().page(), Page::Home);
+    }
+
+    fn key_press(key: keyboard::Key, modifiers: keyboard::Modifiers) -> Event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    }
+
+    #[test]
+    fn only_keys_no_widget_used_are_shortcuts_but_drops_always_count() {
+        let settings_key = || {
+            key_press(
+                keyboard::Key::Character(",".into()),
+                keyboard::Modifiers::COMMAND,
+            )
+        };
+        assert!(matches!(
+            input_event(settings_key(), event::Status::Ignored),
+            Some(Message::Shortcut(Shortcut::Settings))
+        ));
+        // A text field already used this key press.
+        assert!(input_event(settings_key(), event::Status::Captured).is_none());
+
+        let dropped = || Event::Window(window::Event::FileDropped(PathBuf::from("/a/b.png")));
+        assert!(matches!(
+            input_event(dropped(), event::Status::Captured),
+            Some(Message::FileDropped(_))
+        ));
+
+        // Plain typing and unrelated events mean nothing.
+        let typing = key_press(
+            keyboard::Key::Character("a".into()),
+            keyboard::Modifiers::empty(),
+        );
+        assert!(input_event(typing, event::Status::Ignored).is_none());
+        assert!(
+            input_event(
+                Event::Window(window::Event::Focused),
+                event::Status::Ignored
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn choosing_a_channel_opens_its_server_and_is_remembered() {
+        let mut app = app();
+        let channels = crate::sample::channels();
+        let (server, other) = (ServerId(2), ServerId(3));
+
+        let _ = app.update(Message::OpenChannel(server, channels[1].id));
+        assert_eq!(app.shell().page(), Page::Server(server));
+        assert_eq!(app.shell().channel(server), channels[1].id);
+
+        // Going elsewhere and coming back finds the same channel.
+        let _ = app.update(Message::Open(Page::Server(other)));
+        assert_eq!(app.shell().channel(other), channels[0].id);
+        let _ = app.update(Message::Open(Page::Server(server)));
+        assert_eq!(app.shell().channel(server), channels[1].id);
+
+        // Unknown servers and channels are ignored, whole.
+        let before = app.shell().clone();
+        let _ = app.update(Message::OpenChannel(ServerId(999), channels[0].id));
+        let _ = app.update(Message::OpenChannel(server, ChannelId(999)));
+        assert_eq!(app.shell(), &before);
+    }
+
+    #[test]
+    fn channel_shortcuts_stay_in_the_server_being_shown() {
+        let mut app = app();
+        let channels = crate::sample::channels();
+        let press = |app: &mut App, step| {
+            let task = app.update(Message::Shortcut(Shortcut::AdjacentChannel(step)));
+            assert_eq!(task.units(), 0);
+        };
+
+        // On Home there is no channel to move through.
+        let before = app.shell().clone();
+        press(&mut app, Step::Next);
+        assert_eq!(app.shell(), &before);
+
+        let _ = app.update(Message::Open(Page::Server(ServerId(4))));
+        press(&mut app, Step::Next);
+        assert_eq!(app.shell().channel(ServerId(4)), channels[1].id);
+        press(&mut app, Step::Previous);
+        press(&mut app, Step::Previous);
+        assert_eq!(
+            app.shell().channel(ServerId(4)),
+            channels.last().unwrap().id,
+            "round the top to the bottom"
+        );
+        assert_eq!(app.shell().page(), Page::Server(ServerId(4)));
+        assert_eq!(
+            app.shell().channel(ServerId(1)),
+            channels[0].id,
+            "others untouched"
+        );
+    }
+
+    #[test]
+    fn theme_shortcuts_go_round_the_list() {
+        let mut app = app();
+        let order: Vec<ExtensionId> = app
+            .catalog()
+            .themes()
+            .iter()
+            .map(|t| t.theme().meta.id.clone())
+            .collect();
+        let start = order.iter().position(|i| *i == id("nocturne")).unwrap();
+        assert_eq!(app.active(), Some(&order[start]));
+
+        let task = app.update(Message::Shortcut(Shortcut::Theme(Step::Next)));
+        assert_eq!(task.units(), 1, "the new theme is prepared");
+        assert_eq!(app.active(), Some(&order[(start + 1) % order.len()]));
+
+        let _ = app.update(Message::Shortcut(Shortcut::Theme(Step::Previous)));
+        assert_eq!(app.active(), Some(&order[start]));
+
+        // All the way round, in both directions.
+        for _ in 0..order.len() {
+            let _ = app.update(Message::Shortcut(Shortcut::Theme(Step::Next)));
+        }
+        assert_eq!(app.active(), Some(&order[start]));
+        let _ = app.update(Message::Shortcut(Shortcut::Theme(Step::Previous)));
+        let _ = app.update(Message::Shortcut(Shortcut::Theme(Step::Previous)));
+        assert_eq!(
+            app.active(),
+            Some(&order[(start + order.len() - 2) % order.len()])
+        );
+    }
+
+    #[test]
+    fn theme_shortcuts_cope_with_no_theme_and_with_an_unlisted_one() {
+        let (mut empty, _task) = App::with(ThemeCatalog::default(), Shell::preview(), None);
+        assert_eq!(
+            empty
+                .update(Message::Shortcut(Shortcut::Theme(Step::Next)))
+                .units(),
+            0
+        );
+
+        // The theme in use may be missing from the list (an edit gave it a
+        // built-in id): Next starts at the top and Previous at the bottom.
+        let mut app = app();
+        let first = app.catalog().themes()[0].theme().meta.id.clone();
+        let last = app
+            .catalog()
+            .themes()
+            .last()
+            .unwrap()
+            .theme()
+            .meta
+            .id
+            .clone();
+        app.active = Some(id("not-in-the-list"));
+        let _ = app.update(Message::Shortcut(Shortcut::Theme(Step::Next)));
+        assert_eq!(app.active(), Some(&first));
+        app.active = Some(id("not-in-the-list"));
+        let _ = app.update(Message::Shortcut(Shortcut::Theme(Step::Previous)));
+        assert_eq!(app.active(), Some(&last));
+    }
+
+    #[test]
+    fn the_focus_shortcuts_ask_the_toolkit_to_move_focus() {
+        let mut app = app();
+        for step in [Step::Next, Step::Previous] {
+            let task = app.update(Message::Shortcut(Shortcut::Focus(step)));
+            assert_eq!(task.units(), 1, "{step:?}");
+        }
+    }
+
+    #[test]
+    fn choosing_the_theme_already_in_use_does_no_work() {
+        let mut app = app();
+        let catalog = built_in_catalog();
+        let ready = prepare(catalog.get(&id("nocturne")).unwrap());
+        let _ = app.update(Message::ThemeReady(Box::new(ready)));
+        assert!(!app.is_switching());
+
+        let task = app.update(Message::SelectTheme(id("nocturne")));
+        assert_eq!(task.units(), 0, "nothing to prepare");
+        assert!(!app.is_switching());
+
+        // A different theme does start work, and asking again while it is still
+        // loading is not mistaken for "already in use".
+        let task = app.update(Message::SelectTheme(id("argent")));
+        assert_eq!(task.units(), 1);
+        assert!(app.is_switching());
+        let task = app.update(Message::SelectTheme(id("argent")));
+        assert_eq!(task.units(), 1, "still loading, so ask again");
+    }
+
+    #[test]
+    fn every_page_can_be_drawn_with_every_theme() {
+        // Building the widget tree runs all of `view`: it must not panic for any
+        // page, with or without a wallpaper behind it, with a theme problem
+        // showing, or while a theme is still loading.
+        let catalog = built_in_catalog();
+        let ids: Vec<ExtensionId> = catalog
+            .themes()
+            .iter()
+            .map(|t| t.theme().meta.id.clone())
+            .collect();
+        let mut app = app();
+        let mut pages = vec![Page::Home, Page::Settings];
+        pages.extend(app.shell().servers().iter().map(|s| Page::Server(s.id)));
+        assert!(pages.len() >= 3, "{pages:?}");
+
+        for theme_id in ids {
+            let _ = app.update(Message::SelectTheme(theme_id.clone()));
+            for page in &pages {
+                let _ = app.update(Message::Open(*page));
+                drop(crate::view::view(&app)); // still loading
+            }
+            let prepared = prepare(catalog.get(&theme_id).unwrap());
+            let _ = app.update(Message::ThemeReady(Box::new(prepared)));
+            for page in &pages {
+                let _ = app.update(Message::Open(*page));
+                drop(crate::view::view(&app));
+            }
+        }
+
+        // With an unapplied edit, an import message and a theme problem showing.
+        app.reload_error = Some("a typo".to_owned());
+        app.problem = Some("the wallpaper is missing".to_owned());
+        app.import.finish(&Err("not an image".to_owned()));
+        for page in &pages {
+            let _ = app.update(Message::Open(*page));
+            drop(crate::view::view(&app));
+        }
+    }
+
+    #[test]
+    fn an_unknown_theme_is_ignored() {
+        let mut app = app();
+        let _ = app.update(Message::SelectTheme(id("no-such-theme")));
+        assert_eq!(app.active(), Some(&id("nocturne")));
+    }
+}
