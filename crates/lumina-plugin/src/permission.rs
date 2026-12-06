@@ -47,6 +47,21 @@ impl Permission {
         }
     }
 
+    /// What the permission allows, in words for the install prompt: the
+    /// sentence that completes "This plugin can ...".
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::MessagesRead => "read the content of the messages you can see",
+            Self::MessagesSend => "send messages as you",
+            Self::UiStyle => "change the look of Lumina's windows",
+            Self::UiPanels => "show its own panels",
+            Self::Storage => "keep its own data on this computer",
+            Self::Network => "make requests to the internet",
+            Self::Notifications => "show desktop notifications",
+        }
+    }
+
     /// Whether granting this permission can expose private data or act as the
     /// user. Sensitive permissions get a prominent warning in the install
     /// prompt.
@@ -85,6 +100,15 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), ALL.len());
+    }
+
+    #[test]
+    fn every_permission_has_its_own_words() {
+        let mut words: Vec<_> = ALL.iter().map(|p| p.describe()).collect();
+        assert!(words.iter().all(|w| !w.is_empty() && *w == w.trim()));
+        words.sort_unstable();
+        words.dedup();
+        assert_eq!(words.len(), ALL.len());
     }
 
     #[test]

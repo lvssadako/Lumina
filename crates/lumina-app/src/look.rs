@@ -9,10 +9,12 @@ use iced::{
     theme,
     widget::{button, container, text_input},
 };
-use lumina_theme::{Color as ThemeColor, Effects, Palette};
+use lumina_theme::{Color as ThemeColor, Effects, MIN_TEXT_CONTRAST, Palette};
 
 /// Opacity of the "hovered" tint laid over a surface.
 const HOVER_ALPHA: f32 = 0.10;
+/// Opacity of the fill of a main button that cannot be pressed.
+const DISABLED_FILL_ALPHA: f32 = 0.35;
 /// Opacity of the accent tint that marks the selected row of a list.
 const SELECTED_ALPHA: f32 = 0.24;
 /// Opacity of the accent tint behind a message that mentions the user.
@@ -57,6 +59,9 @@ pub(crate) enum Control {
     Bar,
     /// The main action of a card.
     Primary,
+    /// A reaction under a message that can be pressed: like [`Look::chip`], and
+    /// outlined if the account reacted with it.
+    Chip { mine: bool },
 }
 
 impl Look {
@@ -68,6 +73,30 @@ impl Look {
             corner_radius: f32::from(effects.corner_radius),
             glass: effects.glass && has_backdrop,
         }
+    }
+
+    /// This look with `rgb` (`0xRRGGBB`) as its accent colour, or `None` if that
+    /// colour would be hard to read on this theme: the accent is drawn as text
+    /// (links, the names of buttons) and outlines on the background, the panels
+    /// and the raised plates, so it must stand out from all of them as much as
+    /// body text does.
+    pub(crate) fn with_accent(&self, rgb: u32) -> Option<Self> {
+        let [_, red, green, blue] = rgb.to_be_bytes();
+        let accent = ThemeColor::rgb(red, green, blue);
+        let p = &self.palette;
+        let readable = [p.background, p.surface, p.surface_raised]
+            .into_iter()
+            .all(|behind| accent.contrast_ratio(behind) >= MIN_TEXT_CONTRAST);
+        if !readable {
+            return None;
+        }
+        let mut palette = p.clone();
+        palette.accent = accent;
+        palette.accent_text = readable_on(accent, &palette);
+        Some(Self {
+            palette,
+            ..self.clone()
+        })
     }
 
     /// The toolkit theme: the palette's colours for the widgets we do not style
@@ -218,6 +247,27 @@ impl Look {
         }
     }
 
+    /// The style of a reaction under a message: a small pill with a quiet fill,
+    /// outlined in the accent colour if the signed-in account reacted too.
+    pub(crate) fn chip(&self, mine: bool) -> container::Style {
+        let (fill, outline) = if mine {
+            (self.accent().scale_alpha(0.25), self.accent())
+        } else {
+            (self.muted().scale_alpha(0.15), Color::TRANSPARENT)
+        };
+        container::Style {
+            text_color: Some(self.text()),
+            background: Some(Background::Color(fill)),
+            border: Border {
+                color: outline,
+                width: 1.0,
+                radius: Radius::new(9.0),
+            },
+            shadow: Shadow::default(),
+            snap: false,
+        }
+    }
+
     /// The style of a button of this kind in this state.
     pub(crate) fn control(&self, control: Control, status: button::Status) -> button::Style {
         let p = &self.palette;
@@ -272,6 +322,17 @@ impl Look {
                 },
                 self.radius().min(8.0),
             ),
+            Control::Chip { mine } => {
+                let accent = color(p.accent);
+                let base = if mine { accent } else { color(p.text_muted) };
+                let amount = match (mine, hovered) {
+                    (true, false) => 0.25,
+                    (true, true) => 0.4,
+                    (false, false) => 0.15,
+                    (false, true) => 0.3,
+                };
+                (Some(Background::Color(base.scale_alpha(amount))), text, 9.0)
+            }
             Control::Primary => {
                 let accent = color(p.accent);
                 let fill = if hovered {
@@ -279,19 +340,31 @@ impl Look {
                 } else {
                     accent
                 };
-                (
-                    Some(Background::Color(fill)),
-                    color(p.accent_text),
-                    self.radius(),
-                )
+                // A button that does nothing must not look as if it did.
+                let (fill, label) = if disabled {
+                    (
+                        fill.scale_alpha(DISABLED_FILL_ALPHA),
+                        color(p.text_muted).scale_alpha(0.6),
+                    )
+                } else {
+                    (fill, color(p.accent_text))
+                };
+                (Some(Background::Color(fill)), label, self.radius())
             }
+        };
+        // A reaction the account made is outlined, as its chip is.
+        let outline = match control {
+            Control::Chip { mine: true } => (color(p.accent), 1.0),
+            Control::Chip { mine: false } => (Color::TRANSPARENT, 1.0),
+            _ => (Color::TRANSPARENT, 0.0),
         };
         button::Style {
             background,
             text_color,
             border: Border {
+                color: outline.0,
+                width: outline.1,
                 radius: Radius::new(radius),
-                ..Border::default()
             },
             shadow: Shadow::default(),
             snap: false,
@@ -377,6 +450,31 @@ mod tests {
         assert_eq!(alpha(&Look::new(palette, flat, true)), 1.0);
     }
 
+    #[test]
+    fn an_accent_is_taken_only_if_it_reads_on_every_surface() {
+        for built_in in builtin_themes().unwrap() {
+            let name = &built_in.theme().meta.name;
+            let palette = built_in.effective_palette().unwrap();
+            let look = Look::new(&palette, built_in.theme().effects, false);
+            let p = &palette;
+            let packed = |c: ThemeColor| u32::from_be_bytes([0, c.r, c.g, c.b]);
+            // The theme's own text colour reads on all three: it is taken.
+            let tinted = look.with_accent(packed(p.text)).unwrap();
+            assert_eq!(tinted.accent(), color(p.text), "{name}");
+            assert!(
+                tinted.palette.accent_text.contrast_ratio(p.text) >= 1.0,
+                "{name}"
+            );
+            // Nothing else about the look changes.
+            assert_eq!(tinted.radius(), look.radius(), "{name}");
+            assert_eq!(tinted.muted(), look.muted(), "{name}");
+            // The colour of the background itself, and of a panel, is not.
+            for behind in [p.background, p.surface, p.surface_raised] {
+                assert_eq!(look.with_accent(packed(behind)), None, "{name}");
+            }
+        }
+    }
+
     /// Text must stay readable on the tints we lay over surfaces, for every
     /// built-in theme, with the palette that is really used.
     #[test]
@@ -439,6 +537,23 @@ mod tests {
         let active = look.control(Control::Bar, button::Status::Active);
         let disabled = look.control(Control::Bar, button::Status::Disabled);
         assert!(disabled.text_color.a < active.text_color.a);
+    }
+
+    #[test]
+    fn disabled_main_buttons_look_disabled_on_every_theme() {
+        for installed in builtin_themes().unwrap() {
+            let look = Look::new(&installed.theme().palette, Effects::default(), false);
+            let fill = |status| match look.control(Control::Primary, status).background {
+                Some(Background::Color(fill)) => fill,
+                other => panic!("expected a colour, got {other:?}"),
+            };
+            let active = fill(button::Status::Active);
+            let disabled = fill(button::Status::Disabled);
+            assert!(disabled.a < active.a, "{}", installed.theme().meta.id);
+            // Hovering something that does nothing changes nothing more.
+            let text = |status| look.control(Control::Primary, status).text_color;
+            assert!(text(button::Status::Disabled).a < text(button::Status::Active).a);
+        }
     }
 
     #[test]

@@ -47,22 +47,25 @@ pub(crate) fn heartbeat(sequence: Option<u64>) -> Outbound {
 
 /// Starts a new session. The credential goes into the message here, because
 /// this is the point where it is sent to Discord.
-pub(crate) fn identify(token: &Token, intents: Intents) -> Outbound {
+///
+/// A bot says which events it wants (`intents`). The connection of a user's
+/// own account (the session tier) says nothing: Discord takes no intents from a
+/// user and sends what that account may see.
+pub(crate) fn identify(token: &Token, intents: Option<Intents>) -> Outbound {
+    let mut data = json!({
+        "token": token.expose(),
+        "properties": {
+            "os": std::env::consts::OS,
+            "browser": "lumina",
+            "device": "lumina",
+        },
+    });
+    if let (Some(intents), Some(fields)) = (intents, data.as_object_mut()) {
+        fields.insert("intents".to_owned(), json!(intents.bits()));
+    }
     Outbound {
         op: 2,
-        text: json!({
-            "op": 2,
-            "d": {
-                "token": token.expose(),
-                "intents": intents.bits(),
-                "properties": {
-                    "os": std::env::consts::OS,
-                    "browser": "lumina",
-                    "device": "lumina",
-                },
-            },
-        })
-        .to_string(),
+        text: json!({"op": 2, "d": data}).to_string(),
     }
 }
 
@@ -103,7 +106,7 @@ mod tests {
     fn identify_names_the_token_the_intents_and_lumina() {
         let message = identify(
             &Token::new("tok\"en"),
-            Intents::GUILDS | Intents::GUILD_MESSAGES,
+            Some(Intents::GUILDS | Intents::GUILD_MESSAGES),
         );
         let sent = value(&message);
         assert_eq!(message.op(), 2);
@@ -113,6 +116,20 @@ mod tests {
         assert_eq!(sent["d"]["properties"]["browser"], "lumina");
         assert_eq!(sent["d"]["properties"]["device"], "lumina");
         assert_eq!(sent["d"]["properties"]["os"], std::env::consts::OS);
+    }
+
+    #[test]
+    fn identify_of_a_users_account_has_no_intents_and_still_says_lumina() {
+        let message = identify(&Token::new("user.token"), None);
+        let sent = value(&message);
+        assert_eq!(message.op(), 2);
+        assert_eq!(sent["d"]["token"], "user.token");
+        assert!(sent["d"].get("intents").is_none(), "{sent}");
+        assert_eq!(sent["d"]["properties"]["browser"], "lumina");
+        assert_eq!(sent["d"]["properties"]["device"], "lumina");
+        // No capabilities either: Discord then sends the plain, older shape of
+        // its events, which is the one this crate reads.
+        assert!(sent["d"].get("capabilities").is_none(), "{sent}");
     }
 
     #[test]
@@ -128,7 +145,8 @@ mod tests {
     #[test]
     fn debug_never_shows_the_text() {
         for message in [
-            identify(&Token::new("hunter2-secret"), Intents::none()),
+            identify(&Token::new("hunter2-secret"), Some(Intents::none())),
+            identify(&Token::new("hunter2-secret"), None),
             resume(&Token::new("hunter2-secret"), "abc123", 1),
         ] {
             assert!(message.as_str().contains("hunter2-secret"));

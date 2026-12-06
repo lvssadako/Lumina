@@ -40,8 +40,8 @@ Vencord, extends the client without touching its core.
 | Safe credential type (`lumina-discord::Token`) | Implemented |
 | Theme loading from disk, wallpaper decoding, palette extraction | Implemented |
 | User interface | Early: window shell on made-up preview data (servers, channels, messages), live theme switching and editing, wallpaper import, keyboard shortcuts ([iced](docs/adr/0001-ui-framework.md)) |
-| Discord connection (gateway and REST) | Started: the access model is decided ([official APIs by default, own-account access as an opt-in](docs/DISCORD-ACCESS.md)) and the gateway protocol exists as a state machine; no network code yet |
-| Plugin runtime | Planned, runtime not chosen yet |
+| Discord connection (gateway and REST) | Started: the access model is decided ([official APIs by default, own-account access as an opt-in](docs/DISCORD-ACCESS.md)) and the gateway protocol and the loop that keeps it alive exist, and so do the rules, the HTTPS requests and the loopback listener of the official tier's `OAuth2` sign-in, all tested on the loopback address; Settings has a sign-in screen for it (which stays switched off, saying why, until the application is registered with Discord; with it the window shows the account and the server list, not channels or messages) and the sign-in is kept between runs in the system's credential store (Credential Manager, Keychain or Secret Service) unless you turn that off in Settings; Settings also shows the notice about signing in with your own account, and after you accept it, lets you sign in with your email, password and second-factor code (the window then shows your servers, their text channels and their messages, labelled as an unofficial sign-in, and lets you send a message, reply, react, and edit or delete your own messages, only when you press for it); nothing has been run against Discord, and the credential store has not been tried on the real Windows, macOS or Linux systems |
+| Plugin runtime (`lumina-plugin-host`) | Started: WebAssembly ([ADR 0002](docs/adr/0002-plugin-runtime.md)), permissions enforced as host functions that are linked only if granted, bounded calls; tested with small modules; the window does not load plugins yet |
 | Voice and video | Planned |
 
 See the [roadmap](docs/ROADMAP.md) for the milestones and the
@@ -58,7 +58,7 @@ cd Lumina
 
 cargo build --workspace       # build everything
 cargo test --workspace        # run the tests
-cargo run -p lumina-app       # open the window (preview data, no Discord connection)
+cargo run -p lumina-app       # open the window (preview data until you sign in)
 ```
 
 On Linux the window needs the usual desktop libraries at run time (X11 or
@@ -82,7 +82,9 @@ crates/
   lumina-core/      Shared primitives: extension identifiers, path safety
   lumina-theme/     Theme file format, colours, validation
   lumina-plugin/    Plugin manifest and permission model
-  lumina-discord/   Discord connectivity (gateway protocol, later REST), credential type
+  lumina-plugin-host/ The plugin runtime: WebAssembly, permission-gated host functions
+  lumina-discord/   Discord layer (gateway protocol, connection loop, state), credential type
+  lumina-net/       The network: gateway WebSocket, HTTPS for sign-in, loopback listener
   lumina-app/       The desktop application (binary: `lumina`), built with iced
 themes/builtin/     Themes that ship with Lumina
 docs/               Architecture, file formats, roadmap, decision records

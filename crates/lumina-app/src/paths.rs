@@ -9,6 +9,9 @@ use std::{
 /// installs and for testing.
 pub(crate) const THEMES_DIR_VAR: &str = "LUMINA_THEMES_DIR";
 
+/// Environment variable that overrides the plugins folder.
+pub(crate) const PLUGINS_DIR_VAR: &str = "LUMINA_PLUGINS_DIR";
+
 /// The operating system families that keep user data in different places.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Platform {
@@ -39,6 +42,22 @@ pub(crate) const CONFIG_DIR_VAR: &str = "LUMINA_CONFIG_DIR";
 /// in which case only the built-in themes are available.
 pub(crate) fn user_themes_dir() -> Option<PathBuf> {
     themes_dir_from(Platform::current(), |name| std::env::var_os(name))
+}
+
+/// The folder where the user's plugins live, if it can be worked out.
+pub(crate) fn user_plugins_dir() -> Option<PathBuf> {
+    plugins_dir_from(Platform::current(), |name| std::env::var_os(name))
+}
+
+/// [`user_plugins_dir`] with the operating system and the environment passed
+/// in: `LUMINA_PLUGINS_DIR` if that is set to an absolute path, and otherwise
+/// the `plugins` folder inside the one [`config_dir_from`] finds.
+pub(crate) fn plugins_dir_from(
+    platform: Platform,
+    get: impl Fn(&str) -> Option<OsString>,
+) -> Option<PathBuf> {
+    absolute(&get, PLUGINS_DIR_VAR)
+        .or_else(|| config_dir_from(platform, &get).map(|dir| dir.join("plugins")))
 }
 
 /// The folder where Lumina keeps the user's settings, if it can be worked out.
@@ -157,6 +176,25 @@ mod tests {
             without,
             Some(home.join(".config").join("lumina").join("themes"))
         );
+    }
+
+    #[test]
+    fn plugins_live_beside_the_themes_unless_overridden() {
+        let xdg = abs("config-home");
+        assert_eq!(
+            plugins_dir_from(Platform::Other, env(&[("XDG_CONFIG_HOME", xdg.clone())])),
+            Some(xdg.join("lumina").join("plugins"))
+        );
+        let custom = abs("portable-plugins");
+        assert_eq!(
+            plugins_dir_from(
+                Platform::Other,
+                env(&[(PLUGINS_DIR_VAR, custom.clone()), ("XDG_CONFIG_HOME", xdg)])
+            ),
+            Some(custom)
+        );
+        let get = |name: &str| (name == PLUGINS_DIR_VAR).then(|| OsString::from("relative"));
+        assert_eq!(plugins_dir_from(Platform::Other, get), None);
     }
 
     #[test]

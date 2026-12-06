@@ -84,13 +84,7 @@ mod tests {
     use lumina_theme::InstalledTheme;
 
     use super::*;
-
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("lumina-app-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::test_util::TempDir;
 
     const THEME: &str = r##"
 [theme]
@@ -122,7 +116,8 @@ danger = "#ff0000"
 
     #[test]
     fn a_missing_user_folder_is_not_a_problem() {
-        let missing = scratch("missing").join("never-created");
+        let tmp = TempDir::new();
+        let missing = tmp.path().join("never-created");
         let catalog = load_catalog(Some(&missing));
         assert!(catalog.errors().is_empty());
         assert!(catalog.themes().iter().all(InstalledTheme::is_built_in));
@@ -130,7 +125,8 @@ danger = "#ff0000"
 
     #[test]
     fn user_themes_are_added_and_broken_ones_are_reported() {
-        let dir = scratch("user");
+        let tmp = TempDir::new();
+        let dir = tmp.path().to_path_buf();
         fs::create_dir_all(dir.join("good")).unwrap();
         fs::write(dir.join("good/theme.toml"), THEME).unwrap();
         fs::create_dir_all(dir.join("bad")).unwrap();
@@ -147,7 +143,6 @@ danger = "#ff0000"
         assert_eq!(catalog.errors().len(), 1, "{:?}", catalog.errors());
         // Logging must cope with all of it.
         log_catalog(&catalog, Some(&dir));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     mod folder_state {

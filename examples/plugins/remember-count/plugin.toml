@@ -1,0 +1,12 @@
+[plugin]
+schema = 1
+id = "remember-count"
+name = "Remember Count"
+version = "0.1.0"
+entry = "main.wasm"
+authors = ["Lumina contributors"]
+description = "Counts the messages you see and remembers the total between runs."
+license = "MIT OR Apache-2.0"
+
+[permissions]
+requested = ["messages.read", "ui.panels", "storage"]
