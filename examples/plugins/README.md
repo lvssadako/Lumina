@@ -28,6 +28,12 @@ example [`wasm-tools`](https://github.com/bytecodealliance/wasm-tools):
 wasm-tools parse main.wat -o main.wasm
 ```
 
+A plugin does not have to be written in WebAssembly text: a Rust one, built for
+`wasm32-unknown-unknown`, is a module of under 1 KiB. The recipe, with the code
+of a word counter, is in [docs/PLUGINS.md](../../docs/PLUGINS.md), "Writing one
+in Rust". It is not committed here because it needs `unsafe` at the boundary and
+Lumina's repository holds none.
+
 A test (`crates/lumina-plugin-host/tests/examples.rs`) fails if a `main.wasm` is
 not what its `main.wat` assembles to, and runs each plugin against a stand-in for
 the application. A plugin you write is not limited to this: any language that

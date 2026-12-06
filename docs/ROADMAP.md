@@ -229,8 +229,9 @@ the session tier only behind its opt-in.
 - [ ] What a plugin may do that this build does not offer yet: notifications,
       the network and, as a user's act only, sending
 - [x] Example plugins (`examples/plugins`, tested against the runtime) and the
-      guide to writing one ([`PLUGINS.md`](PLUGINS.md), "Writing a plugin"). Open:
-      a Rust toolchain recipe (no `wasm32` target was available to try it on)
+      guide to writing one ([`PLUGINS.md`](PLUGINS.md), "Writing a plugin"),
+      with a recipe for Rust (`wasm32-unknown-unknown`, `no_std`), tried against
+      the runtime
 
 ## M7: Voice and video
 

@@ -186,6 +186,119 @@ rules of the interface is **stopped for good** and reported; the application
 carries on, and loading the plugin again starts it afresh. A start function is
 not allowed: use `init`.
 
+### Writing one in Rust
+
+Rust compiles to a module Lumina accepts, with these rules. The module below
+was built exactly as shown with rustc 1.100.1, loaded by this runtime with its
+two permissions and fed messages, the longest one allowed included; without
+`ui.panels` it is refused, and the error names the permission:
+
+- The target is `wasm32-unknown-unknown` (`rustup target add wasm32-unknown-unknown`).
+  Not `wasm32-wasip1`: a WASI module imports functions Lumina does not have and
+  does not load.
+- It is a `cdylib` with `#![no_std]` and `panic = "abort"`; the panic handler
+  traps, which is what stops a plugin that has gone wrong.
+- The host functions are `extern "C"` imports from the module `lumina`; the
+  handlers are `#[unsafe(no_mangle)] pub extern "C"` exports. Rust's `memory`
+  export comes for free. There is no `main` and no start function.
+- Every pointer is a `usize` (a 32-bit address in this target); every answer is
+  an `i32` of the table above.
+- Text arrives in a place the plugin chose in `alloc`: a buffer of 16 KiB is
+  always enough, because Lumina cuts the text there.
+
+`Cargo.toml` (a crate of your own, outside Lumina's workspace):
+
+```toml
+[package]
+name = "rust-words"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+```
+
+`src/lib.rs`, the word counter of the examples (`messages.read` and `ui.panels`):
+
+```rust
+#![no_std]
+
+use core::{panic::PanicInfo, ptr::addr_of_mut};
+
+#[link(wasm_import_module = "lumina")]
+unsafe extern "C" {
+    fn panel_set(ptr: *const u8, len: usize) -> i32;
+}
+
+/// Where Lumina writes the text of a message: 16 KiB, the most it ever gives.
+const INBOX: usize = 16 * 1024;
+static mut INBOX_BYTES: [u8; INBOX] = [0; INBOX];
+static mut WORDS: u32 = 0;
+
+#[panic_handler]
+fn panic(_: &PanicInfo) -> ! {
+    // A plugin that panics is stopped by Lumina, which is what is wanted.
+    core::arch::wasm32::unreachable()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn alloc(_len: usize) -> *mut u8 {
+    addr_of_mut!(INBOX_BYTES).cast()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn on_message(ptr: *const u8, len: usize) {
+    // SAFETY: Lumina wrote `len` bytes at `ptr`, the place `alloc` gave.
+    let text = unsafe { core::slice::from_raw_parts(ptr, len) };
+    let (mut inside, mut added) = (false, 0);
+    for &byte in text {
+        if byte <= b' ' {
+            inside = false;
+        } else if !inside {
+            (inside, added) = (true, added + 1);
+        }
+    }
+    // SAFETY: a plugin runs one call at a time, on one thread.
+    let total = unsafe {
+        WORDS += added;
+        WORDS
+    };
+    // "<number> words in the messages seen", the number written backwards.
+    let tail = b" words in the messages seen";
+    let (mut out, mut digits) = ([0u8; 48], [0u8; 10]);
+    let (mut n, mut count) = (total, 0);
+    loop {
+        digits[count] = b'0' + (n % 10) as u8;
+        (n, count) = (n / 10, count + 1);
+        if n == 0 {
+            break;
+        }
+    }
+    for (at, digit) in digits[..count].iter().rev().enumerate() {
+        out[at] = *digit;
+    }
+    out[count..count + tail.len()].copy_from_slice(tail);
+    // SAFETY: `out` is valid for the length given.
+    unsafe { panel_set(out.as_ptr(), count + tail.len()) };
+}
+```
+
+```sh
+cargo build --release --target wasm32-unknown-unknown
+cp target/wasm32-unknown-unknown/release/rust_words.wasm  rust-words/main.wasm
+```
+
+next to a `plugin.toml` whose `id` is `rust-words` and whose `entry` is
+`main.wasm`. The module is under 1 KiB. The `unsafe` is only at the edge, to
+call an import and to read what Lumina wrote; it is the plugin's own crate, and
+Lumina's repository does not hold any (CLAUDE.md, rule 7), which is why this
+plugin is shown here and not committed under `examples/`.
+
 ### Examples
 
 Two complete plugins are in [`examples/plugins`](../examples/plugins/README.md)
